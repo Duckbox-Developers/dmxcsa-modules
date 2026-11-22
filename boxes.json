@@ -76,5 +76,75 @@
     "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": false
+  },
+  {
+    "machine": "dm900", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.14.tar.xz",
+    "sha": "61558aa490855f42b6340d1a1596be47454909629327c49a5e4e10268065dffa", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.14.79.xz", "sha": "b391b76f3a5c6c8cf7234f8c01821b88584ddf90f45323e09c126c5e7624b12c" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.14-6fa88d2001194cbff63ad94cb713b6cd5ea02739.patch.xz", "sha": "85a18df9f07e221c0fd305cc213e5557d9006a40b3229bf9d13e5bc9ba8e2371" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.14/dm900/defconfig",
+    "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm920", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.14.tar.xz",
+    "sha": "61558aa490855f42b6340d1a1596be47454909629327c49a5e4e10268065dffa", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.14.79.xz", "sha": "b391b76f3a5c6c8cf7234f8c01821b88584ddf90f45323e09c126c5e7624b12c" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.14-6fa88d2001194cbff63ad94cb713b6cd5ea02739.patch.xz", "sha": "85a18df9f07e221c0fd305cc213e5557d9006a40b3229bf9d13e5bc9ba8e2371" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.14/dm920/defconfig",
+    "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm520", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.4.tar.xz",
+    "sha": "ff3dee6a855873d12487a6f4070ec2f7996d073019171361c955639664baa0c6", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.4.113.xz", "sha": "d5492eeaadcf12aaad471011066e447907999035c26368da8e4f82b1871ef03a" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm520/defconfig",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm820", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.4.tar.xz",
+    "sha": "ff3dee6a855873d12487a6f4070ec2f7996d073019171361c955639664baa0c6", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.4.113.xz", "sha": "d5492eeaadcf12aaad471011066e447907999035c26368da8e4f82b1871ef03a" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm820/defconfig",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm7080", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.4.tar.xz",
+    "sha": "ff3dee6a855873d12487a6f4070ec2f7996d073019171361c955639664baa0c6", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.4.113.xz", "sha": "d5492eeaadcf12aaad471011066e447907999035c26368da8e4f82b1871ef03a" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm7080/defconfig",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
   }
 ]

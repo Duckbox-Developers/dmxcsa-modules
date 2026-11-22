@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libssl-dev lz4 kmod cpio file ${{ matrix.box.pkg }}
+            build-essential bc bison flex libssl-dev lz4 kmod cpio file patch bzip2 xz-utils ${{ matrix.box.pkg }}
 
       - name: Checkout dmxcsa (with libdvbcsa submodule)
         uses: actions/checkout@v7
@@ -98,6 +98,26 @@ jobs:
               [ -f "$d/Makefile" ] && grep -q '^PATCHLEVEL' "$d/Makefile" 2>/dev/null && { KSRC="${d%/}"; break; }
             done
             [ -n "$KSRC" ] || { echo "kernel source root not found"; ls -la ~/kbuild; exit 1; }
+            # a tar kernel may need extra patches applied in order (kernel.org
+            # stable patch, then the vendor patch) to reach the box kernel
+            PATCHES='${{ toJSON(matrix.box.patches) }}'
+            if [ "$PATCHES" != null ] && [ "$PATCHES" != '[]' ]; then
+              i=0; n=$(echo "$PATCHES" | jq length)
+              while [ "$i" -lt "$n" ]; do
+                pu=$(echo "$PATCHES" | jq -r ".[$i].url"); ps=$(echo "$PATCHES" | jq -r ".[$i].sha")
+                pf=~/dl/$(basename "$pu")
+                [ -f "$pf" ] || wget -q -O "$pf" "$pu"
+                echo "$ps  $pf" | sha256sum -c -
+                echo "applying $(basename "$pf")"
+                case "$pf" in
+                  *.xz)  xz -dc "$pf" ;;
+                  *.bz2) bzip2 -dc "$pf" ;;
+                  *.gz)  gzip -dc "$pf" ;;
+                  *)     cat "$pf" ;;
+                esac | patch -s -d "$KSRC" -p1
+                i=$((i+1))
+              done
+            fi
           fi
           echo "KSRC=$KSRC" | tee -a "$GITHUB_ENV"
           head -4 "$KSRC/Makefile"
