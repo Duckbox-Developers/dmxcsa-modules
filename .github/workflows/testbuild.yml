@@ -164,11 +164,24 @@ jobs:
         run: |
           set -e
           export KCFLAGS="$KFLAGS -w"
+          # a modules_prepare-only (no-modversions) kernel has no Module.symvers;
+          # give it an empty one so modpost does not warn. a MODVERSIONS kernel
+          # must keep the real one from the vmlinux build - assert it is there,
+          # or the module would get CRC=0 and never load.
+          if [ "${{ matrix.box.modversions }}" = "true" ]; then
+            [ -s "$KSRC/Module.symvers" ] || { echo "FATAL: Module.symvers missing for a MODVERSIONS target"; exit 1; }
+          else
+            [ -f "$KSRC/Module.symvers" ] || : > "$KSRC/Module.symvers"
+          fi
           make -C "$KSRC" M="$GITHUB_WORKSPACE/dmxcsa/src" \
                ARCH=$ARCH CROSS_COMPILE=$CROSS DMXCSA_SIMD=$SIMD modules
-          ${CROSS}strip --strip-unneeded -o "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" \
+          # --strip-debug drops the DWARF sections (--strip-unneeded alone keeps
+          # them); the imported kernel symbols stay, so file(1) still prints
+          # "not stripped" - that is normal and required for a loadable module
+          ${CROSS}strip --strip-debug --strip-unneeded -o "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" \
                "$GITHUB_WORKSPACE/dmxcsa/src/dmxcsa.ko"
           echo "=== module info ==="
+          ls -l "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko"
           file "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko"
           strings "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" | grep -E "^vermagic=|^version=|^license=|^depends=|^name=dmxcsa" || true
 
