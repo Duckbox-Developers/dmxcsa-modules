@@ -7,6 +7,7 @@ on:
   push:
     branches: [master]
     paths: ['src/dmxcsa.h']
+  workflow_dispatch:   # re-generate the release for the current version
 
 jobs:
   version:
@@ -22,13 +23,20 @@ jobs:
         run: |
           get() { sed -n 's/.*DMXCSA_VERSION[^"]*"\([^"]*\)".*/\1/p' | head -1; }
           new=$(get < src/dmxcsa.h)
-          old=$(git show HEAD^:src/dmxcsa.h 2>/dev/null | get)
-          echo "old='$old' new='$new'"
-          if [ -n "$new" ] && [ "$new" != "$old" ]; then
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            # manual re-generate: rebuild and republish the current version as-is
+            echo "manual regenerate of '$new'"
             echo "bump=true" >> "$GITHUB_OUTPUT"
             echo "tag=v$(echo "$new" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
           else
-            echo "bump=false" >> "$GITHUB_OUTPUT"
+            old=$(git show HEAD^:src/dmxcsa.h 2>/dev/null | get)
+            echo "old='$old' new='$new'"
+            if [ -n "$new" ] && [ "$new" != "$old" ]; then
+              echo "bump=true" >> "$GITHUB_OUTPUT"
+              echo "tag=v$(echo "$new" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+            else
+              echo "bump=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
   build:
@@ -58,6 +66,10 @@ jobs:
           # the public packaging metadata (no build recipe), travels with the release
           jq -c '[.[] | {machine, arch, autoload, deb}]' boxes.json > packages.json
           cat packages.json
+          # replace any existing release of this tag so a re-generate publishes
+          # cleanly and re-fires the packaging workflow there
+          gh release delete "$TAG" --repo oe-alliance-kernels/dmxcsa-modules \
+            --cleanup-tag --yes 2>/dev/null || true
           gh release create "$TAG" --repo oe-alliance-kernels/dmxcsa-modules \
             --title "$TAG" --notes "dmxcsa kernel modules $TAG" \
             ko/*.ko packages.json
