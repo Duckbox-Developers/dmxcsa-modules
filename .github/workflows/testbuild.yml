@@ -1,37 +1,69 @@
 name: test-build
 
-# Lightweight: for one target, fetch the kernel source the machine's recipe
-# points at, apply its defconfig, prepare it with a modern cross toolchain (the
-# generic new-gcc fixups are the only thing needed - driver/feature patches are
-# irrelevant to building a module), then build the module against it.
-# No bitbake, no build environment. Manual trigger for now.
+# For each target: fetch the kernel source its recipe points at (tarball or
+# git), apply the recipe defconfig, prepare it with a modern cross toolchain
+# (recipe gcc-compat flags + generic fixups - no driver patches), then build
+# the module against it. No bitbake. Manual trigger for now.
 on:
   workflow_dispatch:
   # push:
   #   branches: [ master ]
 
 jobs:
-  vuultimo4k:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: vuultimo4k
+            fetch: tar
+            url: "https://source.mynonpublic.com/vuplus/release/kernel/stblinux-3.14-1.12.tar.bz2"
+            sha: "8284670c28a4dad9e94752b38d37a4368f27ce15e671653a3e2ac83915f37db1"
+            defconfig: "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-3.14.28/vuultimo4k/defconfig"
+            arch: arm
+            cross: "arm-linux-gnueabi-"
+            pkg: "gcc-arm-linux-gnueabi"
+            simd: neon
+            kflags: "-std=gnu11 -DDMXCSA_REBIND=23"
+            kprep: "-std=gnu17 -Wno-error=incompatible-pointer-types -Wno-error=address-of-packed-member -Wno-error=unused-result -Wno-error=format-overflow -Wno-error=stringop-overflow -Wno-error=unused-variable -Wno-error=int-conversion -Wno-error=array-parameter -Wno-error=unused-function -Wno-error=stringop-overread -Wno-error=unused-const-variable -Wno-error=maybe-uninitialized"
+          - machine: dreamone
+            fetch: git
+            url: "https://github.com/oe-alliance-kernels/linux-dreambox-meson64.git"
+            branch: "4.9.269"
+            defconfig: "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-meson64/defconfig"
+            arch: arm64
+            cross: "aarch64-linux-gnu-"
+            pkg: "gcc-aarch64-linux-gnu"
+            simd: neon
+            kflags: "-std=gnu11 -DDMXCSA_REBIND=0"
+            kprep: "-std=gnu17 -Wno-error -Wno-attribute-alias"
+          - machine: sf8008
+            fetch: tar
+            url: "https://source.mynonpublic.com/octagon/octagon-linux-4.4.35-20181224.tar.gz"
+            sha: "0654d5aa21c51eaea46f7203014afe60052ec0990a92b9e289e1ca8a2793907c"
+            defconfig: "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-octagon/recipes-linux/linux-octagon-4.4.35/sf8008/defconfig"
+            arch: arm
+            cross: "arm-linux-gnueabi-"
+            pkg: "gcc-arm-linux-gnueabi"
+            simd: neon
+            kflags: "-std=gnu11 -DDMXCSA_REBIND=55"
+            kprep: "-std=gnu17 -Wno-error"
+    name: ${{ matrix.machine }}
     env:
-      MACHINE: vuultimo4k
-      ARCH: arm
-      CROSS: arm-linux-gnueabi-
-      SIMD: neon
-      KFLAGS: "-std=gnu11 -DDMXCSA_REBIND=23"
-      KURL: "https://source.mynonpublic.com/vuplus/release/kernel/stblinux-3.14-1.12.tar.bz2"
-      KSHA: "8284670c28a4dad9e94752b38d37a4368f27ce15e671653a3e2ac83915f37db1"
-      DEFCONFIG_URL: "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-3.14.28/vuultimo4k/defconfig"
-      # the kernel recipe's own modern-gcc compat flags (reused verbatim)
-      KPREP: "-std=gnu17 -Wno-error=incompatible-pointer-types -Wno-error=address-of-packed-member -Wno-error=unused-result -Wno-error=format-overflow -Wno-error=stringop-overflow -Wno-error=unused-variable -Wno-error=int-conversion -Wno-error=array-parameter -Wno-error=unused-function -Wno-error=stringop-overread -Wno-error=unused-const-variable -Wno-error=maybe-uninitialized"
+      MACHINE: ${{ matrix.machine }}
+      ARCH: ${{ matrix.arch }}
+      CROSS: ${{ matrix.cross }}
+      SIMD: ${{ matrix.simd }}
+      KFLAGS: ${{ matrix.kflags }}
+      KPREP: ${{ matrix.kprep }}
     steps:
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libssl-dev lz4 kmod cpio \
-            gcc-arm-linux-gnueabi file
+            build-essential bc bison flex libssl-dev lz4 kmod cpio file ${{ matrix.pkg }}
 
       - name: Checkout dmxcsa (with libdvbcsa submodule)
         uses: actions/checkout@v4
@@ -40,37 +72,42 @@ jobs:
           submodules: recursive
 
       - name: Cache kernel tarball
+        if: matrix.fetch == 'tar'
         uses: actions/cache@v4
         with:
           path: ~/dl
-          key: ktar-${{ env.KSHA }}
+          key: ktar-${{ matrix.sha }}
 
       - name: Fetch and unpack the kernel source
         run: |
           set -e
           mkdir -p ~/dl ~/kbuild
-          TAR=~/dl/$(basename "$KURL")
-          if [ ! -f "$TAR" ]; then wget -q -O "$TAR" "$KURL"; fi
-          echo "$KSHA  $TAR" | sha256sum -c -
-          tar -C ~/kbuild -xf "$TAR"
-          KSRC=$(dirname "$(find ~/kbuild -maxdepth 3 -name Makefile -path '*/linux/Makefile' | head -1)")
-          [ -n "$KSRC" ] || KSRC=$(dirname "$(grep -rl 'PATCHLEVEL = 14' ~/kbuild/*/Makefile 2>/dev/null | head -1)")
+          if [ "${{ matrix.fetch }}" = git ]; then
+            git clone --depth 1 --branch "${{ matrix.branch }}" "${{ matrix.url }}" ~/kbuild/ksrc
+          else
+            TAR=~/dl/$(basename "${{ matrix.url }}")
+            [ -f "$TAR" ] || wget -q -O "$TAR" "${{ matrix.url }}"
+            echo "${{ matrix.sha }}  $TAR" | sha256sum -c -
+            tar -C ~/kbuild -xf "$TAR"
+          fi
+          KSRC=""
+          for d in ~/kbuild/ksrc ~/kbuild/*/; do
+            [ -f "$d/Makefile" ] && grep -q '^PATCHLEVEL' "$d/Makefile" 2>/dev/null && { KSRC="${d%/}"; break; }
+          done
+          [ -n "$KSRC" ] || { echo "kernel source root not found"; ls -la ~/kbuild; exit 1; }
           echo "KSRC=$KSRC" | tee -a "$GITHUB_ENV"
-          head -5 "$KSRC/Makefile"
+          head -4 "$KSRC/Makefile"
 
-      - name: Generic new-gcc build fixups (from oe-alliance kernel-fixups)
+      - name: Generic new-gcc build fixups
         run: |
           set -e
           S="$KSRC"
           # dtc: multiple definition of yylloc with modern linkers
-          if [ -f "$S/scripts/dtc/dtc-parser.tab.c_shipped" ] && \
-             grep -q '^YYLTYPE yylloc' "$S/scripts/dtc/dtc-parser.tab.c_shipped"; then
-            sed -i 's/^YYLTYPE yylloc/extern YYLTYPE yylloc/' "$S/scripts/dtc/dtc-parser.tab.c_shipped"
-          fi
+          [ -f "$S/scripts/dtc/dtc-parser.tab.c_shipped" ] && grep -q '^YYLTYPE yylloc' "$S/scripts/dtc/dtc-parser.tab.c_shipped" && \
+            sed -i 's/^YYLTYPE yylloc/extern YYLTYPE yylloc/' "$S/scripts/dtc/dtc-parser.tab.c_shipped" || true
           # unifdef: 'constexpr' is a keyword for C23 host compilers
-          if [ -f "$S/scripts/unifdef.c" ] && grep -q '^static bool[[:space:]]*constexpr;' "$S/scripts/unifdef.c"; then
-            sed -i 's/\bconstexpr\b/constexpression/g' "$S/scripts/unifdef.c"
-          fi
+          [ -f "$S/scripts/unifdef.c" ] && grep -q '^static bool[[:space:]]*constexpr;' "$S/scripts/unifdef.c" && \
+            sed -i 's/\bconstexpr\b/constexpression/g' "$S/scripts/unifdef.c" || true
           # ARM: Solaris-style section flags rejected by modern gas (ARM 8933/1)
           for f in "$S/arch/arm/boot/compressed/head.S" "$S/arch/arm/boot/compressed/piggy.lzma.S" \
                    "$S/arch/arm/boot/bootp/init.S" "$S/arch/arm/boot/compressed/big-endian.S" \
@@ -81,7 +118,7 @@ jobs:
           U="$S/arch/arm/include/asm/uaccess.h"
           [ -f "$U" ] && grep -q 'register const typeof.*__r2 asm' "$U" && \
             sed -i 's/register const typeof(\*(p)) __r2 asm/register typeof(*(p)) __r2 asm/' "$U" || true
-          # old kernels #include linux/compiler-gcc<__GNUC__>.h which stops at gcc5;
+          # old kernels #include linux/compiler-gcc<__GNUC__>.h which stops early;
           # copy the highest existing up to the actual host and cross gcc major
           CG="$S/include/linux"
           if ls "$CG"/compiler-gcc*.h >/dev/null 2>&1; then
@@ -92,12 +129,11 @@ jobs:
             for n in $(seq $((HIGH+1)) "$MAX"); do cp "$CG/compiler-gcc$HIGH.h" "$CG/compiler-gcc$n.h"; done
             echo "compiler-gcc shim: $HIGH -> $MAX"
           fi
-          echo "fixups applied"
 
       - name: Configure and prepare the kernel
         run: |
           set -e
-          wget -q -O "$KSRC/.config" "$DEFCONFIG_URL"
+          wget -q -O "$KSRC/.config" "${{ matrix.defconfig }}"
           make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS olddefconfig
           make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS="$KPREP" HOSTCFLAGS="-std=gnu17 -O2" modules_prepare -j$(nproc)
 
@@ -116,6 +152,6 @@ jobs:
       - name: Upload the module
         uses: actions/upload-artifact@v4
         with:
-          name: dmxcsa-${{ env.MACHINE }}
-          path: dmxcsa-${{ env.MACHINE }}.ko
+          name: dmxcsa-${{ matrix.machine }}
+          path: dmxcsa-${{ matrix.machine }}.ko
           if-no-files-found: error
