@@ -30,15 +30,32 @@ jobs:
           docker rmi $(docker images -q) 2>/dev/null || true
           df -h /
 
-      - name: Install OE host dependencies
+      - name: Install OE host dependencies (openATV build instructions)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gawk wget git diffstat unzip texinfo gcc g++ build-essential chrpath \
-            socat cpio python3 python3-pip python3-pexpect xz-utils debianutils \
-            iputils-ping python3-git python3-jinja2 python3-subunit zstd \
-            file locales bzip2 lz4 bc
+          sudo apt-get install -y \
+            python3-html5lib autoconf automake bison bzip2 chrpath cmake coreutils cpio \
+            curl cvs debianutils default-jre default-jre-headless diffstat flex g++ gawk \
+            gcc gcc-12 gcc-multilib g++-multilib gettext git gzip help2man info iputils-ping \
+            java-common libc6-dev libc6-dev-i386 libglib2.0-dev libncurses-dev \
+            libperl4-corelibs-perl libproc-processtable-perl libsdl1.2-dev libserf-dev \
+            libtool libxml2-utils make ncurses-bin patch perl pkg-config psmisc python3 \
+            python3-git python3-jinja2 python3-pexpect python3-pip python3-setuptools quilt \
+            socat sshpass subversion tar texi2html texinfo unzip wget xsltproc xterm \
+            xz-utils zip zlib1g-dev zstd fakeroot lz4 git-lfs ccache file locales bc
           sudo locale-gen en_US.UTF-8
+
+      - name: Host configuration for OE on Ubuntu 24.04
+        run: |
+          # OE wants python and a bash /bin/sh
+          sudo update-alternatives --install /usr/bin/python python /usr/bin/python3 1
+          sudo ln -sf /bin/bash /bin/sh
+          # inotify watches
+          echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf
+          sudo sysctl -w fs.inotify.max_user_watches=524288
+          # allow unprivileged user namespaces (24.04 AppArmor restricts them, breaks pseudo)
+          echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/60-apparmor-namespace.conf
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Checkout dmxcsa (with libdvbcsa submodule)
         uses: actions/checkout@v4
