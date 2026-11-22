@@ -1,0 +1,63 @@
+name: release
+
+# On a DMXCSA_VERSION bump: build every target, then publish a Release with all
+# modules (and the packaging metadata) in oe-alliance-kernels/dmxcsa-modules,
+# which triggers the installer packaging there.
+on:
+  push:
+    branches: [master]
+    paths: ['src/dmxcsa.h']
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      bump: ${{ steps.v.outputs.bump }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: v
+        run: |
+          get() { sed -n 's/.*DMXCSA_VERSION[^"]*"\([^"]*\)".*/\1/p' | head -1; }
+          new=$(get < src/dmxcsa.h)
+          old=$(git show HEAD^:src/dmxcsa.h 2>/dev/null | get)
+          echo "old='$old' new='$new'"
+          if [ -n "$new" ] && [ "$new" != "$old" ]; then
+            echo "bump=true" >> "$GITHUB_OUTPUT"
+            echo "tag=v$(echo "$new" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+          else
+            echo "bump=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.bump == 'true'
+    uses: ./.github/workflows/testbuild.yml
+
+  publish:
+    needs: [version, build]
+    if: needs.version.outputs.bump == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Collect the built modules
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Publish the release to dmxcsa-modules
+        env:
+          GH_TOKEN: ${{ secrets.MODULES_REPO_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -e
+          mkdir -p ko
+          find artifacts -name 'dmxcsa-*.ko' -exec cp {} ko/ \;
+          ls -la ko
+          # the public packaging metadata (no build recipe), travels with the release
+          jq -c '[.[] | {machine, arch, autoload, deb}]' boxes.json > packages.json
+          cat packages.json
+          gh release create "$TAG" --repo oe-alliance-kernels/dmxcsa-modules \
+            --title "$TAG" --notes "dmxcsa kernel modules $TAG" \
+            ko/*.ko packages.json
