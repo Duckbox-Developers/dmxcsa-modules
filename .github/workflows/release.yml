@@ -66,10 +66,15 @@ jobs:
           # the public packaging metadata (no build recipe), travels with the release
           jq -c '[.[] | {machine, arch, autoload, deb}]' boxes.json > packages.json
           cat packages.json
+          # release notes = the CHANGELOG section for this version, if present
+          VER=$(sed -n 's/.*DMXCSA_VERSION[^"]*"\([^"]*\)".*/\1/p' src/dmxcsa.h | head -1)
+          awk -v h="## $VER" 'index($0,h)==1{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md || true
+          [ -s notes.md ] || echo "dmxcsa kernel modules $TAG" > notes.md
+          cat notes.md
           # replace any existing release of this tag so a re-generate publishes
           # cleanly and re-fires the packaging workflow there
           gh release delete "$TAG" --repo oe-alliance-kernels/dmxcsa-modules \
             --cleanup-tag --yes 2>/dev/null || true
           gh release create "$TAG" --repo oe-alliance-kernels/dmxcsa-modules \
-            --title "$TAG" --notes "dmxcsa kernel modules $TAG" \
+            --title "$TAG" --notes-file notes.md \
             ko/*.ko packages.json
