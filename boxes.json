@@ -114,6 +114,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm520/defconfig",
+    "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
     "kprep": "-std=gnu17 -Wno-error",
@@ -128,6 +129,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm820/defconfig",
+    "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
     "kprep": "-std=gnu17 -Wno-error",
@@ -142,9 +144,30 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm7080/defconfig",
+    "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "gbquad4kpro", "fetch": "tar",
+    "url": "https://source.mynonpublic.com/gigablue/linux/gigablue-linux-4.1.20-20250410.tar.gz",
+    "sha": "6a97857446c41b94de5a5fc618afa68a493b7cc6f7f0bca14b880d95be7966ad", "branch": "",
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-gigablue/recipes-linux/linux-gigablue-4.1.20/gb7252/defconfig",
+    "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
+    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=23",
+    "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
+    "autoload": "modules-load", "deb": false
+  },
+  {
+    "machine": "multibox", "fetch": "tar",
+    "url": "https://source.mynonpublic.com/maxytec/linux-4.4.35-20200219-arm.tar.gz",
+    "sha": "45ae717b966a74326fd7297d81b3a17fd5b3962b7704170682a615ca7cdec644", "branch": "",
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-maxytec/recipes-linux/linux-maxytec-4.4.35/multibox/defconfig",
+    "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
+    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": false
   }
 ]

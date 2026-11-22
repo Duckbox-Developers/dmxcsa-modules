@@ -21,7 +21,9 @@ jobs:
 
   build:
     needs: prep
-    runs-on: ubuntu-latest
+    # mips32 cross toolchains were dropped on ubuntu-24.04; those boxes set
+    # runner: ubuntu-22.04 (whose older gcc also suits the ancient kernels)
+    runs-on: ${{ matrix.box.runner || 'ubuntu-latest' }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
