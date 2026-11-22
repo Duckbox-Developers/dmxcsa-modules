@@ -1,0 +1,239 @@
+# dmxcsa
+
+Descramble CSA-ALT inside the kernel, so the userspace player does not have to
+— and, where userspace has no software descrambler of its own, without changing
+userspace at all.
+
+CSA-ALT cannot be offloaded to the hardware descrambler: the stream and the
+block stage need *different* keys, while every hardware descrambler takes
+exactly one control word per parity. That is settled at the silicon level on
+the affected SoCs, not just at the interface. So the only way is software — and
+that software usually lives in the userspace player, which not every image has.
+
+```
+tuner → demux E (the service's, untouched) ──► sections, ecm, recordings, hardware descrambler
+                   │ tap, as a recording would
+                   ▼
+            [dmxcsa: csa-alt] → dvr S → demux S (shadow) ──► decoder: clock, picture, sound
+                   ▲
+     keys, pids and algorithm from the ca ioctls the CA client writes
+```
+
+This is the arrangement a userspace software descrambler uses, moved into the
+kernel. Free and plain-csa services never touch the module.
+
+## State
+
+Runs across four kernel generations and three CPU families (3.2 to 4.9; arm64,
+arm and mips). One csa-alt service on the decoder, any number read alongside.
+What each target reports, and why it needs what it needs, is derived from the
+survey the `boxinfo/` script produces.
+
+| | |
+|---|---|
+| libdvbcsa in the kernel, known-answer test against the userspace library | passes for both key tables |
+| Idle: free and hardware-descrambled services | indistinguishable from no module |
+| Csa-alt service: picture, sound, clock | yes; a/v offset +15 ms (plain path: +6 ms) |
+| Zapping to and from it | clean, every start and stop on its own hardware core |
+| Loaded at boot, before the player | yes (`/etc/modules-load.d`) |
+| Recording and timeshift of a csa-alt service | yes - descrambled on the way out of the read |
+| Late control words | yes - a playback delay, automatic by default, on every path: decoder, recording, timeshift, stream, and a sound the player plays itself |
+| Recording one service while watching another | yes - same transponder or second tuner, the other one free, plain csa or csa-alt |
+| Streaming a csa-alt service | yes - a reader like a recording |
+| Four windows at once | yes - the pictures are readers, the sound of the selected window moves to the shadow |
+| Decoders on two tuners, both csa-alt | **no** - the shadow is fed from one node at a time, and its number is fixed |
+
+Every problem on the way was a deviation from what a userspace software
+descrambler does. Look there first.
+
+## Layout
+
+```
+src/            the module
+  main.c          ca and demux hooks, slots, tap, shadow, decoder hand-over,
+                  playback paths and the delay of each node
+  engine.c        the descrambler of one slot on one path
+  line.c          the playback delay line
+  csa_kernel.c    stands in for libdvbcsa's dvbcsa_bs_algo.c (see below)
+  csa_neon.c      runs the bitslice under kernel_neon_begin() on arm
+  kcompat.h       lets libdvbcsa build unchanged inside a kernel module
+  libdvbcsa/      submodule, github.com/oe-mirrors/libdvbcsa (GPL-2)
+boxinfo/        a read-only survey script for a target
+```
+
+### Why `csa_kernel.c` exists
+
+libdvbcsa keeps a `struct dvbcsa_bs_pkt_buf` — 12 KB — on the stack inside
+`dvbcsa_bs_decrypt()`. In userspace that is free; a kernel stack is 16 KB
+in total. The rest of that file is three one-liners and a debug dump, so the
+whole file is left out of the build and replaced, with the buffer handed in
+by the caller and reused. The two load/store helpers are `static` upstream
+and are reproduced unchanged.
+
+### Why `kcompat.h` exists
+
+The kernel builds with `-Wundef` and `-Werror`, so every `HAVE_*` that
+libdvbcsa tests must *exist*, not merely be absent. The shim answers for the
+autoconf header, maps allocation onto `kmalloc` (claiming
+`HAVE_POSIX_MEMALIGN`, because that branch carries no `#warning`), and
+stubs out `printf`/`assert`, which only appear in paths we never call. It
+is pulled in via `-include`, so every other libdvbcsa file stays
+byte-identical to upstream and can be refreshed without carrying a patch.
+
+## Hard-won details
+
+- **`DVBCSA_ENDIAN_LITTLE` must be defined.** autoconf sets it; a hand-made
+  `config.h` does not. Without it the bitslice transposition takes the
+  big-endian branch. The key schedule still comes out right and an
+  encrypt/decrypt round trip still matches - only a known-answer test
+  against the real library shows it. Same for `HAVE_ATTRIBUTE_MAY_ALIAS`.
+- **Never two demux nodes on one tuner.** The second one starves the first
+  one's section filters: the CA client gets one ecm and no more.
+- **Never change a node's source while anything is open on it.** The vendor
+  driver maps a node to a hardware core by its source and loses track of
+  filters started before the change ("video pcr stop ignored ... was started
+  for dmx0", "failed to stop pid ... on lost source"). Userspace keeps section
+  filters open even in standby. So the service's node is left alone and only
+  the decoder's filters move, each stopped where it was started.
+- **Clock, picture, sound - in that order.** The driver looks for the clock
+  on the node the picture filter is started on. Without it there the sync
+  falls back to the system clock and the sound runs free.
+- **Never drop data to be polite.** The feed to the decoder must wait for
+  it without holding the lock; giving way by abandoning the rest of a buffer
+  froze the picture as soon as a recording read alongside.
+- **The descrambler index is counted per ca node.** Two services on two
+  tuners both arrive as index 0. A slot is a node and an index.
+- **Do not replace the hardware descrambler.** A whole-stream tap bypasses
+  it, so routing every service through the module would mean descrambling
+  plain csa in software too. Tried, rejected.
+- **Keep a csa-alt slot away from the hardware descrambler.** Given the pids
+  and control words it runs plain csa over those packets before we see
+  them. The pids arrive before the mode does, so they are taken back.
+- **Pair demux and dvr the way a pvr playback does:** source `DMX_SOURCE_DVR0`
+  on node N, data into `dvrN`. Source `DVR0+n` with another dvr gives neither
+  picture nor sections.
+- **All demux nodes share one `file_operations`** inside the demux driver (ca
+  and net nodes each have their own on the heap). Hook once and tell the
+  nodes apart by minor; hooking per device cost four oopses.
+- **`CA_SET_DESCR_MODE` is answered with EINVAL** by the vendor driver,
+  which does not know it. The module acknowledges it for csa and csa-alt.
+- **Discard all-zero control word halves.** The CA client sends both parities,
+  but the half it did not renew is zeroed, so it is dropped.
+- **Flush a batch when it is full.** One read holds more packets than one
+  batch; what does not fit must not be left scrambled.
+- **The CA client needs no patch and is not the problem.** When it stops
+  delivering, the module is doing something to its demux.
+
+## Building
+
+```sh
+git clone --recurse-submodules <this repo>
+```
+
+See `src/Makefile` for the exact kernel-tree invocation, and note the
+`recordmcount` pitfall documented there.
+
+### Build-time configuration
+
+Several things are chosen **per target** and passed by the build driver,
+because they depend on the target's kernel and drivers, not on the module. They
+belong in the build matrix, not in the sources:
+
+| | |
+|---|---|
+| `DMXCSA_SIMD` | bitslice backend: `neon`, `uint64` or `uint32`, passed as a make variable (the Makefile turns it into the matching `-DDVBCSA_USE_*`). arm64, and 32-bit arm with kernel NEON, use `neon`; 32-bit arm without kernel NEON, and mips, use `uint32`. With nothing passed, `config.h` keeps the generic 64-bit word. |
+| `-DDMXCSA_REBIND=<bits>` | what is replayed on a decoder whose filters moved (see the `rebind` switch). The combination a target needs depends on its decoder driver; `0` leaves the decoder hooks out entirely. |
+| `-DDMXCSA_RELINK=1` | for drivers that leave a freed pid channel on old keys (see the `relink` switch). |
+| `-DDMXCSA_SOFTDEP='"demux …"'` | the dvb driver module(s) to load before this one, as the `MODULE_SOFTDEP` pre-dependency. Default `"demux"`; where the driver is a separate module, name it too so the load order holds. |
+
+The `-D…` ones go into `KCFLAGS`. Older kernels (3.x) built with a recent GCC
+additionally need `-std=gnu11` there.
+
+## Requirements
+
+- a CA client writing locally (`pmt_mode` 0..5, boxtype not PC) with
+  `extended_cw_api = 1`, so `CA_SET_DESCR_MODE` carries the algorithm
+- where the userspace player has a software descrambler of its own, disable
+  it, otherwise it sets up a second detour and the two work against each other
+- the module goes to `/lib/modules/<ver>/extra/` and is loaded at boot,
+  after the dvb drivers and before the player (see below). It is not meant to
+  be loaded or unloaded by hand while the player runs: the player looks for it
+  only when it starts
+- a player without a software descrambler needs none of this
+
+### Loading at boot
+
+The dvb drivers must be there when the module loads - it hooks their demux,
+ca and decoder nodes and gives up without them - and the player must start
+after it. Where the drivers come up decides how:
+
+- **Drivers loaded by modutils:** a line `dmxcsa` in
+  `/etc/modules-load.d/dmxcsa.conf`. Where the driver module is listed in a
+  file of its own that sorts later, a `softdep dmxcsa pre: <driver>` in
+  `/etc/modprobe.d/dmxcsa.conf` keeps the order.
+- **Where the dvb driver is not a modprobe module** but is brought up by a
+  platform init script that runs after modutils (so a softdep cannot reach
+  it), and the image has no `/etc/modules-load.d`, the module needs an init
+  script of its own, ordered after the one that loads the driver:
+
+  ```sh
+  printf '#!/bin/sh\n[ "$1" = start ] && modprobe dmxcsa\nexit 0\n' > /etc/init.d/dmxcsa
+  chmod 755 /etc/init.d/dmxcsa
+  update-rc.d dmxcsa start 66 S .
+  ```
+
+Options for the module go to `/etc/modprobe.d/dmxcsa.conf` either way.
+
+## Playback delay
+
+A control word that comes after its crypto period has started leaves the
+start of that period undecryptable. As a userspace software descrambler does,
+the packets are held back long enough for even a late word to be there when
+they leave.
+
+- Every way the service leaves the module is a path with its own delay line
+  and its own descrambler per slot: the decoder fed through the shadow, and
+  each reader - recording, timeshift, stream, and a sound the player plays
+  itself. The delay belongs to the service's node and is the same for all
+  paths on it, so picture and a sound read from the node stay together.
+- The descrambler keeps two registers per parity, follows the period through
+  the stream with eight packets of the new parity before it counts, and proves
+  the word in force on the first pes start of a period. A period no word opens
+  goes to the decoder marked as it came; to a reader its payload is dropped and
+  the clock kept.
+- Automatic starts at 100 ms. When a word opens its period late, that
+  shortfall plus a fifth of it, at least 100 ms, is added at the next period
+  boundary, in one step, up to 5000 ms. All descramblers on the node are
+  credited with the step, so the same late word is not counted twice.
+- A raise stops the stream to the decoder for as long as it buys, while the
+  box's clock runs on. A userspace descrambler sets the video up again at that
+  point; the module is invisible to the player, so it moves every clock
+  reference and time stamp towards the decoder on by what was raised instead.
+  To the decoder the gap is a reception drop-out and the time line runs on.
+  Recordings keep the times they were sent with. The clock the player asks for
+  on the node is moved back by the same amount, for a sound played from the
+  node itself.
+
+## Status and switches
+
+`/proc/dmxcsa` shows the state: whether a decoder runs over the shadow, the
+counters (`bad` pes starts should stay 0), the decoder filters and the slots.
+
+Parameters, under `/sys/module/dmxcsa/parameters/`:
+
+| | |
+|---|---|
+| `enabled` | 0 keeps the module out entirely (writable) |
+| `delay` | playback delay in ms: -1 automatic (default), 0 off, up to 5000 fixed; read when a service starts (writable) |
+| `debug` | 1 logs table probes, bad pes starts and delay details, 2 also every pes filter, 3 also every ca call (writable) |
+| `shadow` | the demux node the decoder runs on; -1 (default) takes one nobody else has set a source on, near the middle, and gets its dvr as source each time (load time only) |
+| `adapter` | the dvb adapter, 0 (load time only) |
+| `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence; set per build target. The decoder hooks are put in at load only when it is not 0 (writable) |
+| `relink` | 1 links csa-alt pids to their slot and takes them back after every filter start, for drivers that leave a freed pid channel on old keys (writable) |
+| `test_cw` | for testing, the next new csa-alt word: a number of ms (100-5000) holds it back that long, `bad` makes it wrong; reading shows what is still waiting (writable) |
+
+## License
+
+GPL-2.0-or-later; see `LICENSE`. `src/libdvbcsa/` is a submodule pointing at
+third-party code by the libdvbcsa authors; everything else is written for this
+project.
