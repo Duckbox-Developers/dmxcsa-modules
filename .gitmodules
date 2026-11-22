@@ -1,0 +1,3 @@
+[submodule "src/libdvbcsa"]
+	path = src/libdvbcsa
+	url = https://github.com/oe-mirrors/libdvbcsa.git
