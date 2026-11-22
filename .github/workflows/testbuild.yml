@@ -39,6 +39,17 @@ jobs:
             simd: neon
             kflags: "-std=gnu11 -DDMXCSA_REBIND=0"
             kprep: "-std=gnu17 -Wno-error -Wno-attribute-alias"
+          - machine: dreamone-4.9.113
+            fetch: git
+            url: "https://github.com/oe-alliance-kernels/linux-dreambox-meson64.git"
+            branch: "4.9.113"
+            defconfig: "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/5.6/meta-brands/meta-dream/recipes-linux/linux-meson64/defconfig"
+            arch: arm64
+            cross: "aarch64-linux-gnu-"
+            pkg: "gcc-aarch64-linux-gnu"
+            simd: neon
+            kflags: "-std=gnu11 -DDMXCSA_REBIND=0"
+            kprep: "-std=gnu17 -Wno-error -Wno-attribute-alias"
           - machine: sf8008
             fetch: tar
             url: "https://source.mynonpublic.com/octagon/octagon-linux-4.4.35-20181224.tar.gz"
