@@ -139,8 +139,16 @@ jobs:
         run: |
           set -e
           wget -q -O "$KSRC/.config" "${{ matrix.defconfig }}"
-          make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS olddefconfig
-          make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS="$KPREP" HOSTCFLAGS="-std=gnu17 -O2" modules_prepare -j$(nproc)
+          M="make -C $KSRC ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS=\"$KPREP\" HOSTCFLAGS=\"-std=gnu17 -O2\""
+          eval "$M olddefconfig"
+          if grep -q '^CONFIG_MODVERSIONS=y' "$KSRC/.config"; then
+            # the module needs symbol CRCs matching the box kernel -> build vmlinux
+            # so modpost writes Module.symvers; modules_prepare alone leaves CRC=0
+            echo "MODVERSIONS=y -> building vmlinux for Module.symvers"
+            eval "$M -j$(nproc) vmlinux"
+          else
+            eval "$M -j$(nproc) modules_prepare"
+          fi
 
       - name: Build the dmxcsa module
         run: |
