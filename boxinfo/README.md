@@ -20,25 +20,7 @@ the installed kernel and libdvbcsa versions.
 ## Run it on the box
 
 ```sh
-sh dmxcsa-boxinfo.sh > dmxcsa-boxinfo-<target>.txt 2>&1
+sh dmxcsa-boxinfo.sh > dmxcsa-boxinfo-$(hostname).txt 2>&1
 ```
 
-Then copy the file back.
-
-## Run it remotely, naming the file after the target
-
-From a workstation, feed the script over SSH so nothing is left on the box:
-
-```sh
-ssh root@<host> 'sh -s' < dmxcsa-boxinfo.sh > dmxcsa-boxinfo-<target>.txt
-```
-
-Password login (no key) with `sshpass`:
-
-```sh
-sshpass -p '<password>' ssh -o StrictHostKeyChecking=no root@<host> 'sh -s' \
-    < dmxcsa-boxinfo.sh > dmxcsa-boxinfo-<target>.txt
-```
-
-Older images offer only `ssh-rsa`; add
-`-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa` then.
+`$(hostname)` names the file after the box. Then copy the file back.
