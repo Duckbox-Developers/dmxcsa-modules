@@ -171,7 +171,8 @@ jobs:
           # than they were written for; silence that noise (this tree is throwaway,
           # only used for headers/Module.symvers) so the log stays readable
           M="make -C $KSRC ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS=\"$KPREP -w\" HOSTCFLAGS=\"-std=gnu17 -O2 -w\""
-          eval "$M olddefconfig"
+          # olddefconfig arrived in 3.7; older kernels (3.4/3.2) call it oldnoconfig
+          eval "$M olddefconfig" || eval "$M oldnoconfig"
           if grep -q '^CONFIG_MODVERSIONS=y' "$KSRC/.config"; then
             # the module needs symbol CRCs matching the box kernel -> build vmlinux
             # so modpost writes Module.symvers; modules_prepare alone leaves CRC=0
