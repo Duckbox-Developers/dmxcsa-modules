@@ -96,7 +96,8 @@ jobs:
           BD="builds/${DISTRO}/${DISTRO_TYPE}/${MACHINE}"
           cd "$BD"
           source env.source
-          bitbake virtual/kernel
+          # run under a pseudo-TTY so bitbake streams its live progress UI to the log
+          script -qefc "bitbake virtual/kernel" /dev/null
 
       - name: Build the dmxcsa module against that kernel
         run: |
