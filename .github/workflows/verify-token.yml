@@ -1,0 +1,23 @@
+name: verify-token
+
+# One-off: confirm MODULES_REPO_TOKEN can read and write releases in
+# oe-alliance-kernels/dmxcsa-modules (contents:write). Manual only.
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check token against dmxcsa-modules
+        env:
+          GH_TOKEN: ${{ secrets.MODULES_REPO_TOKEN }}
+        run: |
+          set -e
+          echo "read:"
+          gh api repos/oe-alliance-kernels/dmxcsa-modules --jq '.full_name + "  private=" + (.private|tostring)'
+          echo "write (create + delete a draft release):"
+          T="token-check-${GITHUB_RUN_ID}"
+          gh release create "$T" --repo oe-alliance-kernels/dmxcsa-modules --draft --title "$T" --notes "token write check"
+          gh release delete "$T" --repo oe-alliance-kernels/dmxcsa-modules --yes
+          echo "TOKEN OK: read + write confirmed on dmxcsa-modules"
