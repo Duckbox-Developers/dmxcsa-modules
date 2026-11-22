@@ -23,6 +23,8 @@ jobs:
       KURL: "https://source.mynonpublic.com/vuplus/release/kernel/stblinux-3.14-1.12.tar.bz2"
       KSHA: "8284670c28a4dad9e94752b38d37a4368f27ce15e671653a3e2ac83915f37db1"
       DEFCONFIG_URL: "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-3.14.28/vuultimo4k/defconfig"
+      # the kernel recipe's own modern-gcc compat flags (reused verbatim)
+      KPREP: "-std=gnu17 -Wno-error=incompatible-pointer-types -Wno-error=address-of-packed-member -Wno-error=unused-result -Wno-error=format-overflow -Wno-error=stringop-overflow -Wno-error=unused-variable -Wno-error=int-conversion -Wno-error=array-parameter -Wno-error=unused-function -Wno-error=stringop-overread -Wno-error=unused-const-variable -Wno-error=maybe-uninitialized"
     steps:
       - name: Install toolchain
         run: |
@@ -97,7 +99,7 @@ jobs:
           set -e
           wget -q -O "$KSRC/.config" "$DEFCONFIG_URL"
           make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS olddefconfig
-          make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS modules_prepare -j$(nproc)
+          make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS="$KPREP" HOSTCFLAGS="-std=gnu17 -O2" modules_prepare -j$(nproc)
 
       - name: Build the dmxcsa module
         run: |
