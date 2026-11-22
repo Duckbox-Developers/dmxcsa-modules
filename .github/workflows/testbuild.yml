@@ -55,27 +55,55 @@ jobs:
           path: ~/dl
           key: ktar-${{ matrix.box.sha }}
 
+      - name: Resolve source id for caching
+        run: |
+          if [ "${{ matrix.box.fetch }}" = git ]; then
+            SID=$(git ls-remote "${{ matrix.box.url }}" "refs/heads/${{ matrix.box.branch }}" | cut -f1)
+          else
+            SID="${{ matrix.box.sha }}"
+          fi
+          DCFG=$(wget -qO- "${{ matrix.box.defconfig }}" | sha256sum | cut -c1-12)
+          echo "SID=${SID}-${DCFG}" >> "$GITHUB_ENV"
+
+      - name: Cache the prepared kernel (MODVERSIONS targets)
+        if: matrix.box.modversions
+        uses: actions/cache@v6
+        with:
+          path: ~/kbuild
+          key: kbuild-${{ matrix.box.machine }}-${{ env.SID }}-v1
+
       - name: Fetch and unpack the kernel source
         run: |
           set -e
           mkdir -p ~/dl ~/kbuild
-          if [ "${{ matrix.box.fetch }}" = git ]; then
-            git clone --depth 1 --branch "${{ matrix.box.branch }}" "${{ matrix.box.url }}" ~/kbuild/ksrc
-          else
-            TAR=~/dl/$(basename "${{ matrix.box.url }}")
-            [ -f "$TAR" ] || wget -q -O "$TAR" "${{ matrix.box.url }}"
-            echo "${{ matrix.box.sha }}  $TAR" | sha256sum -c -
-            tar -C ~/kbuild -xf "$TAR"
-          fi
+          # reuse a cached, already-prepared tree (marker) if the cache restored one
           KSRC=""
           for d in ~/kbuild/ksrc ~/kbuild/*/; do
-            [ -f "$d/Makefile" ] && grep -q '^PATCHLEVEL' "$d/Makefile" 2>/dev/null && { KSRC="${d%/}"; break; }
+            [ -f "$d/Makefile" ] && [ -f "$d/.dmxcsa-prepared" ] && { KSRC="${d%/}"; break; }
           done
-          [ -n "$KSRC" ] || { echo "kernel source root not found"; ls -la ~/kbuild; exit 1; }
+          if [ -n "$KSRC" ]; then
+            echo "using cached prepared tree: $KSRC"
+            echo "CACHED=1" >> "$GITHUB_ENV"
+          else
+            rm -rf ~/kbuild/* 2>/dev/null || true
+            if [ "${{ matrix.box.fetch }}" = git ]; then
+              git clone --depth 1 --branch "${{ matrix.box.branch }}" "${{ matrix.box.url }}" ~/kbuild/ksrc
+            else
+              TAR=~/dl/$(basename "${{ matrix.box.url }}")
+              [ -f "$TAR" ] || wget -q -O "$TAR" "${{ matrix.box.url }}"
+              echo "${{ matrix.box.sha }}  $TAR" | sha256sum -c -
+              tar -C ~/kbuild -xf "$TAR"
+            fi
+            for d in ~/kbuild/ksrc ~/kbuild/*/; do
+              [ -f "$d/Makefile" ] && grep -q '^PATCHLEVEL' "$d/Makefile" 2>/dev/null && { KSRC="${d%/}"; break; }
+            done
+            [ -n "$KSRC" ] || { echo "kernel source root not found"; ls -la ~/kbuild; exit 1; }
+          fi
           echo "KSRC=$KSRC" | tee -a "$GITHUB_ENV"
           head -4 "$KSRC/Makefile"
 
       - name: Generic new-gcc build fixups
+        if: env.CACHED != '1'
         run: |
           set -e
           S="$KSRC"
@@ -113,10 +141,14 @@ jobs:
           fi
 
       - name: Configure and prepare the kernel
+        if: env.CACHED != '1'
         run: |
           set -e
           wget -q -O "$KSRC/.config" "${{ matrix.box.defconfig }}"
-          M="make -C $KSRC ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS=\"$KPREP\" HOSTCFLAGS=\"-std=gnu17 -O2\""
+          # -w: the vendor kernel trees are built with a far newer host/cross gcc
+          # than they were written for; silence that noise (this tree is throwaway,
+          # only used for headers/Module.symvers) so the log stays readable
+          M="make -C $KSRC ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS=\"$KPREP -w\" HOSTCFLAGS=\"-std=gnu17 -O2 -w\""
           eval "$M olddefconfig"
           if grep -q '^CONFIG_MODVERSIONS=y' "$KSRC/.config"; then
             # the module needs symbol CRCs matching the box kernel -> build vmlinux
@@ -126,11 +158,12 @@ jobs:
           else
             eval "$M -j$(nproc) modules_prepare"
           fi
+          touch "$KSRC/.dmxcsa-prepared"
 
       - name: Build the dmxcsa module
         run: |
           set -e
-          export KCFLAGS="$KFLAGS"
+          export KCFLAGS="$KFLAGS -w"
           make -C "$KSRC" M="$GITHUB_WORKSPACE/dmxcsa/src" \
                ARCH=$ARCH CROSS_COMPILE=$CROSS DMXCSA_SIMD=$SIMD modules
           ${CROSS}strip --strip-unneeded -o "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" \

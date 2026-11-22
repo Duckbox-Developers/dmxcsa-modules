@@ -16,7 +16,7 @@
     "arch": "arm64", "cross": "aarch64-linux-gnu-", "pkg": "gcc-aarch64-linux-gnu",
     "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=0",
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
-    "autoload": "modules-load", "deb": true
+    "modversions": true, "autoload": "modules-load", "deb": true
   },
   {
     "machine": "dreamone-4.9.113", "fetch": "git",
@@ -25,7 +25,7 @@
     "arch": "arm64", "cross": "aarch64-linux-gnu-", "pkg": "gcc-aarch64-linux-gnu",
     "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=0",
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
-    "autoload": "modules-load", "deb": true
+    "modversions": true, "autoload": "modules-load", "deb": true
   },
   {
     "machine": "sf8008", "fetch": "tar",
