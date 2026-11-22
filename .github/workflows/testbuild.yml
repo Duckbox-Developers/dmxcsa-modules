@@ -61,6 +61,17 @@ jobs:
             simd: neon
             kflags: "-std=gnu11 -DDMXCSA_REBIND=55"
             kprep: "-std=gnu17 -Wno-error"
+          - machine: vuduo4kse
+            fetch: tar
+            url: "https://source.mynonpublic.com/vuplus/release/kernel/stblinux-4.1-1.17.tar.bz2"
+            sha: "18ecc79522f6b975c96cca7975eb31db93d2e8cfea6755451bba0a1a28feb0bd"
+            defconfig: "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-4.1.45/vuduo4kse/defconfig"
+            arch: arm
+            cross: "arm-linux-gnueabi-"
+            pkg: "gcc-arm-linux-gnueabi"
+            simd: neon
+            kflags: "-std=gnu11 -DDMXCSA_REBIND=23"
+            kprep: "-std=gnu17 -Wno-error -Wno-attribute-alias"
     name: ${{ matrix.machine }}
     env:
       MACHINE: ${{ matrix.machine }}
