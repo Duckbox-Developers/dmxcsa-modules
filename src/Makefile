@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Build against your target's kernel tree, out-of-tree:
+#
+#   make -C <kernel-source> O=<kernel-build-artifacts> \
+#        M=$PWD ARCH=<arch> CROSS_COMPILE=<cross-prefix> modules
+#
+# If it stops at "./scripts/recordmcount: No such file or directory", build the
+# host tools once, with the same -C and O:   ... scripts
+# (a full kernel or firmware build in that tree wipes them again)
+
+# the module is dmxcsa, so the main source must NOT be dmxcsa.c -
+# kbuild would then silently drop it from the link
+obj-m += dmxcsa.o
+
+# libdvbcsa's dvbcsa_bs_algo.c is deliberately absent: it keeps a 12 KB packet
+# buffer on the stack, which a kernel cannot afford. csa_kernel.c replaces it.
+# dvbcsa_bs_block.c and dvbcsa_bs_stream.c are absent for the same reason, the
+# working set their batch functions keep on the stack: csa_kernel.c compiles
+# the first in and stands in for the second.
+# dvbcsa_block/dvbcsa_key are needed even for the bitslice path - it borrows
+# the sbox and the key schedule (including the _ecm variant) from there.
+# a 32-bit word has its own stream transpose, as libdvbcsa's TRANSPOSE_32
+ifeq ($(DMXCSA_SIMD),uint32)
+  TRANSPOSE_STREAM := dvbcsa_bs_transpose_stream32.o
+else
+  TRANSPOSE_STREAM := dvbcsa_bs_transpose_stream.o
+endif
+
+dmxcsa-objs := main.o engine.o line.o csa_kernel.o csa_neon.o \
+	libdvbcsa/src/dvbcsa_block.o \
+	libdvbcsa/src/dvbcsa_key.o \
+	libdvbcsa/src/dvbcsa_bs_key.o \
+	libdvbcsa/src/dvbcsa_bs_transpose_block.o \
+	libdvbcsa/src/$(TRANSPOSE_STREAM)
+
+ccflags-y += -I$(src) -I$(src)/libdvbcsa/src \
+	     -I$(srctree)/drivers/media/dvb-core \
+	     -I$(srctree)/drivers/media/dvb/dvb-core \
+	     -include $(src)/kcompat.h
+
+# libdvbcsa is userspace C99 and declares variables mid-block. The kernel
+# turns that into an error; the sources stay untouched instead.
+ccflags-y += -Wno-declaration-after-statement
+
+# Bitslice backend, chosen per arch the same way the libdvbcsa build
+# configuration does: neon/simd/aarch64 -> neon, mips64 -> uint64, else uint32.
+# The build driver passes DMXCSA_SIMD; with nothing passed config.h keeps the
+# generic 64-bit word.
+#
+# NEON needs two things a userspace build does not. First the kernel's
+# -mgeneral-regs-only has to come off the objects that touch the SIMD word -
+# the bitslice sources and csa_kernel.o - but NOT main/engine/line, which must
+# stay general-registers only so nothing emits FP outside kernel_neon_begin().
+# ccflags-remove-y would be global and only exists from 5.4, so it is per
+# object here (4.9/4.4 have CFLAGS_REMOVE_<obj>.o). Second the batch and the
+# key schedule run inside kernel_neon_begin()/end() - see csa_kernel.c.
+NEON_OBJS := csa_kernel.o \
+	libdvbcsa/src/dvbcsa_bs_key.o \
+	libdvbcsa/src/dvbcsa_bs_transpose_block.o \
+	libdvbcsa/src/dvbcsa_bs_transpose_stream.o
+
+ifeq ($(DMXCSA_SIMD),neon)
+  ccflags-y += -DDVBCSA_USE_NEON
+  $(foreach o,$(NEON_OBJS),$(eval CFLAGS_REMOVE_$(notdir $(o)) += -mgeneral-regs-only))
+  ifeq ($(ARCH),arm)
+    # The 32-bit kernel builds soft-float; NEON intrinsics refuse that ABI.
+    # softfp keeps the soft-float calling convention (fp values in core regs,
+    # ABI-compatible with the kernel) but lets these objects emit NEON inside
+    # kernel_neon_begin()/end(). The per-object flag wins over the kernel's.
+    $(foreach o,$(NEON_OBJS),$(eval CFLAGS_$(notdir $(o)) += -mfpu=neon -mfloat-abi=softfp))
+  endif
+else ifeq ($(DMXCSA_SIMD),uint32)
+  ccflags-y += -DDVBCSA_USE_UINT32
+else ifeq ($(DMXCSA_SIMD),uint64)
+  ccflags-y += -DDVBCSA_USE_UINT64
+endif

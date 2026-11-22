@@ -1,0 +1,152 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * What main.c, engine.c and line.c share.
+ */
+#ifndef DMXCSA_H
+#define DMXCSA_H
+
+#define DMXCSA_VERSION	"2.0 beta"
+
+#include <linux/types.h>
+#include <linux/compiler.h>
+#include <linux/spinlock.h>
+
+#include <linux/ktime.h>
+#include <linux/version.h>
+
+/* what 3.14 does not have yet */
+#ifndef READ_ONCE
+#define READ_ONCE(x)		ACCESS_ONCE(x)
+#define WRITE_ONCE(x, v)	(ACCESS_ONCE(x) = (v))
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 17, 0)
+#include <linux/hrtimer.h>
+#define ktime_get_ns()		ktime_to_ns(ktime_get())
+#endif
+/* and what 3.4 does not have either */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 9, 0)
+#include <linux/fs.h>
+static inline struct inode *file_inode(const struct file *f)
+{
+	return f->f_path.dentry->d_inode;
+}
+#endif
+
+#include "dvbcsa/dvbcsa.h"
+
+#define TS_LEN		188
+#define BATCH_MAX	64
+#define MAX_SLOTS	16
+#define MAX_PIDS	8
+#define ALGO_CSA	0
+#define ALGO_CSA_ALT	3
+
+/* the two known csa-alt key tables, most common first */
+#define N_ECM_MODES	2
+extern const u8 ecm_modes[N_ECM_MODES];
+
+/*
+ * One descrambler of one ca node, as the CA client set it up. The ca hook writes the
+ * words and counts them; the keys are built from them by each engine, under
+ * the lock, where they are used.
+ */
+struct slot {
+	bool used;
+	u32 epoch;			/* counts the services this slot has held */
+	int algo;
+	int node;			/* N of the caN it was set up on */
+	u32 index;			/* descrambler index on that node */
+	u16 pid[MAX_PIDS];
+	int npid;
+
+	u8 cw[2][8];			/* [0] even, [1] odd */
+	bool have_cw[2];
+	u32 cw_gen[2];			/* counts the words, never reset */
+	unsigned long cw_jif[2];	/* when each word arrived */
+
+	u8 ecm_mode;			/* the key table */
+	bool mode_known;
+	int probe_next;			/* index into ecm_modes[] */
+
+	bool hw_off;			/* hardware descrambler kept out */
+
+	u64 pkts_in, pkts_done;
+};
+
+extern struct slot slots[MAX_SLOTS];
+extern spinlock_t slotlock;		/* the ca hook runs in another context */
+
+extern int debug;
+extern struct dvbcsa_bs_pkt_buf *pbuf;	/* under the lock */
+
+extern u64 st_scrambled, st_descrambled, st_nokey, st_probes;
+extern u64 st_pes_ok, st_pes_bad;
+
+/* what a viewer should be told, sent on as a uevent of the module */
+enum {
+	DMXCSA_EV_RAISED,	/* the delay grew for a late control word */
+	DMXCSA_EV_LIMIT,	/* a control word came late and the delay stays */
+	DMXCSA_EV_BADCW,	/* a control word does not open the service */
+	DMXCSA_EV_N
+};
+void dmxcsa_event(int what, int node);
+/* the decoder of a node starts over, as on a channel change */
+void dmxcsa_resync(int node);
+
+void say(const char *fmt, ...) __printf(1, 2);
+
+/* csa_kernel.c */
+void dmxcsa_decrypt(const struct dvbcsa_bs_key_s *, const struct dvbcsa_bs_batch_s *,
+		    unsigned int, struct dvbcsa_bs_pkt_buf *);
+void dmxcsa_key_set_ecm(unsigned char ecm, const unsigned char *cw,
+			struct dvbcsa_bs_key_s *key);
+const char *dmxcsa_bitslice(void);
+unsigned int dvbcsa_bs_batch_size(void);
+
+/* ------------------------------------------------------------- line.c */
+
+/*
+ * A playback delay: chunks go in with the time they arrived and come out once
+ * they are older than the delay. Not locked itself - every line is only
+ * touched under the module lock.
+ */
+struct line {
+	u8 *buf;
+	size_t size, max_size;
+	size_t slot;			/* the largest chunk so far, plus header */
+	size_t rd, wr;			/* oldest chunk, where the next one goes */
+	size_t head_off;		/* bytes of the oldest chunk already out */
+	u64 bytes_in, chunks, dropped;
+	unsigned int skips;		/* log rate limit */
+};
+
+int line_init(struct line *l, int delay_ms);
+void line_free(struct line *l);
+bool line_push(struct line *l, const u8 *data, size_t len, u64 now_ns, int delay_ms);
+/* Whole packets that are due, at most max bytes, into out. */
+size_t line_take(struct line *l, u8 *out, size_t max, u64 now_ns, int delay_ms);
+bool line_empty(const struct line *l);
+size_t line_used(const struct line *l);
+
+/* ----------------------------------------------------------- engine.c */
+
+/*
+ * The descrambler of one slot on one playback path: two registers per parity,
+ * the period followed through the stream, the word in force proved on the
+ * first pes start of a period.
+ */
+struct engine;
+
+struct engine *engine_new(int slot);
+void engine_free(struct engine *e);
+/* keep_unopened: towards a decoder a period nothing opens stays marked as it
+ * came, so the decoder skips it; a file wants the hole blanked. */
+void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopened);
+/* What the delay fell short by, in ms, cleared by reading. */
+int engine_take_late(struct engine *e);
+/* A raise pushes the periods in flight that much further out, and what was
+ * measured so far is covered by it. */
+void engine_credit(struct engine *e, int ms);
+int engine_slot(const struct engine *e);
+
+#endif

@@ -1,0 +1,2822 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * dmxcsa - descramble CSA-ALT in the kernel, invisibly to userspace.
+ *
+ * The hardware descrambler cannot do csa-alt, so that one service has to be
+ * descrambled in software. Everything else - free services, plain csa - never
+ * touches this module and stays on the hardware path exactly as it is.
+ *
+ * The arrangement is the one a userspace software descrambler uses, moved into
+ * the kernel:
+ *
+ *   the service's demux node stays on the tuner, untouched. Section filters,
+ *   the CA client's ecm filters, recordings: all as before.
+ *
+ *   we tap that node the way a recording does, descramble, and feed the
+ *   result into a second node that reads from its own dvr (the "shadow").
+ *
+ *   only the decoder's filters move: stopped on the service's node, started
+ *   again on the shadow. Whatever userspace does with those filters afterwards
+ *   is carried out on the shadow instead.
+ *
+ * No node ever changes its source while something is open on it, and no
+ * second node is put on the tuner. Both were tried and both upset the vendor
+ * driver: its bookkeeping of which hardware core a filter was started on does
+ * not survive a source change, and a second node on one tuner starves the
+ * first one's section filters.
+ *
+ * Keys, pids and the algorithm come from what the CA client writes to the ca
+ * device (pmt_mode 0..5, extended_cw_api = 1). Which of the two csa-alt key tables a
+ * service uses is not signalled anywhere, so it is tried: the right table
+ * turns a payload unit start into a pes start code, the wrong one into noise.
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/kallsyms.h>
+#include <linux/fs.h>
+#include <linux/file.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/kthread.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/sysfs.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/delay.h>
+#include <linux/vmalloc.h>
+#include <linux/ktime.h>
+#include <linux/sched.h>
+#include <linux/dvb/dmx.h>
+#include <linux/dvb/video.h>
+#include <linux/dvb/audio.h>
+
+#include "dvbdev.h"
+#include "dmxdev.h"
+#include "dmxcsa.h"
+
+#define BUFSZ		(TS_LEN * 348)
+#define TAP_BUFFER	(2 * 1024 * 1024)
+#define MAX_CA		24
+#define MAX_NODES	32
+#define MAX_DEC		16
+#define MAX_TAP		16
+#define MAX_RDR		16
+#define RBUFSZ		(TS_LEN * 1024)
+
+/* the playback delay, as a userspace software descrambler has it */
+#define MAX_DELAY_MS		5000
+#define AUTO_START_MS		100	/* small, so zapping stays quick */
+#define RAISE_MARGIN_MS		100
+
+const u8 ecm_modes[N_ECM_MODES] = { 0x04, 0x0a };
+
+static int adapter;
+module_param(adapter, int, 0444);
+
+/* userspace hands out the first nodes for live and the last ones for playback,
+ * so one from the middle is the least likely to be asked for */
+static int shadow = -1;
+module_param(shadow, int, 0444);
+MODULE_PARM_DESC(shadow, "demux node the decoder runs on while we descramble, -1 = one nobody else has used, near the middle");
+
+static int enabled = 1;
+module_param(enabled, int, 0644);
+MODULE_PARM_DESC(enabled, "0 = stay out entirely");
+
+int debug;
+module_param(debug, int, 0644);
+MODULE_PARM_DESC(debug, "1 = log table probes and bad pes starts, 2 = also every pes filter, 3 = also every ca call");
+
+/* -1 automatic: starts small and grows by what a late control word measured;
+ * a fixed value is the user's and never grows. Read when a service starts. */
+static int delay = -1;
+module_param(delay, int, 0644);
+MODULE_PARM_DESC(delay, "playback delay for csa-alt in ms: -1 automatic, 0 off, up to 5000 fixed");
+
+/* Some drivers take a pid back only from the one pid channel they
+ * last saw for it; a channel freed before that keeps the old service's keys
+ * and descrambles whatever pid gets it next. There every filter start on a
+ * node with csa-alt pids puts their channels back on the clear path. */
+#ifndef DMXCSA_RELINK
+#define DMXCSA_RELINK	0
+#endif
+static int relink = DMXCSA_RELINK;
+module_param(relink, int, 0644);
+MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken back after every filter start, so a channel the driver left on old keys lets them through");
+
+#ifndef DMXCSA_REBIND
+#define DMXCSA_REBIND	0
+#endif
+/* what is replayed on a decoder whose filters moved, as its owner set it up */
+#define REBIND_PLAY	1	/* stop before, play after */
+#define REBIND_SOURCE	2	/* select its source again */
+#define REBIND_TYPE	4	/* set its stream type again */
+#define REBIND_NOCLOCK	16	/* no clock reference on the shadow */
+#define REBIND_STARTSEQ	32	/* started the way userspace starts it */
+static int rebind = DMXCSA_REBIND;
+module_param(rebind, int, 0644);
+MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence; set per build target");
+
+/* ---------------------------------------------------------------- state */
+
+struct slot slots[MAX_SLOTS];
+DEFINE_SPINLOCK(slotlock);
+
+/* ------------------------------------------------------------- ca hook */
+
+struct ca_pid_k   { u32 pid; s32 index; };
+struct ca_descr_k { u32 index; u32 parity; u8 cw[8]; };
+struct ca_mode_k  { u32 index; int algo; int cipher_mode; };
+struct ca_data_k  { u32 index; int parity; int data_type; u32 length; u8 *data; };
+
+#define CA_SET_DESCR_		_IOW('o', 134, struct ca_descr_k)
+#define CA_SET_PID_		_IOW('o', 135, struct ca_pid_k)
+#define CA_SET_DESCR_MODE_	_IOW('o', 136, struct ca_mode_k)
+#define CA_SET_DESCR_DATA_	_IOW('o', 137, struct ca_data_k)
+
+struct cahook {
+	struct file_operations *fops;
+	long (*orig)(struct file *, unsigned int, unsigned long);
+	int minor;
+	int id;		/* N of caN */
+};
+
+static struct cahook cah[MAX_CA];
+static int ncah;
+static atomic_t ca_inflight = ATOMIC_INIT(0);
+static int last_ca_id = -1;	/* node the last ca ioctl came in on */
+
+/* ------------------------------------------------------- decoder nodes */
+
+/*
+ * Some drivers tie a decoder to the demux its filters ran on when
+ * the decoder was started, not to where they run now. There a decoder whose
+ * filters moved has to be started again - through the file of its owner,
+ * which only the decoder's own nodes show us.
+ */
+#define MAX_AV		8
+
+struct avdev {
+	struct file_operations *fops;
+	long (*orig)(struct file *, unsigned int, unsigned long);
+	int (*release_orig)(struct inode *, struct file *);
+	int minor;
+	int id;
+	bool video;
+	struct file *owner;	/* the file that started it, under avlock */
+	bool playing, frozen;
+	struct file *held;	/* stopped by us, to be started again */
+	unsigned long source, type;	/* as the last caller set them */
+	bool have_source, have_type;
+};
+
+static struct avdev av[MAX_AV];
+static int nav;
+static DEFINE_SPINLOCK(avlock);
+/* the owner's calls wait while a decoder is closed and opened under it */
+static DECLARE_RWSEM(av_sem);
+static atomic_t av_inflight = ATOMIC_INIT(0);
+static u64 st_restarts;
+
+static struct avdev *av_by_minor(int minor)
+{
+	int i;
+
+	for (i = 0; i < nav; i++)
+		if (av[i].minor == minor)
+			return &av[i];
+	return NULL;
+}
+
+static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	struct avdev *a = av_by_minor(iminor(file_inode(f)));
+	unsigned long flags;
+	bool locked;
+	long ret;
+
+	if (!a)
+		return -ENODEV;
+	atomic_inc(&av_inflight);
+	/* only what changes the decoder waits for our restart. A call that
+	 * reads may block for good: on some drivers a userspace reader sits in
+	 * one on every decoder, waiting for the next command - holding the lock there
+	 * would let no restart and then no call of the owner through. */
+	locked = !(_IOC_DIR(cmd) & _IOC_READ);
+	if (locked)
+		down_read(&av_sem);
+	ret = a->orig(f, cmd, arg);
+	if (locked)
+		up_read(&av_sem);
+	/* what the owner does with its decoder, the polling left out */
+	if (debug > 1 && !(_IOC_DIR(cmd) & _IOC_READ))
+		pr_info("dmxcsa: %s%d %p ioctl %02x arg %lx -> %ld\n", a->video ? "video" : "audio",
+			a->id, f, _IOC_NR(cmd), arg, ret);
+	if (!ret) {
+		spin_lock_irqsave(&avlock, flags);
+		switch (cmd) {
+		case VIDEO_SELECT_SOURCE:
+		case AUDIO_SELECT_SOURCE:
+			a->source = arg;
+			a->have_source = true;
+			break;
+		case VIDEO_SET_STREAMTYPE:
+		case AUDIO_SET_BYPASS_MODE:
+			a->type = arg;
+			a->have_type = true;
+			break;
+		case VIDEO_PLAY:
+		case AUDIO_PLAY:
+			a->owner = f;
+			a->playing = true;
+			a->frozen = false;
+			break;
+		case VIDEO_STOP:
+		case AUDIO_STOP:
+			if (a->owner == f)
+				a->playing = false;
+			break;
+		case VIDEO_FREEZE:
+		case AUDIO_PAUSE:
+			if (a->owner == f)
+				a->frozen = true;
+			break;
+		case VIDEO_CONTINUE:
+		case AUDIO_CONTINUE:
+			if (a->owner == f)
+				a->frozen = false;
+			break;
+		}
+		spin_unlock_irqrestore(&avlock, flags);
+	}
+	atomic_dec(&av_inflight);
+	return ret;
+}
+
+static int av_release_hook(struct inode *ino, struct file *f)
+{
+	struct avdev *a = av_by_minor(iminor(ino));
+	unsigned long flags;
+	int ret;
+
+	if (!a)
+		return 0;
+	if (debug > 1)
+		pr_info("dmxcsa: %s%d %p closed\n", a->video ? "video" : "audio", a->id, f);
+	atomic_inc(&av_inflight);
+	spin_lock_irqsave(&avlock, flags);
+	if (a->owner == f) {
+		a->owner = NULL;
+		a->playing = false;
+	}
+	spin_unlock_irqrestore(&avlock, flags);
+	down_read(&av_sem);
+	ret = a->release_orig ? a->release_orig(ino, f) : 0;
+	up_read(&av_sem);
+	atomic_dec(&av_inflight);
+	return ret;
+}
+
+/* stop a running decoder through its owner's file, and keep that file */
+static void av_hold(bool video, int id)
+{
+	struct avdev *a = NULL;
+	struct file *f = NULL;
+	unsigned long flags;
+	int i;
+
+	for (i = 0; i < nav; i++)
+		if (av[i].video == video && av[i].id == id)
+			a = &av[i];
+	if (!a || a->held)
+		return;
+	spin_lock_irqsave(&avlock, flags);
+	/* a file whose last reference is gone is on its way out */
+	if (a->owner && a->playing && !a->frozen &&
+	    atomic_long_inc_not_zero(&a->owner->f_count))
+		f = a->owner;
+	spin_unlock_irqrestore(&avlock, flags);
+	if (!f)
+		return;
+	down_write(&av_sem);
+	a->orig(f, video ? VIDEO_STOP : AUDIO_STOP, video ? 1 : 0);
+	if ((rebind & REBIND_SOURCE) && a->have_source)
+		a->orig(f, video ? VIDEO_SELECT_SOURCE : AUDIO_SELECT_SOURCE, a->source);
+	if ((rebind & REBIND_TYPE) && a->have_type)
+		a->orig(f, video ? VIDEO_SET_STREAMTYPE : AUDIO_SET_BYPASS_MODE, a->type);
+	up_write(&av_sem);
+	a->held = f;
+}
+
+/* start what we stopped, unless its owner has stopped it meanwhile */
+static void av_start(struct avdev *a, int step)
+{
+	struct file *f = a->held;
+	unsigned long flags;
+	bool play;
+
+	if (!f)
+		return;
+	spin_lock_irqsave(&avlock, flags);
+	play = a->owner == f && a->playing;
+	spin_unlock_irqrestore(&avlock, flags);
+	if (!play)
+		return;
+	if (!(rebind & REBIND_STARTSEQ)) {
+		if (step == 1)
+			a->orig(f, a->video ? VIDEO_PLAY : AUDIO_PLAY, 0);
+		return;
+	}
+	/* the full start sequence: sound paused and played, then the picture
+	 * frozen, played at normal speed and let go, and the sound let go last */
+	if (a->video && step == 1) {
+		a->orig(f, VIDEO_FREEZE, 0);
+		a->orig(f, VIDEO_PLAY, 0);
+		a->orig(f, VIDEO_SLOWMOTION, 0);
+		a->orig(f, VIDEO_FAST_FORWARD, 0);
+		a->orig(f, VIDEO_CONTINUE, 0);
+	} else if (!a->video && step == 0) {
+		a->orig(f, AUDIO_PAUSE, 0);
+		a->orig(f, AUDIO_PLAY, 0);
+	} else if (!a->video && step == 2) {
+		a->orig(f, AUDIO_CONTINUE, 0);
+	}
+}
+
+static void av_release_held(void)
+{
+	int i, step;
+
+	for (step = 0; step < 3; step++)
+		for (i = 0; i < nav; i++)
+			av_start(&av[i], step);
+	for (i = 0; i < nav; i++) {
+		if (!av[i].held)
+			continue;
+		fput(av[i].held);
+		av[i].held = NULL;
+		st_restarts++;
+	}
+}
+
+/*
+ * How much picture time the first video decoder shows per second, asked
+ * through its owner's file once a second while debug is on: 1000 is a picture
+ * running at speed.
+ */
+#ifndef VIDEO_GET_PTS
+#define VIDEO_GET_PTS	_IOR('o', 57, __u64)
+#endif
+#define PTS_HIST	12
+static int pts_hist[PTS_HIST];	/* ms of picture per second, -1 = no answer */
+static unsigned int pts_hist_n;
+static u64 pts_prev;
+static unsigned long pts_jif;
+static bool pts_have;
+
+static void pts_sample(void)
+{
+	struct avdev *a = NULL;
+	struct file *f = NULL;
+	unsigned long flags, now = jiffies;
+	mm_segment_t old;
+	u64 pts = 0;
+	long r;
+	int i, ms = -1;
+
+	if (!debug || (pts_jif && time_before(now, pts_jif + HZ)))
+		return;
+	for (i = 0; i < nav; i++)
+		if (av[i].video && av[i].id == 0)
+			a = &av[i];
+	if (!a)
+		return;
+	spin_lock_irqsave(&avlock, flags);
+	if (a->owner && a->playing && atomic_long_inc_not_zero(&a->owner->f_count))
+		f = a->owner;
+	spin_unlock_irqrestore(&avlock, flags);
+	if (f) {
+		down_read(&av_sem);
+		old = get_fs();
+		set_fs(KERNEL_DS);
+		r = a->orig(f, VIDEO_GET_PTS, (unsigned long)&pts);
+		set_fs(old);
+		up_read(&av_sem);
+		fput(f);
+		if (!r) {
+			if (pts_have && pts_jif) {
+				u64 d = (pts - pts_prev) & 0x1ffffffffULL;
+				unsigned int wall = jiffies_to_msecs(now - pts_jif);
+
+				/* a jump backwards shows as a huge step forwards */
+				if (d > 0x100000000ULL)
+					d = 0;
+				ms = wall ? (int)div_u64(div_u64(d, 90) * 1000, wall) : 0;
+			}
+			pts_prev = pts;
+			pts_have = true;
+		} else {
+			pts_have = false;
+		}
+	} else {
+		pts_have = false;
+	}
+	pts_jif = now;
+	pts_hist[pts_hist_n++ % PTS_HIST] = ms;
+}
+
+/* ------------------------------------------------------------ data path */
+
+/* a decoder filter somebody set up on a demux node */
+struct decf {
+	struct file *f;		/* theirs - listed only between its first
+				 * ioctl and its release, see dmx_release_hook */
+	int node;
+	struct dmx_pes_filter_params par;
+	bool running;
+	bool back;		/* on its way back to its own node */
+	struct file *sh;	/* our stand-in on the shadow node, or NULL */
+};
+
+static struct decf dec[MAX_DEC];
+
+/* somebody else's transport stream tap on a demux node: a recording, a
+ * timeshift, a stream going out over the network */
+struct rdrf {
+	struct file *f;		/* listed only until its release, like decf */
+	int node;
+	struct pbpath *p;		/* its delay and descramblers, under the lock */
+};
+
+static struct rdrf rdr[MAX_RDR];
+static DEFINE_SPINLOCK(rdrlock);
+static u8 *rbuf;		/* their data while we work on it; under lock */
+static DEFINE_MUTEX(lock);	/* dec[] and the whole path */
+
+static struct task_struct *worker;
+static char *buf;		/* what the tap brought */
+static char *obuf;		/* what the delay line releases */
+struct dvbcsa_bs_pkt_buf *pbuf;
+static struct file *f_tap, *f_dvr;
+static struct file *f_stc;	/* the shadow, for clock queries */
+static int stc_shift_ms;	/* the decoder's time stamps moved on by this */
+static DEFINE_SPINLOCK(stclock);
+static int act_node = -1;	/* node whose decoder runs on the shadow */
+static u16 tap_pid[MAX_TAP];
+static int tap_n;
+static unsigned long retry_jif;
+
+static int n_nodes;			/* demux nodes on our adapter */
+static int foreign_src[MAX_NODES];	/* source others set last, -1 = never */
+static bool shadow_fixed;		/* given at load, kept whatever happens */
+static bool shadow_lost;		/* its dvr went away under us */
+static bool path_stale;			/* a dark period ended; set up anew */
+
+/* one table shared by all demux nodes, or a copy per node (4.4 makes one
+ * for every device it registers) - either way the same functions */
+static struct file_operations *dmx_fops[MAX_NODES];
+static int n_dmx_fops;
+static long (*dmx_orig)(struct file *, unsigned int, unsigned long);
+static int (*dmx_release_orig)(struct inode *, struct file *);
+static ssize_t (*dmx_read_orig)(struct file *, char __user *, size_t, loff_t *);
+static int dmx_minor[MAX_NODES];
+static atomic_t dmx_inflight = ATOMIC_INIT(0);
+
+static u64 st_reads, st_bytes, st_writes, st_werrs;
+static long st_werr_last;	/* what the last failed write got back */
+u64 st_scrambled, st_descrambled, st_nokey, st_probes;
+static u64 st_ioctl, st_ioctl_known;
+static u64 st_cw[2], st_cw_zero, st_cw_same;
+u64 st_pes_ok, st_pes_bad;
+static u64 st_moved, st_back, st_carried, st_stc;
+static u64 st_relinks;
+static u64 st_rd_reads, st_rd_bytes;
+static u32 last_nr[6];
+static int last_nr_i;
+static char lastmsg[160];
+
+/* from csa_kernel.c */
+struct dvbcsa_bs_pkt_buf *dmxcsa_buf_alloc(void);
+void dmxcsa_buf_free(struct dvbcsa_bs_pkt_buf *b);
+
+static struct file *open_dev(const char *kind, int nr, int flags);
+
+void say(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(lastmsg, sizeof(lastmsg), fmt, ap);
+	va_end(ap);
+	pr_info("dmxcsa: %s\n", lastmsg);
+}
+
+/* the slots we descramble ourselves - everything else is the hardware's */
+static bool ours(const struct slot *s)
+{
+	return s->algo == ALGO_CSA_ALT;
+}
+
+/*
+ * A descrambler index is counted per ca node - two services on two nodes both
+ * get index 0 - so a slot is known by node and index together. Call with
+ * slotlock held.
+ */
+static struct slot *slot_get(int node, u32 index, bool create)
+{
+	struct slot *s;
+	int i, free = -1;
+
+	for (i = 0; i < MAX_SLOTS; i++) {
+		if (slots[i].used && slots[i].node == node &&
+		    slots[i].index == index)
+			return &slots[i];
+		if (!slots[i].used && free < 0)
+			free = i;
+	}
+	if (!create || free < 0)
+		return NULL;
+
+	s = &slots[free];
+	s->used = true;
+	s->epoch++;
+	s->node = node;
+	s->index = index;
+	s->npid = 0;
+	s->algo = ALGO_CSA;
+	s->hw_off = false;
+	s->mode_known = false;
+	s->probe_next = 0;
+	s->ecm_mode = ecm_modes[0];
+	s->have_cw[0] = s->have_cw[1] = false;
+	s->pkts_in = s->pkts_done = 0;
+	return s;
+}
+
+/* the slot of ours that a pid on a node belongs to */
+static struct slot *slot_for_pid(int node, u16 pid)
+{
+	int i, j;
+
+	for (i = 0; i < MAX_SLOTS; i++) {
+		if (!slots[i].used || slots[i].node != node || !ours(&slots[i]))
+			continue;
+		for (j = 0; j < slots[i].npid; j++)
+			if (slots[i].pid[j] == pid)
+				return &slots[i];
+	}
+	return NULL;
+}
+
+/* is anything on this node ours to descramble */
+static bool node_has_alt(int node)
+{
+	int i;
+
+	for (i = 0; i < MAX_SLOTS; i++)
+		if (slots[i].used && slots[i].node == node &&
+		    slots[i].npid && ours(&slots[i]))
+			return true;
+	return false;
+}
+
+/* ---------------------------------------------------------- ca ioctls */
+
+/*
+ * For trying out what late and wrong words do, with the next new csa-alt
+ * word: a number holds it back that many ms, as a slow card or server
+ * delivers it, at most as long as the delay can grow - the delay grows,
+ * and where it cannot any more (fixed, or at its ceiling) that is told;
+ * "bad" forges it (BA D0 ...), and it stands until the next word of its
+ * parity. echo 3000 > /sys/module/dmxcsa/parameters/test_cw
+ */
+static int test_hold_ms;	/* armed: hold the next word this long */
+static bool test_bad;		/* armed: forge the next word */
+static struct {
+	bool on;
+	int node, index, parity;
+	u32 epoch;
+	u8 cw[8];
+	unsigned long due;
+} held;
+
+static int test_cw_set(const char *val, const struct kernel_param *kp)
+{
+	char buf[16];
+	int ms;
+
+	strlcpy(buf, val, sizeof(buf));
+	strim(buf);
+	if (!strcmp(buf, "bad")) {
+		WRITE_ONCE(test_bad, true);
+		return 0;
+	}
+	if (kstrtoint(buf, 10, &ms) || ms < 100 || ms > MAX_DELAY_MS)
+		return -EINVAL;
+	WRITE_ONCE(test_hold_ms, ms);
+	return 0;
+}
+
+static int test_cw_get(char *buf, const struct kernel_param *kp)
+{
+	if (READ_ONCE(test_bad))
+		return sprintf(buf, "bad\n");
+	if (READ_ONCE(test_hold_ms))
+		return sprintf(buf, "%d\n", test_hold_ms);
+	return sprintf(buf, "\n");
+}
+
+static const struct kernel_param_ops test_cw_ops = {
+	.set = test_cw_set,
+	.get = test_cw_get,
+};
+module_param_cb(test_cw, &test_cw_ops, NULL, 0644);
+MODULE_PARM_DESC(test_cw, "for testing, the next control word: a number of ms (100-5000) holds it back that long, \"bad\" makes it wrong");
+
+/* under slotlock; the word is new */
+static void fake_word(const struct slot *s, int p, u8 *cw)
+{
+	if (!READ_ONCE(test_bad) || s->algo != ALGO_CSA_ALT)
+		return;
+	cw[0] = 0xba;
+	cw[1] = 0xd0;
+	WRITE_ONCE(test_bad, false);
+	say("%s cw forged for testing", p ? "odd" : "even");
+}
+
+/* under slotlock */
+static void cw_store(struct slot *s, int p, const u8 *cw)
+{
+	memcpy(s->cw[p], cw, 8);
+	s->have_cw[p] = true;
+	s->cw_gen[p]++;
+	s->cw_jif[p] = jiffies;
+	st_cw[p]++;
+}
+
+/* under slotlock; the word is new. True when it is kept back for now. */
+static bool hold_word(const struct slot *s, int p, const u8 *cw)
+{
+	int ms;
+
+	if (held.on && held.node == s->node && held.index == s->index &&
+	    held.parity == p) {
+		if (!memcmp(held.cw, cw, 8))
+			return true;
+		held.on = false;
+		say("%s cw held back for testing was overtaken by the next one",
+		    p ? "odd" : "even");
+	}
+	ms = READ_ONCE(test_hold_ms);
+	if (!ms || held.on || s->algo != ALGO_CSA_ALT)
+		return false;
+	held.node = s->node;
+	held.index = s->index;
+	held.parity = p;
+	held.epoch = s->epoch;
+	memcpy(held.cw, cw, 8);
+	held.due = jiffies + msecs_to_jiffies(ms);
+	held.on = true;
+	WRITE_ONCE(test_hold_ms, 0);
+	say("%s cw held back %d ms for testing", p ? "odd" : "even", ms);
+	return true;
+}
+
+/* from the worker: a held word whose time has come */
+static void hold_tell(void)
+{
+	unsigned long flags;
+	struct slot *s;
+
+	if (!READ_ONCE(held.on) || time_before(jiffies, held.due))
+		return;
+	spin_lock_irqsave(&slotlock, flags);
+	if (held.on) {
+		held.on = false;
+		s = slot_get(held.node, held.index, false);
+		if (s && s->epoch == held.epoch)
+			cw_store(s, held.parity, held.cw);
+	}
+	spin_unlock_irqrestore(&slotlock, flags);
+}
+
+static void ca_seen(int node, unsigned int cmd, unsigned long arg)
+{
+	unsigned long flags;
+
+	st_ioctl++;
+	last_nr[last_nr_i++ % 6] = (_IOC_NR(cmd) << 16) | _IOC_SIZE(cmd);
+
+	switch (cmd) {
+	case CA_SET_PID_: {
+		struct ca_pid_k p;
+		struct slot *s;
+		int i;
+
+		if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
+			return;
+		if (p.index < 0) {
+			/* index -1 means drop; clear the pid on this node */
+			spin_lock_irqsave(&slotlock, flags);
+			for (i = 0; i < MAX_SLOTS; i++) {
+				int j, k;
+
+				if (!slots[i].used || slots[i].node != node)
+					continue;
+				for (j = 0; j < slots[i].npid; j++) {
+					if (slots[i].pid[j] != p.pid)
+						continue;
+					for (k = j; k + 1 < slots[i].npid; k++)
+						slots[i].pid[k] = slots[i].pid[k + 1];
+					slots[i].npid--;
+					break;
+				}
+				/* service gone: the next one on this index is
+				 * plain until its mode says otherwise */
+				if (slots[i].used && !slots[i].npid) {
+					slots[i].used = false;
+					slots[i].algo = ALGO_CSA;
+					slots[i].hw_off = false;
+					slots[i].mode_known = false;
+					slots[i].probe_next = 0;
+					slots[i].have_cw[0] = slots[i].have_cw[1] = false;
+				}
+			}
+			spin_unlock_irqrestore(&slotlock, flags);
+			return;
+		}
+
+		spin_lock_irqsave(&slotlock, flags);
+		s = slot_get(node, p.index, true);
+		if (!s) {
+			spin_unlock_irqrestore(&slotlock, flags);
+			return;
+		}
+		for (i = 0; i < s->npid; i++)
+			if (s->pid[i] == p.pid)
+				break;
+		if (i == s->npid && s->npid < MAX_PIDS)
+			s->pid[s->npid++] = (u16)p.pid;
+		spin_unlock_irqrestore(&slotlock, flags);
+		st_ioctl_known++;
+		break;
+	}
+	case CA_SET_DESCR_MODE_: {
+		struct ca_mode_k m;
+		struct slot *s;
+
+		if (copy_from_user(&m, (void __user *)arg, sizeof(m)))
+			return;
+
+		spin_lock_irqsave(&slotlock, flags);
+		s = slot_get(node, m.index, true);
+		if (s && s->algo != m.algo) {
+			s->algo = m.algo;
+			/* a fresh service: forget what we thought we knew */
+			s->epoch++;
+			s->mode_known = false;
+			s->probe_next = 0;
+			s->ecm_mode = ecm_modes[0];
+		}
+		spin_unlock_irqrestore(&slotlock, flags);
+		st_ioctl_known++;
+		break;
+	}
+	case CA_SET_DESCR_: {
+		struct ca_descr_k d;
+		struct slot *s;
+		int p, i;
+
+		if (copy_from_user(&d, (void __user *)arg, sizeof(d)))
+			return;
+		if (d.parity > 1)
+			return;
+		p = d.parity;
+
+		/* the CA client sends CA_SET_DESCR for both parities, but the half it
+		 * did not renew is all zeroes - that is no key for this parity.
+		 * Storing it would descramble with zeroes, so it is dropped. */
+		for (i = 0; i < 8; i++)
+			if (d.cw[i])
+				break;
+		if (i == 8) {
+			st_cw_zero++;
+			return;
+		}
+
+		spin_lock_irqsave(&slotlock, flags);
+		s = slot_get(node, d.index, true);
+		if (!s) {
+			spin_unlock_irqrestore(&slotlock, flags);
+			return;
+		}
+		if (!memcmp(s->cw[p], d.cw, 8) && s->have_cw[p]) {
+			/* the word in force once more changes nothing */
+			spin_unlock_irqrestore(&slotlock, flags);
+			st_cw_same++;
+			return;
+		}
+		fake_word(s, p, d.cw);
+		if (!hold_word(s, p, d.cw))
+			cw_store(s, p, d.cw);
+		spin_unlock_irqrestore(&slotlock, flags);
+		st_ioctl_known++;
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static struct cahook *cah_by_minor(int minor)
+{
+	int i;
+
+	for (i = 0; i < ncah; i++)
+		if (cah[i].minor == minor)
+			return &cah[i];
+	return NULL;
+}
+
+static long korig(struct cahook *h, struct file *f, unsigned int cmd, void *karg)
+{
+	mm_segment_t old = get_fs();
+	long r;
+
+	set_fs(KERNEL_DS);
+	r = h->orig(f, cmd, (unsigned long)karg);
+	set_fs(old);
+	return r;
+}
+
+/*
+ * Some drivers keep one pid channel per pid. A channel freed while its
+ * pid is still given out stays on that slot's keys, and the pid that gets it
+ * next is run through plain csa - a csa-alt pid reaches us wrecked. Linking a
+ * pid to its slot and taking it back at once puts the channel the driver last
+ * gave it on the clear path, so this follows every filter start on a node
+ * with csa-alt pids.
+ */
+static void relink_node(int node)
+{
+	struct ca_pid_k on[32];
+	struct cahook *h = NULL;
+	unsigned long flags;
+	struct file *f;
+	int i, j, n = 0;
+
+	if (!relink || node < 0)
+		return;
+	spin_lock_irqsave(&slotlock, flags);
+	for (i = 0; i < MAX_SLOTS; i++) {
+		if (!slots[i].used || slots[i].node != node || !ours(&slots[i]))
+			continue;
+		for (j = 0; j < slots[i].npid && n < ARRAY_SIZE(on); j++) {
+			on[n].pid = slots[i].pid[j];
+			on[n].index = slots[i].index;
+			n++;
+		}
+	}
+	spin_unlock_irqrestore(&slotlock, flags);
+	if (!n)
+		return;
+
+	f = open_dev("ca", node, O_RDWR | O_NONBLOCK);
+	if (!f)
+		return;
+	for (i = 0; i < ncah; i++)
+		if (cah[i].fops == f->f_op)
+			h = &cah[i];
+	for (i = 0; h && i < n; i++) {
+		struct ca_pid_k off = { on[i].pid, -1 };
+
+		korig(h, f, CA_SET_PID_, &on[i]);
+		korig(h, f, CA_SET_PID_, &off);
+	}
+	filp_close(f, NULL);
+	st_relinks += n;
+	if (debug >= 3)
+		say("ca%d: %d pids relinked", node, n);
+}
+
+/*
+ * A csa-alt service is ours alone. Given its pids and control words, the
+ * hardware descrambler runs plain csa over those packets and wrecks them
+ * before we get to see them. So it is told nothing about such a slot - and
+ * since the pids arrive before the mode does, they are taken back again.
+ * Returns true when the call is answered here and must not go on.
+ */
+static bool keep_from_hw(struct cahook *h, struct file *f, unsigned int cmd,
+			 unsigned long arg)
+{
+	struct ca_pid_k pids[MAX_PIDS];
+	unsigned long flags;
+	struct slot *s;
+	int i, n = 0;
+	bool off;
+
+	switch (cmd) {
+	case CA_SET_DESCR_MODE_: {
+		struct ca_mode_k m;
+		bool alt;
+
+		if (copy_from_user(&m, (void __user *)arg, sizeof(m)))
+			return false;
+		alt = m.algo == ALGO_CSA_ALT;
+
+		spin_lock_irqsave(&slotlock, flags);
+		s = slot_get(h->id, m.index, false);
+		if (s && s->hw_off != alt) {
+			s->hw_off = alt;
+			for (i = 0; i < s->npid; i++) {
+				pids[n].pid = s->pid[i];
+				pids[n].index = alt ? -1 : (s32)m.index;
+				n++;
+			}
+		}
+		spin_unlock_irqrestore(&slotlock, flags);
+
+		for (i = 0; i < n; i++)
+			korig(h, f, CA_SET_PID_, &pids[i]);
+
+		/* the vendor driver does not know this call at all and says
+		 * EINVAL on every zap. Plain csa is what it does anyway and
+		 * csa-alt is ours, so both are honoured - report that. */
+		return alt || m.algo == ALGO_CSA;
+	}
+	case CA_SET_PID_: {
+		struct ca_pid_k q;
+
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q)))
+			return false;
+		if (q.index < 0)
+			return false;	/* removals always reach the hardware */
+		spin_lock_irqsave(&slotlock, flags);
+		s = slot_get(h->id, q.index, false);
+		off = s && s->hw_off;
+		spin_unlock_irqrestore(&slotlock, flags);
+		return off;
+	}
+	case CA_SET_DESCR_: {
+		struct ca_descr_k d;
+
+		if (copy_from_user(&d, (void __user *)arg, sizeof(d)))
+			return false;
+		spin_lock_irqsave(&slotlock, flags);
+		s = slot_get(h->id, d.index, false);
+		off = s && s->hw_off;
+		spin_unlock_irqrestore(&slotlock, flags);
+		return off;
+	}
+	default:
+		return false;
+	}
+}
+
+/* debug 3: every ca call and where it went */
+static void ca_trace(int node, unsigned int cmd, unsigned long arg, const char *to, long ret)
+{
+	union { struct ca_pid_k p; struct ca_mode_k m; struct ca_descr_k d; } u;
+
+	switch (cmd) {
+	case CA_SET_PID_:
+		if (!copy_from_user(&u.p, (void __user *)arg, sizeof(u.p)))
+			say("TRACE ca%d pid %04x idx %d -> %s %ld", node, u.p.pid, u.p.index, to, ret);
+		break;
+	case CA_SET_DESCR_MODE_:
+		if (!copy_from_user(&u.m, (void __user *)arg, sizeof(u.m)))
+			say("TRACE ca%d mode idx %u algo %d -> %s %ld", node, u.m.index, u.m.algo, to, ret);
+		break;
+	case CA_SET_DESCR_:
+		if (!copy_from_user(&u.d, (void __user *)arg, sizeof(u.d)))
+			say("TRACE ca%d cw idx %u par %u %02x%02x -> %s %ld", node, u.d.index, u.d.parity, u.d.cw[0], u.d.cw[1], to, ret);
+		break;
+	default:
+		say("TRACE ca%d cmd %08x -> %s %ld", node, cmd, to, ret);
+	}
+}
+
+static long ca_hook(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	struct cahook *h = cah_by_minor(iminor(file_inode(f)));
+	long ret = 0;
+
+	if (!h || !h->orig)
+		return -ENOTTY;
+
+	atomic_inc(&ca_inflight);
+	last_ca_id = h->id;
+	ca_seen(h->id, cmd, arg);
+	if (!keep_from_hw(h, f, cmd, arg)) {
+		ret = h->orig(f, cmd, arg);
+		if (debug >= 3)
+			ca_trace(h->id, cmd, arg, "hw", ret);
+	} else if (debug >= 3)
+		ca_trace(h->id, cmd, arg, "held", 0);
+	atomic_dec(&ca_inflight);
+	return ret;
+}
+
+/* ------------------------------------------------------- kernel file io */
+
+static ssize_t kread(struct file *f, char *b, size_t n)
+{
+	mm_segment_t old = get_fs();
+	loff_t pos = 0;
+	ssize_t r;
+
+	set_fs(KERNEL_DS);
+	r = vfs_read(f, b, n, &pos);
+	set_fs(old);
+	return r;
+}
+
+static ssize_t kwrite(struct file *f, const char *b, size_t n)
+{
+	mm_segment_t old = get_fs();
+	loff_t pos = 0;
+	ssize_t r;
+
+	set_fs(KERNEL_DS);
+	r = vfs_write(f, b, n, &pos);
+	set_fs(old);
+	return r;
+}
+
+/* ------------------------------------------------------------ the paths */
+
+/*
+ * A playback path is one way the service's packets leave us: the decoder fed
+ * through the shadow, or a reader - a recording, a timeshift, a stream, and
+ * where userspace plays the sound itself, the sound. Each path runs its own
+ * delay line and its own descrambler per slot.
+ *
+ * The delay itself belongs to the service's node and is the same for every
+ * path on it, so that a picture and a sound read from that node stay
+ * together. It is set when the first path on the node starts.
+ */
+struct pbpath {
+	int node;
+	bool decoder;			/* the shadow's feed, not a reader */
+	bool delayed;
+	int shift_pending;		/* raised, not yet in the timestamps */
+	int shift_ms;			/* what the decoder's timestamps are moved by */
+	struct line line;
+	struct engine *eng[MAX_SLOTS];
+};
+
+struct nodedelay {
+	int ms;				/* in force */
+	bool automatic;
+	int paths;
+	u64 raises;
+	int last_late;
+	unsigned int limits;		/* log rate limit */
+};
+
+static struct nodedelay nd[MAX_NODES];
+static struct pbpath *live;		/* the decoder's, while it runs on the shadow */
+
+static struct pbpath *path_new(int node, bool decoder)
+{
+	struct nodedelay *n = &nd[node];
+	struct pbpath *p = kzalloc(sizeof(*p), GFP_KERNEL);
+
+	if (!p)
+		return NULL;
+	p->node = node;
+	p->decoder = decoder;
+
+	if (!n->paths++) {
+		int want = READ_ONCE(delay);
+
+		n->automatic = want < 0;
+		n->ms = want < 0 ? AUTO_START_MS : min(want, MAX_DELAY_MS);
+		n->raises = 0;
+		n->last_late = 0;
+		n->limits = 0;
+	}
+	/* also with no delay at all: what the demux hands over a few packets at
+	 * a time leaves the line in one piece */
+	if (line_init(&p->line, max(n->ms, AUTO_START_MS)))
+		pr_warn("dmxcsa: no memory for a delay line, running without\n");
+	else
+		p->delayed = true;
+	return p;
+}
+
+static void path_free(struct pbpath *p)
+{
+	int i;
+
+	if (!p)
+		return;
+	for (i = 0; i < MAX_SLOTS; i++)
+		engine_free(p->eng[i]);
+	if (p->delayed)
+		line_free(&p->line);
+	nd[p->node].paths--;
+	kfree(p);
+}
+
+/* every descrambler of every path on the node moves its periods along */
+static void node_credit(int node, int ms)
+{
+	struct pbpath *ps[MAX_RDR + 1];
+	int i, j, n = 0;
+
+	if (live && live->node == node)
+		ps[n++] = live;
+	for (i = 0; i < MAX_RDR; i++)
+		if (rdr[i].p && rdr[i].p->node == node)
+			ps[n++] = rdr[i].p;
+	for (j = 0; j < n; j++)
+		for (i = 0; i < MAX_SLOTS; i++)
+			if (ps[j]->eng[i])
+				engine_credit(ps[j]->eng[i], ms);
+}
+
+/*
+ * What a late word measured is what the delay fell short by. Automatic covers
+ * it in one step, up to the ceiling - stepping would stall the picture once
+ * per step. A value the user set is theirs, so there only the gap is taken.
+ */
+static void node_late(int node, int late)
+{
+	struct nodedelay *n = &nd[node];
+	int was = n->ms, want;
+
+	n->last_late = late;
+	if (!n->automatic) {
+		/* with no delay at all a late word is what was asked for */
+		if (was)
+			dmxcsa_event(DMXCSA_EV_LIMIT, node);
+		if (was && (++n->limits <= 5 || !(n->limits % 50)))
+			say("demux%d: control word was %d ms late, the delay is fixed at %d ms",
+			    node, late, was);
+		return;
+	}
+
+	want = was + late + max(late / 5, RAISE_MARGIN_MS);
+	if (want > MAX_DELAY_MS)
+		want = MAX_DELAY_MS;
+	if (want <= was) {
+		dmxcsa_event(DMXCSA_EV_LIMIT, node);
+		if (++n->limits <= 5 || !(n->limits % 50))
+			say("demux%d: control word was %d ms late, the delay cannot grow past %d ms",
+			    node, late, was);
+		return;
+	}
+
+	n->ms = want;
+	n->raises++;
+	dmxcsa_event(DMXCSA_EV_RAISED, node);
+	if (live && live->node == node)
+		live->shift_pending += want - was;
+	say("demux%d: control word was %d ms late for a %d ms delay, raised to %d ms",
+	    node, late, was, want);
+	/* the gap moves the periods in flight along with it */
+	node_credit(node, want - was);
+}
+
+/* descramble a run of whole packets that is leaving through this path */
+static void path_run(struct pbpath *p, u8 *data, size_t len)
+{
+	int i, late;
+
+	for (i = 0; i < MAX_SLOTS; i++) {
+		struct slot *s = &slots[i];
+
+		if (!s->used || s->node != p->node || s->algo != ALGO_CSA_ALT)
+			continue;
+		if (!p->eng[i]) {
+			p->eng[i] = engine_new(i);
+			if (!p->eng[i])
+				continue;
+		}
+		engine_descramble(p->eng[i], data, len, p->decoder);
+	}
+
+	/* a raise credits every descrambler on the node, this path's others
+	 * included, so a shortfall is acted on once */
+	for (i = 0; i < MAX_SLOTS; i++) {
+		if (!p->eng[i])
+			continue;
+		late = engine_take_late(p->eng[i]);
+		if (late > 0 && p->delayed)
+			node_late(p->node, late);
+	}
+}
+
+static u64 now_ns(void)
+{
+	return ktime_get_ns();
+}
+
+/* -------------------------------------------- tap, shadow, hand-over */
+
+/* an ioctl on a demux file, past our own hook, with a kernel argument */
+static long dmx_call(struct file *f, unsigned int cmd, void *karg)
+{
+	mm_segment_t old = get_fs();
+	long r;
+
+	set_fs(KERNEL_DS);
+	r = dmx_orig(f, cmd, (unsigned long)karg);
+	set_fs(old);
+	return r;
+}
+
+/*
+ * The order a service's decoder filters are stopped and started in: clock
+ * first, then picture, then sound. The vendor driver looks for the clock on
+ * the node the picture filter is started on, so the clock has to be there
+ * already - which is also the order userspace itself uses.
+ */
+#define N_RANKS	4
+
+static int rank(const struct dmx_pes_filter_params *p)
+{
+	if (p->pes_type >= 20)
+		return 3;
+	switch (p->pes_type % 5) {
+	case 4:	return 0;	/* DMX_PES_PCRn */
+	case 1:	return 1;	/* DMX_PES_VIDEOn */
+	case 0:	return 2;	/* DMX_PES_AUDIOn */
+	default: return 3;	/* teletext, subtitles */
+	}
+}
+
+static int node_of(struct file *f)
+{
+	int i, minor = iminor(file_inode(f));
+
+	for (i = 0; i < MAX_NODES; i++)
+		if (dmx_minor[i] == minor)
+			return i;
+	return -1;
+}
+
+static struct decf *dec_find(const struct file *f)
+{
+	int i;
+
+	for (i = 0; i < MAX_DEC; i++)
+		if (dec[i].f == f)
+			return &dec[i];
+	return NULL;
+}
+
+static void tap_close(void)
+{
+	if (!f_tap)
+		return;
+	dmx_call(f_tap, DMX_STOP, NULL);
+	filp_close(f_tap, NULL);
+	f_tap = NULL;
+	tap_n = 0;
+}
+
+/*
+ * The tap carries exactly the pids the moved decoder filters ask for, and is
+ * set up the way a recording sets its own up: one filter, further pids added
+ * to it.
+ */
+static void tap_sync(void)
+{
+	struct dmx_pes_filter_params p;
+	u16 want[MAX_TAP];
+	int n = 0, i, j;
+	bool same;
+
+	for (i = 0; i < MAX_DEC; i++) {
+		if (!dec[i].f || !dec[i].sh)
+			continue;
+		for (j = 0; j < n; j++)
+			if (want[j] == dec[i].par.pid)
+				break;
+		if (j == n && n < MAX_TAP)
+			want[n++] = dec[i].par.pid;
+	}
+
+	same = n == tap_n;
+	for (i = 0; same && i < n; i++) {
+		for (j = 0; j < tap_n; j++)
+			if (tap_pid[j] == want[i])
+				break;
+		same = j < tap_n;
+	}
+	if (same)
+		return;
+
+	if (!n) {
+		tap_close();
+		return;
+	}
+	if (!f_tap) {
+		f_tap = open_dev("demux", act_node, O_RDWR | O_NONBLOCK);
+		if (!f_tap)
+			return;
+		dmx_call(f_tap, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)TAP_BUFFER);
+	}
+
+	memset(&p, 0, sizeof(p));
+	p.pid = want[0];
+	p.input = DMX_IN_FRONTEND;
+	p.output = DMX_OUT_TSDEMUX_TAP;
+	p.pes_type = DMX_PES_OTHER;
+	p.flags = DMX_IMMEDIATE_START;
+	if (dmx_call(f_tap, DMX_SET_PES_FILTER, &p)) {
+		say("tap on demux%d refused", act_node);
+		tap_close();
+		return;
+	}
+	for (i = 1; i < n; i++)
+		dmx_call(f_tap, DMX_ADD_PID, &want[i]);
+
+	memcpy(tap_pid, want, sizeof(tap_pid));
+	tap_n = n;
+	relink_node(act_node);
+}
+
+/* start one decoder filter on the shadow node; it must not be running on its
+ * own node at this point */
+static bool shadow_on(struct decf *d)
+{
+	struct dmx_pes_filter_params p = d->par;
+	struct file *sh;
+
+	if (d->sh)
+		return true;
+	sh = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
+	if (!sh)
+		return false;
+	/* held on the shadow, but not started there */
+	if ((rebind & REBIND_NOCLOCK) && p.pes_type < 20 && p.pes_type % 5 == 4) {
+		d->sh = sh;
+		st_moved++;
+		return true;
+	}
+
+	if (d->running)
+		p.flags |= DMX_IMMEDIATE_START;
+	else
+		p.flags &= ~DMX_IMMEDIATE_START;
+	if (dmx_call(sh, DMX_SET_PES_FILTER, &p)) {
+		say("pid %04x cannot be started on demux%d", p.pid, shadow);
+		filp_close(sh, NULL);
+		return false;
+	}
+	d->sh = sh;
+	st_moved++;
+	return true;
+}
+
+/* take one decoder filter off the shadow node again */
+static void shadow_off(struct decf *d)
+{
+	if (!d->sh)
+		return;
+	dmx_call(d->sh, DMX_STOP, NULL);
+	filp_close(d->sh, NULL);
+	d->sh = NULL;
+}
+
+/* set a filter up on its own node again, as its owner last asked for it */
+static void restore(struct decf *d)
+{
+	struct dmx_pes_filter_params p = d->par;
+
+	if (d->running)
+		p.flags |= DMX_IMMEDIATE_START;
+	else
+		p.flags &= ~DMX_IMMEDIATE_START;
+	dmx_call(d->f, DMX_SET_PES_FILTER, &p);
+	st_back++;
+}
+
+/*
+ * A raise stops the stream to the decoder for as long as it buys, while the
+ * box's clock runs on. Past that gap the stream would come back behind the
+ * clock: the picture races to catch up and the sound counts as late for good.
+ * A userspace descrambler sets the video up again at that point; we are
+ * invisible to userspace, so the stream itself carries it instead - every clock
+ * reference and every time stamp towards the decoder is moved on by what was
+ * raised. To the
+ * decoder the gap is then a reception drop-out, and the time line runs on.
+ * Recordings keep the times they were sent with.
+ */
+static u64 ts_get(const u8 *p)
+{
+	return ((u64)(p[0] & 0x0e) << 29) | ((u64)p[1] << 22) |
+	       ((u64)(p[2] & 0xfe) << 14) | ((u64)p[3] << 7) | (p[4] >> 1);
+}
+
+static void ts_put(u8 *p, u64 ts)
+{
+	p[0] = (p[0] & 0xf0) | ((ts >> 29) & 0x0e) | 1;
+	p[1] = ts >> 22;
+	p[2] = ((ts >> 14) & 0xfe) | 1;
+	p[3] = ts >> 7;
+	p[4] = ((ts << 1) & 0xfe) | 1;
+}
+
+#define TS_MASK		((1ULL << 33) - 1)
+
+static void restamp(u8 *data, size_t len, int ms)
+{
+	u64 d = (u64)ms * 90;
+	size_t i;
+
+	for (i = 0; i + TS_LEN <= len; i += TS_LEN) {
+		u8 *pkt = data + i, *q;
+		int off = 4;
+
+		if (pkt[0] != 0x47)
+			continue;
+		if (pkt[3] & 0x20) {
+			u8 aflen = pkt[4];
+
+			/* a pcr: 33 bits of 90 kHz, then the 27 MHz extension */
+			if (aflen >= 7 && aflen <= 183 && (pkt[5] & 0x10)) {
+				u64 base = ((u64)pkt[6] << 25) | (pkt[7] << 17) |
+					   (pkt[8] << 9) | (pkt[9] << 1) | (pkt[10] >> 7);
+
+				base = (base + d) & TS_MASK;
+				pkt[6] = base >> 25;
+				pkt[7] = base >> 17;
+				pkt[8] = base >> 9;
+				pkt[9] = base >> 1;
+				pkt[10] = (pkt[10] & 0x7f) | ((base & 1) << 7);
+			}
+			off = 5 + aflen;
+		}
+		/* a pes header starts here, readable only once descrambled */
+		if (!(pkt[1] & 0x40) || !(pkt[3] & 0x10) || (pkt[3] & 0xc0) ||
+		    off + 14 > TS_LEN)
+			continue;
+		q = pkt + off;
+		if (q[0] || q[1] || q[2] != 1)
+			continue;
+		switch (q[3]) {
+		case 0xbc: case 0xbe: case 0xbf: case 0xf0: case 0xf1:
+		case 0xf2: case 0xf8: case 0xff:
+			continue;	/* streams without that header */
+		}
+		if ((q[6] & 0xc0) != 0x80)
+			continue;
+		if (q[7] & 0x80)
+			ts_put(q + 9, (ts_get(q + 9) + d) & TS_MASK);
+		if ((q[7] & 0xc0) == 0xc0 && off + 19 <= TS_LEN)
+			ts_put(q + 14, (ts_get(q + 14) + d) & TS_MASK);
+	}
+}
+
+/* where the driver will not let a decoder follow its filters, the decoders
+ * fed by a node are stopped before the filters move and started after */
+static void decoders_stop(int node, struct decf *fresh)
+{
+	int i;
+
+	if (!(rebind & REBIND_PLAY) || !nav)
+		return;
+	for (i = 0; i < MAX_DEC; i++) {
+		int type = dec[i].par.pes_type, kind = type % 5, id = type / 5;
+
+		if (dec[i].f && dec[i].node == node && &dec[i] != fresh &&
+		    kind <= 1 && id <= 3)
+			av_hold(kind == 1, id);
+	}
+}
+
+/* does the descrambler of this node still hold pids, of whatever kind */
+static bool node_has_pids(int node)
+{
+	unsigned long flags;
+	bool has = false;
+	int i;
+
+	spin_lock_irqsave(&slotlock, flags);
+	for (i = 0; i < MAX_SLOTS; i++)
+		if (slots[i].used && slots[i].node == node && slots[i].npid)
+			has = true;
+	spin_unlock_irqrestore(&slotlock, flags);
+	return has;
+}
+
+static void path_down(void)
+{
+	struct file *stc;
+	bool staying;
+	int i, r;
+
+	if (act_node < 0)
+		return;
+
+	spin_lock(&stclock);
+	stc = f_stc;
+	f_stc = NULL;
+	spin_unlock(&stclock);
+	if (stc)
+		filp_close(stc, NULL);
+
+	/* its pids are gone: the service is being left and its owner stops the
+	 * decoders itself. Started again here they would only take that stop
+	 * a second longer. They are ours to start again where the service
+	 * goes on without us. */
+	staying = node_has_pids(act_node);
+	if (staying)
+		decoders_stop(act_node, NULL);
+	/* off the shadow first, all of them, then back onto their own node */
+	for (r = 0; r < N_RANKS; r++)
+		for (i = 0; i < MAX_DEC; i++)
+			if (dec[i].f && dec[i].sh && rank(&dec[i].par) == r) {
+				shadow_off(&dec[i]);
+				dec[i].back = true;
+			}
+	for (r = 0; r < N_RANKS; r++)
+		for (i = 0; i < MAX_DEC; i++)
+			if (dec[i].f && dec[i].back && rank(&dec[i].par) == r) {
+				dec[i].back = false;
+				restore(&dec[i]);
+			}
+	if (staying)
+		av_release_held();
+
+	tap_close();
+	if (f_dvr) {
+		filp_close(f_dvr, NULL);
+		f_dvr = NULL;
+	}
+	path_free(live);
+	live = NULL;
+	WRITE_ONCE(stc_shift_ms, 0);
+	say("demux%d: decoder back on its own node", act_node);
+	act_node = -1;
+}
+
+/*
+ * userspace takes nodes for its tuners from the front and for playback from the
+ * back, sets their source when it does, and knows nothing of ours. The shadow
+ * is a node nobody else has set a source on yet, as near the middle as there
+ * is one - the first and the last are left to userspace.
+ */
+static void shadow_pick(void)
+{
+	int k, n;
+
+	if (shadow_fixed)
+		return;
+	for (k = 0; k < n_nodes; k++) {
+		n = n_nodes / 2 + ((k & 1) ? (k + 1) / 2 : -(k / 2));
+		if (n < 1 || n > n_nodes - 2 || dmx_minor[n] < 0)
+			continue;
+		if (foreign_src[n] < 0) {
+			shadow = n;
+			return;
+		}
+	}
+}
+
+/* like a playback demux, the shadow gets its dvr as source each time
+ * it is taken; a tuner set on it meanwhile closed what the dvr feeds */
+static bool shadow_source(void)
+{
+	int src = DMX_SOURCE_DVR0, ret = -ENODEV;
+	struct file *f = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
+
+	if (f) {
+		ret = dmx_call(f, DMX_SET_SOURCE, &src);
+		filp_close(f, NULL);
+	}
+	/* EBUSY: it is the dvr already */
+	return !ret || ret == -EBUSY;
+}
+
+/* someone else set a source on a node */
+static void note_source(struct file *f, unsigned long arg)
+{
+	int node = node_of(f), src;
+
+	if (node < 0 || get_user(src, (int __user *)arg))
+		return;
+	foreign_src[node] = src;
+	if (node == shadow && act_node >= 0 && src < DMX_SOURCE_DVR0)
+		shadow_lost = true;
+}
+
+/* fresh: a filter that has never been started on its own node */
+static void path_up(int node, struct decf *fresh)
+{
+	struct file *stc;
+	int i, r;
+
+	if (time_before(jiffies, retry_jif))
+		return;
+	shadow_pick();
+	if (!shadow_source()) {
+		retry_jif = jiffies + HZ;
+		return;
+	}
+	f_dvr = open_dev("dvr", shadow, O_WRONLY | O_NONBLOCK);
+	if (!f_dvr) {
+		retry_jif = jiffies + HZ;
+		return;
+	}
+	act_node = node;
+	live = path_new(node, true);
+	decoders_stop(node, fresh);
+
+	/* stopped where they were started, all of them, then started where we
+	 * feed - each start and stop meets the hardware core of its own node */
+	for (r = 0; r < N_RANKS; r++)
+		for (i = 0; i < MAX_DEC; i++)
+			if (dec[i].f && dec[i].node == node && dec[i].running &&
+			    &dec[i] != fresh &&
+			    rank(&dec[i].par) == r)
+				dmx_call(dec[i].f, DMX_STOP, NULL);
+	for (r = 0; r < N_RANKS; r++)
+		for (i = 0; i < MAX_DEC; i++)
+			if (dec[i].f && dec[i].node == node &&
+			    rank(&dec[i].par) == r && !shadow_on(&dec[i]) &&
+			    &dec[i] != fresh)
+				restore(&dec[i]);
+	tap_sync();
+	av_release_held();
+
+	stc = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
+	spin_lock(&stclock);
+	f_stc = stc;
+	spin_unlock(&stclock);
+
+	say("demux%d: decoder runs via demux%d, %d pids, delay %s%d ms", node, shadow, tap_n,
+	    nd[node].automatic ? "automatic from " : "", nd[node].ms);
+}
+
+/*
+ * Everything must arrive: what is dropped here, the decoder never sees. When
+ * the decoder is not taking data yet we wait - but not on the lock, which the
+ * hooks and the readers need meanwhile. Called with the lock held.
+ */
+static void feed(const char *b, size_t n)
+{
+	size_t done = 0;
+	ssize_t w = 0;
+	int tries = 0;
+
+	while (done < n && f_dvr && !kthread_should_stop()) {
+		w = kwrite(f_dvr, b + done, n - done);
+
+		if (w > 0) {
+			done += w;
+			tries = 0;
+			continue;
+		}
+		if ((w == -EAGAIN || w == 0) && ++tries < 500) {
+			mutex_unlock(&lock);
+			usleep_range(1000, 2000);
+			mutex_lock(&lock);
+			continue;
+		}
+		break;
+	}
+	if (done == n) {
+		st_writes++;
+	} else {
+		st_werrs++;
+		st_werr_last = f_dvr ? (long)w : -EBADF;
+		/* the node was set to a tuner behind our back */
+		if (w == -EOPNOTSUPP) {
+			if (foreign_src[shadow] < 0)
+				foreign_src[shadow] = DMX_SOURCE_FRONT0;
+			shadow_lost = true;
+		}
+	}
+}
+
+/*
+ * The node whose decoder filters should run on the shadow right now, or -1:
+ * one where a decoder has a filter on a pid of ours. A recording alone does
+ * not move anything, and a decoder on a free or plain-csa service stays on
+ * the hardware path even while a csa-alt recording runs next to it.
+ *
+ * Any decoder counts, not only the first: with several windows open the
+ * pictures are fed through taps of their own, but the sound of the selected
+ * window is a decoder filter of a further decoder. The shadow is fed from one
+ * node at a time, so the node being served stays, and the main decoder goes
+ * before the others.
+ */
+static int wanted_node(void)
+{
+	int i, main_node = -1, other = -1;
+
+	if (!enabled)
+		return -1;
+	for (i = 0; i < MAX_DEC; i++) {
+		if (!dec[i].f || dec[i].node < 0)
+			continue;
+		if (!slot_for_pid(dec[i].node, dec[i].par.pid))
+			continue;
+		if (dec[i].node == act_node)
+			return act_node;
+		if (dec[i].par.pes_type < 5) {
+			if (main_node < 0)
+				main_node = dec[i].node;
+		} else if (other < 0) {
+			other = dec[i].node;
+		}
+	}
+	return main_node >= 0 ? main_node : other;
+}
+
+/*
+ * /sys/module/dmxcsa/active: the demux nodes that carry a csa-alt service, one
+ * number each, for whoever wants to show that we are at work. A change wakes
+ * those waiting on the file.
+ */
+static u32 active_told;
+
+static u32 active_nodes(void)
+{
+	unsigned long flags;
+	u32 m = 0;
+	int i;
+
+	if (!enabled)
+		return 0;
+	spin_lock_irqsave(&slotlock, flags);
+	for (i = 0; i < MAX_SLOTS; i++)
+		if (slots[i].used && slots[i].npid && ours(&slots[i]) &&
+		    slots[i].node >= 0 && slots[i].node < 32)
+			m |= 1u << slots[i].node;
+	spin_unlock_irqrestore(&slotlock, flags);
+	return m;
+}
+
+static ssize_t active_show(struct module_attribute *a, struct module_kobject *k,
+			   char *buf)
+{
+	u32 m = active_nodes();
+	int i, n = 0;
+
+	for (i = 0; i < 32; i++)
+		if (m & (1u << i))
+			n += scnprintf(buf + n, PAGE_SIZE - n, "%s%d", n ? " " : "", i);
+	n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
+	return n;
+}
+
+static struct module_attribute active_attr = __ATTR_RO(active);
+
+/* from the worker, with no lock held */
+static void active_tell(void)
+{
+	u32 m = active_nodes();
+
+	if (m == active_told)
+		return;
+	active_told = m;
+	sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "active");
+}
+
+/*
+ * What happened to a service that its viewer should hear of goes out as a
+ * change uevent of the module, DMXCSA_EVENT naming it and DMXCSA_DEMUX the
+ * node. Noted wherever it happens, sent from the worker with no lock held.
+ */
+static unsigned long event_nodes[DMXCSA_EV_N];	/* a bit per node */
+
+/*
+ * A period no word opened goes to the decoder as packets it has to throw
+ * away; behind them some decoders have lost their time line and take
+ * the stream only slowly, so the line backs up and never catches up. Where a
+ * word opens again the path is set up anew, as on a channel change. Called
+ * from the worker, under the lock.
+ */
+void dmxcsa_resync(int node)
+{
+	if (node == act_node)
+		path_stale = true;
+}
+
+void dmxcsa_event(int what, int node)
+{
+	if (what >= 0 && what < DMXCSA_EV_N && node >= 0 && node < BITS_PER_LONG)
+		set_bit(node, &event_nodes[what]);
+}
+
+static void event_tell(void)
+{
+	static const char *const name[DMXCSA_EV_N] = { "raised", "limit", "badcw" };
+	int what, node;
+
+	for (what = 0; what < DMXCSA_EV_N; what++) {
+		unsigned long nodes = xchg(&event_nodes[what], 0);
+
+		for (node = 0; nodes; node++, nodes >>= 1) {
+			char ev[32], dmx[24];
+			char *envp[] = { ev, dmx, NULL };
+
+			if (!(nodes & 1))
+				continue;
+			snprintf(ev, sizeof(ev), "DMXCSA_EVENT=%s", name[what]);
+			snprintf(dmx, sizeof(dmx), "DMXCSA_DEMUX=%d", node);
+			kobject_uevent_env(&THIS_MODULE->mkobj.kobj, KOBJ_CHANGE, envp);
+		}
+	}
+}
+
+/* as much as goes on to the decoder in one piece at most */
+#define GATHER_MAX	(64 * TS_LEN)
+
+static int worker_fn(void *unused)
+{
+	size_t gathered = 0;
+
+	while (!kthread_should_stop()) {
+		ssize_t n = -EAGAIN;
+		int want;
+
+		mutex_lock(&lock);
+		want = wanted_node();
+		if (want != act_node ||
+		    ((shadow_lost || path_stale) && act_node >= 0)) {
+			/* not again at once, should no free node be left */
+			if (shadow_lost && act_node >= 0) {
+				say("demux%d was taken by its owner, the shadow moves", shadow);
+				retry_jif = jiffies + HZ / 5;
+			} else if (path_stale && act_node >= 0) {
+				say("demux%d: a word opens again after a dark period, the decoder starts over",
+				    act_node);
+				/* files this thread closes go later, through the
+				 * delayed fput: the old dvr's release would hang its
+				 * demux back on the tuner after the new one is open,
+				 * and some drivers then refuse every write */
+				retry_jif = jiffies + HZ / 5;
+			}
+			shadow_lost = false;
+			path_stale = false;
+			path_down();
+			if (want >= 0)
+				path_up(want, NULL);
+		}
+		if (f_tap) {
+			n = kread(f_tap, buf, BUFSZ);
+			if (n > 0) {
+				st_reads++;
+				st_bytes += n;
+				if (live && live->delayed) {
+					line_push(&live->line, buf, n, now_ns(), nd[act_node].ms);
+					gathered += n;
+				} else {
+					if (live)
+						path_run(live, (u8 *)buf, n);
+					if (f_dvr)
+						feed(buf, n);
+				}
+			}
+		}
+		/* what has come due goes out; feed() may drop the lock while the
+		 * decoder takes it, but only this thread ever takes the path down.
+		 * The demux hands over a few packets per read: they go on together
+		 * once it has no more, not each read on its own. */
+		if (n > 0 && gathered < GATHER_MAX)
+			goto unlock;
+		gathered = 0;
+		while (live && live->delayed && f_dvr) {
+			size_t m = line_take(&live->line, obuf, BUFSZ, now_ns(),
+					     nd[live->node].ms);
+
+			if (!m)
+				break;
+			/* packets past a raise carry it; a raise decided on
+			 * these very packets has its gap still ahead of them */
+			if (live->shift_pending) {
+				live->shift_ms += live->shift_pending;
+				live->shift_pending = 0;
+				if (debug)
+					say("demux%d: decoder time stamps moved on by %d ms",
+					    live->node, live->shift_ms);
+			}
+			path_run(live, (u8 *)obuf, m);
+			if (live->shift_ms)
+				restamp((u8 *)obuf, m, live->shift_ms);
+			WRITE_ONCE(stc_shift_ms, live->shift_ms);
+			feed(obuf, m);
+		}
+		pts_sample();
+unlock:
+		mutex_unlock(&lock);
+		active_tell();
+		event_tell();
+		hold_tell();
+
+		if (n == -EAGAIN || n == -EWOULDBLOCK || n == 0)
+			msleep(5);
+		else if (n < 0)
+			msleep(50);
+	}
+
+	mutex_lock(&lock);
+	path_down();
+	mutex_unlock(&lock);
+	return 0;
+}
+
+/* ------------------------------------------------------ foreign readers */
+
+static int rdr_node(const struct file *f)
+{
+	int i;
+
+	for (i = 0; i < MAX_RDR; i++)
+		if (rdr[i].f == f)
+			return rdr[i].node;
+	return -1;
+}
+
+/* a file is, or stops being, a transport stream tap. What it leaves behind
+ * is freed here, under the lock - never while a raise walks the paths. */
+static void rdr_track(struct file *f, bool is_tap)
+{
+	struct pbpath *gone = NULL;
+	unsigned long flags;
+	int i, free = -1;
+
+	if (!is_tap && rdr_node(f) < 0)
+		return;
+	mutex_lock(&lock);
+	spin_lock_irqsave(&rdrlock, flags);
+	for (i = 0; i < MAX_RDR; i++) {
+		if (rdr[i].f == f)
+			break;
+		if (!rdr[i].f && free < 0)
+			free = i;
+	}
+	if (i < MAX_RDR) {
+		if (!is_tap) {
+			rdr[i].f = NULL;
+			gone = rdr[i].p;
+			rdr[i].p = NULL;
+		}
+	} else if (is_tap && free >= 0) {
+		rdr[free].node = node_of(f);
+		rdr[free].p = NULL;
+		rdr[free].f = f;
+	}
+	spin_unlock_irqrestore(&rdrlock, flags);
+	path_free(gone);
+	mutex_unlock(&lock);
+}
+
+static int rdr_index(const struct file *f)
+{
+	int i;
+
+	for (i = 0; i < MAX_RDR; i++)
+		if (rdr[i].f == f)
+			return i;
+	return -1;
+}
+
+/*
+ * A recording reads the service's node and would get it scrambled - the
+ * hardware cannot help and the node itself is not ours to feed. So what such
+ * a reader is handed gets descrambled on its way out: in the reader's thread,
+ * after the read.
+ *
+ * With a delay, what the read brought goes into the reader's line and what
+ * has come due comes out instead - the same delay as the picture, so a late
+ * word is in time for a recording as well. Once a reader has a path, all it
+ * reads goes through it, so nothing overtakes anything.
+ */
+static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
+			   ssize_t ret, bool *pending)
+{
+	struct pbpath *p = NULL;
+	size_t off = 0, out = 0;
+	int i, node;
+
+	*pending = false;
+	node = rdr_node(f);
+	if (node < 0)
+		return ret;
+
+	mutex_lock(&lock);
+	i = rdr_index(f);
+	if (i >= 0) {
+		p = rdr[i].p;
+		if (!p && ret >= TS_LEN && node_has_alt(node))
+			p = rdr[i].p = path_new(node, false);
+	}
+	if (!p) {
+		mutex_unlock(&lock);
+		return ret;
+	}
+
+	if (!p->delayed) {
+		while (ret > 0 && off + TS_LEN <= (size_t)ret) {
+			size_t chunk = min_t(size_t, ret - off, RBUFSZ);
+
+			chunk -= chunk % TS_LEN;
+			if (copy_from_user(rbuf, ubuf + off, chunk))
+				break;
+			path_run(p, rbuf, chunk);
+			if (copy_to_user(ubuf + off, rbuf, chunk))
+				break;
+			off += chunk;
+		}
+		st_rd_reads++;
+		st_rd_bytes += off;
+		mutex_unlock(&lock);
+		return ret;
+	}
+
+	while (ret > 0 && off < (size_t)ret) {
+		size_t chunk = min_t(size_t, ret - off, RBUFSZ);
+
+		if (copy_from_user(rbuf, ubuf + off, chunk))
+			break;
+		line_push(&p->line, rbuf, chunk, now_ns(), nd[node].ms);
+		off += chunk;
+	}
+
+	while (out + TS_LEN <= len) {
+		size_t m = line_take(&p->line, rbuf, min_t(size_t, len - out, RBUFSZ),
+				     now_ns(), nd[node].ms);
+
+		if (!m)
+			break;
+		path_run(p, rbuf, m);
+		if (copy_to_user(ubuf + out, rbuf, m))
+			break;
+		out += m;
+	}
+	st_rd_reads++;
+	st_rd_bytes += out;
+	*pending = !line_empty(&p->line);
+	mutex_unlock(&lock);
+
+	if (out)
+		return out;
+	/* taken in, nothing due yet: as if the read had found nothing */
+	if (ret >= 0 || ret == -EAGAIN)
+		return -EAGAIN;
+	return ret;
+}
+
+static ssize_t dmx_read_hook(struct file *f, char __user *ubuf, size_t len,
+			     loff_t *pos)
+{
+	bool pending;
+	ssize_t ret;
+
+	atomic_inc(&dmx_inflight);
+	for (;;) {
+		ret = dmx_read_orig(f, ubuf, len, pos);
+		ret = rdr_through(f, ubuf, len, ret, &pending);
+		/* a blocking reader waits until something is due */
+		if (ret != -EAGAIN || (f->f_flags & O_NONBLOCK) || !pending)
+			break;
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
+			break;
+		}
+		msleep(10);
+	}
+	atomic_dec(&dmx_inflight);
+	return ret;
+}
+
+/* ----------------------------------------------------------- demux hook */
+
+/*
+ * All demux nodes share one file_operations, so there is one hook for all of
+ * them and the node is told by its minor.
+ *
+ * We keep a list of the decoder filters set up on any node. While a node's
+ * decoder runs on the shadow, what its owner asks of such a filter is carried
+ * out on our stand-in instead. The original call is made under the same lock,
+ * so a filter can never be started on its own node and moved at once.
+ */
+static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long *ret)
+{
+	struct dmx_pes_filter_params p;
+	struct decf *d;
+	int i;
+
+	if (cmd == DMX_SET_PES_FILTER) {
+		if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
+			return false;
+		if (debug > 1)
+			pr_info("dmxcsa: demux%d pes filter pid %04x output %d type %d\n",
+				node_of(f), p.pid, p.output, p.pes_type);
+		rdr_track(f, p.output == DMX_OUT_TSDEMUX_TAP ||
+			     p.output == DMX_OUT_TS_TAP);
+		if (p.output != DMX_OUT_DECODER && !dec_find(f))
+			return false;
+	} else if (!dec_find(f)) {
+		return false;
+	}
+
+	mutex_lock(&lock);
+	d = dec_find(f);
+
+	switch (cmd) {
+	case DMX_SET_PES_FILTER:
+		if (p.output != DMX_OUT_DECODER) {
+			/* the file is put to another use */
+			if (d) {
+				shadow_off(d);
+				memset(d, 0, sizeof(*d));
+				if (act_node >= 0)
+					tap_sync();
+			}
+			*ret = dmx_orig(f, cmd, arg);
+			break;
+		}
+		if (!d) {
+			for (i = 0; i < MAX_DEC && dec[i].f; i++)
+				;
+			if (i == MAX_DEC) {
+				*ret = dmx_orig(f, cmd, arg);
+				break;
+			}
+			d = &dec[i];
+			memset(d, 0, sizeof(*d));
+			d->f = f;
+			d->node = node_of(f);
+		}
+		d->par = p;
+		d->running = !!(p.flags & DMX_IMMEDIATE_START);
+
+		if (d->sh) {
+			*ret = dmx_call(d->sh, DMX_SET_PES_FILTER, &p);
+			st_carried++;
+		} else if (enabled && d->node >= 0 &&
+			   (d->node == act_node ||
+			    (act_node < 0 && slot_for_pid(d->node, p.pid)))) {
+			if (act_node < 0)
+				path_up(d->node, d);
+			else
+				shadow_on(d);
+			if (d->sh)
+				*ret = 0;	/* never started on its own node at all */
+			else
+				*ret = dmx_orig(f, cmd, arg);
+		} else {
+			*ret = dmx_orig(f, cmd, arg);
+		}
+		if (act_node >= 0)
+			tap_sync();
+		break;
+
+	case DMX_START:
+	case DMX_STOP:
+		if (!d) {
+			*ret = dmx_orig(f, cmd, arg);
+			break;
+		}
+		d->running = cmd == DMX_START;
+		if (d->sh) {
+			*ret = dmx_call(d->sh, cmd, NULL);
+			st_carried++;
+		} else {
+			*ret = dmx_orig(f, cmd, arg);
+		}
+		break;
+	}
+	mutex_unlock(&lock);
+	return true;
+}
+
+/*
+ * The clock of a node is asked for on any of its files, not only on the
+ * filters, and often. While the clock filter runs on the shadow the node
+ * itself has none, so the question goes where the clock is - through a file
+ * of its own, so that it neither waits for the worker nor depends on a
+ * filter. If the shadow has no answer the node is asked after all.
+ */
+static bool stc_ioctl(struct file *f, unsigned long arg, long *ret)
+{
+	struct file *sh;
+	int shift;
+
+	if (act_node < 0 || node_of(f) != act_node)
+		return false;
+
+	spin_lock(&stclock);
+	sh = f_stc;
+	if (sh)
+		get_file(sh);
+	spin_unlock(&stclock);
+	if (!sh)
+		return false;
+
+	*ret = dmx_orig(sh, DMX_GET_STC, arg);
+	fput(sh);
+	if (*ret)
+		return false;
+	shift = READ_ONCE(stc_shift_ms);
+	if (shift) {
+		struct dmx_stc stc;
+
+		if (copy_from_user(&stc, (void __user *)arg, sizeof(stc)))
+			return false;
+		stc.stc -= (u64)shift * 90 * (stc.base ? stc.base : 1);
+		if (copy_to_user((void __user *)arg, &stc, sizeof(stc)))
+			return false;
+	}
+	st_stc++;
+	return true;
+}
+
+static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	long ret = 0;
+	bool done = false;
+
+	atomic_inc(&dmx_inflight);
+	if (debug > 1 && (cmd == DMX_START || cmd == DMX_STOP || cmd == DMX_SET_SOURCE))
+		pr_info("dmxcsa: demux%d %s %lx\n", node_of(f),
+			cmd == DMX_START ? "start" : cmd == DMX_STOP ? "stop" : "source", arg);
+	if (cmd == DMX_SET_SOURCE)
+		note_source(f, arg);
+	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_START || cmd == DMX_STOP)
+		done = dec_ioctl(f, cmd, arg, &ret);
+	else if (cmd == DMX_GET_STC)
+		done = stc_ioctl(f, arg, &ret);
+	if (!done)
+		ret = dmx_orig(f, cmd, arg);
+	if (relink && !ret && (cmd == DMX_SET_PES_FILTER || cmd == DMX_START ||
+			       cmd == DMX_ADD_PID))
+		relink_node(node_of(f));
+	atomic_dec(&dmx_inflight);
+	return ret;
+}
+
+/* a listed file goes away: its stand-in goes with it, and the entry before
+ * the file itself does, so the list never holds a dead pointer */
+static int dmx_release_hook(struct inode *ino, struct file *f)
+{
+	struct decf *d;
+	int ret;
+
+	atomic_inc(&dmx_inflight);
+	rdr_track(f, false);
+	if (dec_find(f)) {
+		mutex_lock(&lock);
+		d = dec_find(f);
+		if (d) {
+			shadow_off(d);
+			memset(d, 0, sizeof(*d));
+			if (act_node >= 0)
+				tap_sync();
+		}
+		mutex_unlock(&lock);
+	}
+	ret = dmx_release_orig(ino, f);
+	atomic_dec(&dmx_inflight);
+	return ret;
+}
+
+#define MAX_ADAPTERS	8
+
+static struct mutex *dvbdev_mtx;	/* NULL when it cannot be looked up */
+
+/*
+ * The dvb adapters, from dvb-core's list. That list and its lock are data
+ * symbols, which kallsyms only knows with CONFIG_KALLSYMS_ALL. Without it an
+ * open demux node leads to its adapter as well - only to that one, which is
+ * the one we serve. Adapters stay while their driver is loaded, so walking
+ * one without the lock is safe once boot has registered everything.
+ */
+static int find_adapters(struct dvb_adapter **a)
+{
+	struct list_head *list = (void *)kallsyms_lookup_name("dvb_adapter_list");
+	struct dmxdev_filter *flt;
+	struct dvb_adapter *adap;
+	struct file *f;
+	int n = 0;
+
+	dvbdev_mtx = (void *)kallsyms_lookup_name("dvbdev_mutex");
+	if (list && dvbdev_mtx) {
+		mutex_lock(dvbdev_mtx);
+		list_for_each_entry(adap, list, list_head)
+			if (n < MAX_ADAPTERS)
+				a[n++] = adap;
+		mutex_unlock(dvbdev_mtx);
+		return n;
+	}
+	dvbdev_mtx = NULL;
+
+	f = open_dev("demux", 0, O_RDONLY | O_NONBLOCK);
+	if (!f)
+		return 0;
+	flt = f->private_data;
+	if (flt && flt->dev && flt->dev->dvbdev && flt->dev->dvbdev->adapter)
+		a[n++] = flt->dev->dvbdev->adapter;
+	filp_close(f, NULL);
+	return n;
+}
+
+static void dvb_lock(void)
+{
+	if (dvbdev_mtx)
+		mutex_lock(dvbdev_mtx);
+}
+
+static void dvb_unlock(void)
+{
+	if (dvbdev_mtx)
+		mutex_unlock(dvbdev_mtx);
+}
+
+static int hook_dmx(void)
+{
+	struct dvb_adapter *adaps[MAX_ADAPTERS];
+	int i, a, n, ret = 0, nodes = 0;
+
+	for (i = 0; i < MAX_NODES; i++)
+		dmx_minor[i] = -1;
+
+	n = find_adapters(adaps);
+	if (!n)
+		return -ENODEV;
+
+	dvb_lock();
+	for (a = 0; a < n; a++) {
+		struct dvb_adapter *adap = adaps[a];
+		struct dvb_device *d;
+
+		if (adap->num != adapter)
+			continue;
+		list_for_each_entry(d, &adap->device_list, list_head) {
+			struct file_operations *fo = (struct file_operations *)d->fops;
+
+			if (d->type != DVB_DEVICE_DEMUX || !fo || !fo->unlocked_ioctl ||
+			    !fo->release || !fo->read)
+				continue;
+			if (!dmx_orig) {
+				dmx_orig = fo->unlocked_ioctl;
+				dmx_release_orig = fo->release;
+				dmx_read_orig = fo->read;
+			} else if (fo->unlocked_ioctl != dmx_orig ||
+				   fo->release != dmx_release_orig ||
+				   fo->read != dmx_read_orig) {
+				ret = -EINVAL;	/* not all the same demux */
+			}
+			/* never install twice on one table - that cost us
+			 * four oopses */
+			for (i = 0; i < n_dmx_fops; i++)
+				if (dmx_fops[i] == fo)
+					break;
+			if (i == n_dmx_fops && n_dmx_fops < MAX_NODES)
+				dmx_fops[n_dmx_fops++] = fo;
+			if (d->id < MAX_NODES) {
+				dmx_minor[d->id] = d->minor;
+				nodes = max_t(int, nodes, d->id + 1);
+			}
+		}
+	}
+	if (shadow < 0)
+		shadow = nodes / 2;
+	n_nodes = nodes;
+	if (!n_dmx_fops || shadow < 0 || shadow >= MAX_NODES || dmx_minor[shadow] < 0)
+		ret = ret ? ret : -ENODEV;
+	if (!ret) {
+		for (i = 0; i < n_dmx_fops; i++) {
+			dmx_fops[i]->unlocked_ioctl = dmx_ioctl_hook;
+			dmx_fops[i]->release = dmx_release_hook;
+			dmx_fops[i]->read = dmx_read_hook;
+		}
+	} else {
+		n_dmx_fops = 0;
+	}
+	dvb_unlock();
+	return ret;
+}
+
+static void unhook_dmx(void)
+{
+	int i, busy_calls, waited = 0;
+
+	if (!n_dmx_fops)
+		return;
+	for (i = 0; i < n_dmx_fops; i++) {
+		struct file_operations *fo = dmx_fops[i];
+
+		if (fo->unlocked_ioctl == dmx_ioctl_hook &&
+		    fo->release == dmx_release_hook && fo->read == dmx_read_hook) {
+			fo->unlocked_ioctl = dmx_orig;
+			fo->release = dmx_release_orig;
+			fo->read = dmx_read_orig;
+		} else {
+			pr_err("dmxcsa: demux hooks %d are no longer ours\n", i);
+		}
+	}
+
+	do {
+		busy_calls = atomic_read(&dmx_inflight);
+		if (!busy_calls)
+			break;
+		msleep(100);
+		waited++;
+	} while (waited < 100);
+
+	if (busy_calls)
+		pr_err("dmxcsa: unloaded with %d demux calls in flight\n", busy_calls);
+}
+
+/* ------------------------------------------------------------ reporting */
+
+static int show(struct seq_file *m, void *v)
+{
+	int i, j;
+
+	seq_printf(m, "dmxcsa %s: enabled=%d  shadow=demux%d  ", DMXCSA_VERSION,
+		   enabled, shadow);
+	if (act_node >= 0)
+		seq_printf(m, "ACTIVE: demux%d -> [csa] -> dvr%d -> decoder\n",
+			   act_node, shadow);
+	else
+		seq_puts(m, "decoder on its own node\n");
+	if (lastmsg[0])
+		seq_printf(m, "last: %s\n", lastmsg);
+
+	seq_printf(m, "bitslice: %s, %u packets per batch\n",
+		   dmxcsa_bitslice(), dvbcsa_bs_batch_size());
+
+	seq_printf(m, "\nreads=%llu bytes=%llu writes=%llu write_errors=%llu",
+		   st_reads, st_bytes, st_writes, st_werrs);
+	if (st_werrs)
+		seq_printf(m, " (last %ld)", st_werr_last);
+	seq_putc(m, '\n');
+	seq_printf(m, "scrambled=%llu descrambled=%llu no_key=%llu table_probes=%llu\n",
+		   st_scrambled, st_descrambled, st_nokey, st_probes);
+	seq_printf(m, "pes starts after descrambling: ok=%llu bad=%llu\n",
+		   st_pes_ok, st_pes_bad);
+	seq_printf(m, "ca ioctls seen=%llu used=%llu, last on ca%d; cw even=%llu odd=%llu\n",
+		   st_ioctl, st_ioctl_known, last_ca_id, st_cw[0], st_cw[1]);
+	seq_printf(m, "decoder filters: moved=%llu back=%llu passed=%llu clock_queries=%llu\n",
+		   st_moved, st_back, st_carried, st_stc);
+	if (relink)
+		seq_printf(m, "pids relinked: %llu\n", st_relinks);
+	if (nav)
+		seq_printf(m, "decoders started again: %llu (rebind=%d)\n", st_restarts, rebind);
+	else
+		seq_printf(m, "decoders started again: never (rebind=%d)\n", rebind);
+	if (nav && debug) {
+		unsigned int k, n0 = pts_hist_n;
+
+		seq_puts(m, "picture ms per second, oldest first:");
+		for (k = n0 > PTS_HIST ? n0 - PTS_HIST : 0; k < n0; k++)
+			seq_printf(m, " %d", pts_hist[k % PTS_HIST]);
+		seq_putc(m, '\n');
+	}
+
+	seq_printf(m, "\nplayback delay: %s\n",
+		   delay < 0 ? "automatic" : delay ? "fixed" : "off");
+	for (i = 0; i < MAX_NODES; i++) {
+		if (!nd[i].paths)
+			continue;
+		seq_printf(m, "  demux%d: %d ms%s, raised %llu times, last late %d ms, %d path%s\n",
+			   i, nd[i].ms, nd[i].automatic ? " (automatic)" : "",
+			   nd[i].raises, nd[i].last_late, nd[i].paths,
+			   nd[i].paths == 1 ? "" : "s");
+	}
+	if (live && live->delayed)
+		seq_printf(m, "  decoder line: %zu KB of %zu KB, %llu dropped\n",
+			   line_used(&live->line) >> 10, live->line.size >> 10,
+			   live->line.dropped);
+
+	seq_puts(m, "\ndecoder filters:\n");
+	for (i = 0; i < MAX_DEC; i++) {
+		if (!dec[i].f)
+			continue;
+		seq_printf(m, "  demux%d pid %04x type %d %s", dec[i].node,
+			   dec[i].par.pid, dec[i].par.pes_type,
+			   dec[i].running ? "running" : "stopped");
+		if (dec[i].sh)
+			seq_printf(m, "  -> shadowed on demux%d", shadow);
+		seq_putc(m, '\n');
+	}
+
+	seq_printf(m, "\nreaders (recording, timeshift, stream): %llu reads, %llu bytes processed\n",
+		   st_rd_reads, st_rd_bytes);
+	for (i = 0; i < MAX_RDR; i++)
+		if (rdr[i].f) {
+			struct pbpath *p = rdr[i].p;
+
+			seq_printf(m, "  demux%d%s", rdr[i].node,
+				   p ? "  -> descrambled" : "");
+			if (p && p->delayed)
+				seq_printf(m, ", line %zu KB of %zu KB, %llu dropped",
+					   line_used(&p->line) >> 10, p->line.size >> 10,
+					   p->line.dropped);
+			seq_puts(m, "\n");
+		}
+
+	seq_puts(m, "\nslots:\n");
+	for (i = 0; i < MAX_SLOTS; i++) {
+		struct slot *s = &slots[i];
+
+		if (!s->used)
+			continue;
+		seq_printf(m, "  ca%d/%u algo=%d%s  keys held: %s%s  table=%s0x%02x  pids:",
+			   s->node, s->index, s->algo,
+			   s->algo == ALGO_CSA_ALT ? " (CSA-ALT)" : " (hardware)",
+			   s->have_cw[0] ? "even " : "", s->have_cw[1] ? "odd " : "",
+			   s->mode_known ? "" : "(guess) ", s->ecm_mode);
+		for (j = 0; j < s->npid; j++)
+			seq_printf(m, " %04x", s->pid[j]);
+		seq_printf(m, "  packets %llu/%llu\n", s->pkts_done, s->pkts_in);
+	}
+	return 0;
+}
+
+static int popen(struct inode *ip, struct file *fp)
+{
+	return single_open(fp, show, NULL);
+}
+
+static const struct file_operations pops = {
+	.owner = THIS_MODULE,
+	.open = popen,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/* ------------------------------------------------------------- setup */
+
+static struct file *open_dev(const char *kind, int nr, int flags)
+{
+	char name[64];
+	struct file *f;
+
+	snprintf(name, sizeof(name), "/dev/dvb/adapter%d/%s%d", adapter, kind, nr);
+	f = filp_open(name, flags, 0);
+	if (IS_ERR(f)) {
+		say("open %s failed (%ld)", name, PTR_ERR(f));
+		return NULL;
+	}
+	return f;
+}
+
+static int hook_ca_nodes(void)
+{
+	struct dvb_adapter *adaps[MAX_ADAPTERS];
+	int i, a, n;
+
+	n = find_adapters(adaps);
+	if (!n)
+		return -ENODEV;
+
+	dvb_lock();
+	for (a = 0; a < n; a++) {
+		struct dvb_adapter *adap = adaps[a];
+		struct dvb_device *d;
+
+		list_for_each_entry(d, &adap->device_list, list_head) {
+			bool shared = false;
+
+			if (d->type != DVB_DEVICE_CA || !d->fops)
+				continue;
+			if (!d->fops->unlocked_ioctl || ncah >= MAX_CA)
+				continue;
+
+			/* never install twice on one fops - that cost us
+			 * four oopses with the demux nodes */
+			for (i = 0; i < ncah; i++)
+				if (cah[i].fops == d->fops)
+					shared = true;
+			if (shared)
+				continue;
+
+			cah[ncah].fops = (struct file_operations *)d->fops;
+			cah[ncah].orig = d->fops->unlocked_ioctl;
+			cah[ncah].minor = d->minor;
+			cah[ncah].id = d->id;
+			cah[ncah].fops->unlocked_ioctl = ca_hook;
+			ncah++;
+		}
+	}
+	dvb_unlock();
+	return ncah ? 0 : -ENODEV;
+}
+
+static int hook_av_nodes(void)
+{
+	struct dvb_adapter *adaps[MAX_ADAPTERS];
+	int i, a, n;
+
+	n = find_adapters(adaps);
+	dvb_lock();
+	for (a = 0; a < n; a++) {
+		struct dvb_device *d;
+
+		if (adaps[a]->num != adapter)
+			continue;
+		list_for_each_entry(d, &adaps[a]->device_list, list_head) {
+			struct file_operations *fo = (struct file_operations *)d->fops;
+			struct avdev *same = NULL;
+
+			if ((d->type != DVB_DEVICE_VIDEO && d->type != DVB_DEVICE_AUDIO) ||
+			    !fo || !fo->unlocked_ioctl || nav >= MAX_AV)
+				continue;
+			for (i = 0; i < nav; i++)
+				if (av[i].fops == fo)
+					same = &av[i];
+			av[nav].fops = fo;
+			av[nav].orig = same ? same->orig : fo->unlocked_ioctl;
+			av[nav].release_orig = same ? same->release_orig : fo->release;
+			av[nav].minor = d->minor;
+			av[nav].id = d->id;
+			av[nav].video = d->type == DVB_DEVICE_VIDEO;
+			nav++;
+			/* never install twice on one table */
+			if (!same) {
+				fo->unlocked_ioctl = av_ioctl_hook;
+				fo->release = av_release_hook;
+			}
+		}
+	}
+	dvb_unlock();
+	return nav ? 0 : -ENODEV;
+}
+
+static void unhook_av_nodes(void)
+{
+	int i, j, waited = 0;
+
+	for (i = 0; i < nav; i++) {
+		struct file_operations *fo = av[i].fops;
+
+		for (j = 0; j < i; j++)
+			if (av[j].fops == fo)
+				break;
+		if (j < i)
+			continue;
+		if (fo->unlocked_ioctl == av_ioctl_hook) {
+			fo->unlocked_ioctl = av[i].orig;
+			fo->release = av[i].release_orig;
+		} else {
+			pr_err("dmxcsa: decoder hook %d is no longer ours\n", i);
+		}
+	}
+	while (atomic_read(&av_inflight) && waited++ < 100)
+		msleep(100);
+}
+
+static void unhook_ca_nodes(void)
+{
+	int i, busy, waited = 0;
+
+	for (i = 0; i < ncah; i++) {
+		if (!cah[i].fops)
+			continue;
+		if (cah[i].fops->unlocked_ioctl == ca_hook)
+			cah[i].fops->unlocked_ioctl = cah[i].orig;
+		else
+			pr_err("dmxcsa: ca hook %d is no longer ours\n", i);
+	}
+
+	do {
+		busy = atomic_read(&ca_inflight);
+		if (!busy)
+			break;
+		msleep(100);
+		waited++;
+	} while (waited < 100);
+
+	if (busy)
+		pr_err("dmxcsa: unloaded with %d ca calls in flight\n", busy);
+}
+
+static int __init dmxcsa_init(void)
+{
+	int i, src = DMX_SOURCE_DVR0, ret = -ENOMEM;
+	struct file *f;
+
+	buf = kmalloc(BUFSZ, GFP_KERNEL);
+	obuf = kmalloc(BUFSZ, GFP_KERNEL);
+	pbuf = dmxcsa_buf_alloc();
+	rbuf = vmalloc(RBUFSZ);
+	if (!buf || !obuf || !pbuf || !rbuf)
+		goto fail;
+	for (i = 0; i < MAX_SLOTS; i++) {
+		slots[i].ecm_mode = ecm_modes[0];
+		slots[i].node = -1;
+	}
+	/* jiffies start five minutes short of wrapping, which a 32-bit long
+	 * sees as before 0 */
+	retry_jif = jiffies;
+
+	shadow_fixed = shadow >= 0;
+	for (i = 0; i < MAX_NODES; i++)
+		foreign_src[i] = -1;
+	ret = hook_dmx();
+	if (ret) {
+		pr_err("dmxcsa: demux nodes not found or without shared fops (%d)\n", ret);
+		goto fail;
+	}
+
+	/* the shadow reads from its own dvr, for good. Set once, here, while
+	 * nothing is open on it - the only clean moment to set a source. */
+	f = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
+	/* some drivers keep the source over an unload and answer EBUSY
+	 * when it is set to the dvr again */
+	if (!f || ((ret = dmx_call(f, DMX_SET_SOURCE, &src)) && ret != -EBUSY)) {
+		pr_err("dmxcsa: demux%d cannot be set to its dvr\n", shadow);
+		if (f)
+			filp_close(f, NULL);
+		unhook_dmx();
+		ret = -ENODEV;
+		goto fail;
+	}
+	filp_close(f, NULL);
+
+	ret = hook_ca_nodes();
+	if (ret) {
+		pr_err("dmxcsa: no ca nodes found\n");
+		unhook_dmx();
+		goto fail;
+	}
+
+	if (rebind && hook_av_nodes())
+		pr_warn("dmxcsa: no decoder nodes found, decoders are not started again\n");
+
+	proc_create("dmxcsa", 0444, NULL, &pops);
+	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr))
+		pr_warn("dmxcsa: /sys/module/dmxcsa/active is missing\n");
+
+	worker = kthread_run(worker_fn, NULL, "dmxcsa");
+	if (IS_ERR(worker)) {
+		ret = PTR_ERR(worker);
+		worker = NULL;
+		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
+		remove_proc_entry("dmxcsa", NULL);
+		unhook_av_nodes();
+		unhook_ca_nodes();
+		unhook_dmx();
+		goto fail;
+	}
+
+	say("ready: %d ca nodes, shadow demux%d", ncah, shadow);
+	return 0;
+
+fail:
+	if (pbuf)
+		dmxcsa_buf_free(pbuf);
+	kfree(obuf);
+	kfree(buf);
+	vfree(rbuf);
+	return ret;
+}
+
+/*
+ * Not part of normal operation - the module is loaded at boot and stays. It
+ * still leaves things as it found them: no source is touched, the decoder
+ * filters are put back where their owner set them up.
+ */
+static void __exit dmxcsa_exit(void)
+{
+	int i;
+
+	unhook_ca_nodes();
+	if (worker)
+		kthread_stop(worker);	/* takes the path down */
+	unhook_av_nodes();
+	unhook_dmx();
+	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
+	remove_proc_entry("dmxcsa", NULL);
+
+	for (i = 0; i < MAX_RDR; i++) {
+		path_free(rdr[i].p);
+		rdr[i].p = NULL;
+	}
+	dmxcsa_buf_free(pbuf);
+	kfree(obuf);
+	kfree(buf);
+	vfree(rbuf);
+	pr_info("dmxcsa: unloaded\n");
+}
+
+module_init(dmxcsa_init);
+module_exit(dmxcsa_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("descramble csa-alt in the kernel, invisibly to userspace");
+MODULE_VERSION(DMXCSA_VERSION);
+#ifdef MODULE_SOFTDEP	/* not yet in 3.4 */
+/* the dvb driver module(s) to load first; the build driver sets the exact
+ * names per target, the default is just the core demux */
+#ifndef DMXCSA_SOFTDEP
+#define DMXCSA_SOFTDEP "demux"
+#endif
+MODULE_SOFTDEP("pre: " DMXCSA_SOFTDEP);
+#endif
