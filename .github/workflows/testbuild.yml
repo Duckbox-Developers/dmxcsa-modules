@@ -1,0 +1,111 @@
+name: test-build
+
+# Build the module for one target against the real oe-alliance build
+# environment: bitbake builds the kernel and the cross toolchain from the
+# ready-made recipes, then the module is built against that kernel tree.
+# Manual for now; push-trigger is added once it is green.
+on:
+  workflow_dispatch:
+  # push:
+  #   branches: [ master ]
+
+env:
+  BE_REF: "6.0"            # oe-alliance build-enviroment branch
+  DISTRO: openatv
+  DISTRO_TYPE: release
+
+jobs:
+  vuultimo4k:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      MACHINE: vuultimo4k
+      SIMD: neon
+      KFLAGS: "-std=gnu11 -DDMXCSA_REBIND=23"
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /usr/local/lib/android /opt/hostedtoolcache /usr/local/share/boost || true
+          docker rmi $(docker images -q) 2>/dev/null || true
+          df -h /
+
+      - name: Install OE host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gawk wget git diffstat unzip texinfo gcc g++ build-essential chrpath \
+            socat cpio python3 python3-pip python3-pexpect xz-utils debianutils \
+            iputils-ping python3-git python3-jinja2 python3-subunit zstd liblz4-tool \
+            file locales bzip2 lz4 bc
+          sudo locale-gen en_US.UTF-8
+
+      - name: Checkout dmxcsa (with libdvbcsa submodule)
+        uses: actions/checkout@v4
+        with:
+          path: dmxcsa
+          submodules: recursive
+
+      - name: Checkout oe-alliance build-enviroment
+        uses: actions/checkout@v4
+        with:
+          repository: oe-alliance/build-enviroment
+          ref: ${{ env.BE_REF }}
+          path: build-enviroment
+          submodules: recursive
+
+      - name: Cache OE downloads and sstate
+        uses: actions/cache@v4
+        with:
+          path: |
+            build-enviroment/sources
+            build-enviroment/builds/openatv/sstate-cache
+          key: oe-${{ env.MACHINE }}-${{ env.BE_REF }}-${{ github.run_id }}
+          restore-keys: |
+            oe-${{ env.MACHINE }}-${{ env.BE_REF }}-
+
+      - name: Initialise the build environment
+        working-directory: build-enviroment
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+          export LANG=en_US.UTF-8
+          MACHINE=${MACHINE} DISTRO=${DISTRO} DISTRO_TYPE=${DISTRO_TYPE} make init
+
+      - name: bitbake the kernel (builds the toolchain too)
+        working-directory: build-enviroment
+        run: |
+          export LANG=en_US.UTF-8
+          BD="builds/${DISTRO}/${DISTRO_TYPE}/${MACHINE}"
+          cd "$BD"
+          source env.source
+          bitbake virtual/kernel
+
+      - name: Build the dmxcsa module against that kernel
+        run: |
+          set -e
+          export LANG=en_US.UTF-8
+          TMP="$GITHUB_WORKSPACE/build-enviroment/builds/${DISTRO}/${DISTRO_TYPE}/${MACHINE}/tmp"
+          KSRC=$(ls -d "$TMP"/work-shared/${MACHINE}/kernel-source 2>/dev/null | head -1)
+          KBLD=$(ls -d "$TMP"/work-shared/${MACHINE}/kernel-build-artifacts 2>/dev/null | head -1)
+          TOOLS=$(ls -d "$TMP"/work/${MACHINE}-oe-linux-gnueabi/linux-*/*/recipe-sysroot-native/usr/bin/arm-oe-linux-gnueabi 2>/dev/null | head -1)
+          echo "KSRC=$KSRC"; echo "KBLD=$KBLD"; echo "TOOLS=$TOOLS"
+          test -n "$KSRC" && test -n "$KBLD" && test -n "$TOOLS" || { echo "kernel tree or toolchain not found"; find "$TMP"/work-shared -maxdepth 3 -type d 2>/dev/null | head; exit 1; }
+          export PATH="$TOOLS:$PATH"
+          export KCFLAGS="${KFLAGS}"
+          make -C "$KSRC" O="$KBLD" M="$GITHUB_WORKSPACE/dmxcsa/src" \
+               ARCH=arm CROSS_COMPILE=arm-oe-linux-gnueabi- \
+               DMXCSA_SIMD=${SIMD} modules
+          arm-oe-linux-gnueabi-strip --strip-unneeded \
+               -o "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" \
+               "$GITHUB_WORKSPACE/dmxcsa/src/dmxcsa.ko"
+          echo "=== module info ==="
+          file "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko"
+          strings "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" | grep -E "^vermagic=|^version=|^license=|^depends=|^name=dmxcsa" || true
+
+      - name: Upload the module
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmxcsa-${{ env.MACHINE }}
+          path: dmxcsa-${{ env.MACHINE }}.ko
+          if-no-files-found: error
