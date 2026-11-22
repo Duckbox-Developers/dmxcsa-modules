@@ -79,6 +79,17 @@ jobs:
           U="$S/arch/arm/include/asm/uaccess.h"
           [ -f "$U" ] && grep -q 'register const typeof.*__r2 asm' "$U" && \
             sed -i 's/register const typeof(\*(p)) __r2 asm/register typeof(*(p)) __r2 asm/' "$U" || true
+          # old kernels #include linux/compiler-gcc<__GNUC__>.h which stops at gcc5;
+          # copy the highest existing up to the actual host and cross gcc major
+          CG="$S/include/linux"
+          if ls "$CG"/compiler-gcc*.h >/dev/null 2>&1; then
+            HIGH=$(ls "$CG"/compiler-gcc*.h | sed -n 's#.*/compiler-gcc\([0-9]\+\)\.h#\1#p' | sort -n | tail -1)
+            HMAJ=$(gcc -dumpversion | cut -d. -f1)
+            CMAJ=$(${CROSS}gcc -dumpversion | cut -d. -f1)
+            MAX=$(printf '%s\n%s\n%s\n' "$HMAJ" "$CMAJ" "$HIGH" | sort -n | tail -1)
+            for n in $(seq $((HIGH+1)) "$MAX"); do cp "$CG/compiler-gcc$HIGH.h" "$CG/compiler-gcc$n.h"; done
+            echo "compiler-gcc shim: $HIGH -> $MAX"
+          fi
           echo "fixups applied"
 
       - name: Configure and prepare the kernel
