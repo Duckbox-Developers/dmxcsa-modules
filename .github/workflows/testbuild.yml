@@ -66,14 +66,14 @@ jobs:
             build-essential bc bison flex libssl-dev lz4 kmod cpio file ${{ matrix.pkg }}
 
       - name: Checkout dmxcsa (with libdvbcsa submodule)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: dmxcsa
           submodules: recursive
 
       - name: Cache kernel tarball
         if: matrix.fetch == 'tar'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/dl
           key: ktar-${{ matrix.sha }}
@@ -102,9 +102,14 @@ jobs:
         run: |
           set -e
           S="$KSRC"
-          # dtc: multiple definition of yylloc with modern linkers
-          [ -f "$S/scripts/dtc/dtc-parser.tab.c_shipped" ] && grep -q '^YYLTYPE yylloc' "$S/scripts/dtc/dtc-parser.tab.c_shipped" && \
-            sed -i 's/^YYLTYPE yylloc/extern YYLTYPE yylloc/' "$S/scripts/dtc/dtc-parser.tab.c_shipped" || true
+          # dtc: multiple definition of yylloc with modern linkers - but only when
+          # BOTH the parser and the lexer define it; otherwise this is the sole
+          # definition and making it extern leaves yylloc undefined at link
+          if [ -f "$S/scripts/dtc/dtc-parser.tab.c_shipped" ] && \
+             grep -q '^YYLTYPE yylloc' "$S/scripts/dtc/dtc-parser.tab.c_shipped" && \
+             grep -q '^YYLTYPE yylloc' "$S/scripts/dtc/dtc-lexer.lex.c_shipped" "$S/scripts/dtc/dtc-lexer.l" 2>/dev/null; then
+            sed -i 's/^YYLTYPE yylloc/extern YYLTYPE yylloc/' "$S/scripts/dtc/dtc-parser.tab.c_shipped"
+          fi
           # unifdef: 'constexpr' is a keyword for C23 host compilers
           [ -f "$S/scripts/unifdef.c" ] && grep -q '^static bool[[:space:]]*constexpr;' "$S/scripts/unifdef.c" && \
             sed -i 's/\bconstexpr\b/constexpression/g' "$S/scripts/unifdef.c" || true
@@ -150,7 +155,7 @@ jobs:
           strings "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" | grep -E "^vermagic=|^version=|^license=|^depends=|^name=dmxcsa" || true
 
       - name: Upload the module
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dmxcsa-${{ matrix.machine }}
           path: dmxcsa-${{ matrix.machine }}.ko
