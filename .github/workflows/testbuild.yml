@@ -1,61 +1,35 @@
 name: test-build
 
-# Build the module for one target against the real oe-alliance build
-# environment: bitbake builds the kernel and the cross toolchain from the
-# ready-made recipes, then the module is built against that kernel tree.
-# Manual for now; push-trigger is added once it is green.
+# Lightweight: for one target, fetch the kernel source the machine's recipe
+# points at, apply its defconfig, prepare it with a modern cross toolchain (the
+# generic new-gcc fixups are the only thing needed - driver/feature patches are
+# irrelevant to building a module), then build the module against it.
+# No bitbake, no build environment. Manual trigger for now.
 on:
   workflow_dispatch:
   # push:
   #   branches: [ master ]
 
-env:
-  BE_REF: "6.0"            # oe-alliance build-enviroment branch
-  DISTRO: openatv
-  DISTRO_TYPE: release
-
 jobs:
   vuultimo4k:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 30
     env:
       MACHINE: vuultimo4k
+      ARCH: arm
+      CROSS: arm-linux-gnueabi-
       SIMD: neon
       KFLAGS: "-std=gnu11 -DDMXCSA_REBIND=23"
+      KURL: "https://source.mynonpublic.com/vuplus/release/kernel/stblinux-3.14-1.12.tar.bz2"
+      KSHA: "8284670c28a4dad9e94752b38d37a4368f27ce15e671653a3e2ac83915f37db1"
+      DEFCONFIG_URL: "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-3.14.28/vuultimo4k/defconfig"
     steps:
-      - name: Free up disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-                      /usr/local/lib/android /opt/hostedtoolcache /usr/local/share/boost || true
-          docker rmi $(docker images -q) 2>/dev/null || true
-          df -h /
-
-      - name: Install OE host dependencies (openATV build instructions)
+      - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            python3-html5lib autoconf automake bison bzip2 chrpath cmake coreutils cpio \
-            curl cvs debianutils default-jre default-jre-headless diffstat flex g++ gawk \
-            gcc gcc-12 gcc-multilib g++-multilib gettext git gzip help2man info iputils-ping \
-            java-common libc6-dev libc6-dev-i386 libglib2.0-dev libncurses-dev \
-            libperl4-corelibs-perl libproc-processtable-perl libsdl1.2-dev libserf-dev \
-            libtool libxml2-utils make ncurses-bin patch perl pkg-config psmisc python3 \
-            python3-git python3-jinja2 python3-pexpect python3-pip python3-setuptools quilt \
-            socat sshpass subversion tar texi2html texinfo unzip wget xsltproc xterm \
-            xz-utils zip zlib1g-dev zstd fakeroot lz4 git-lfs ccache file locales bc
-          sudo locale-gen en_US.UTF-8
-
-      - name: Host configuration for OE on Ubuntu 24.04
-        run: |
-          # OE wants python and a bash /bin/sh
-          sudo update-alternatives --install /usr/bin/python python /usr/bin/python3 1
-          sudo ln -sf /bin/bash /bin/sh
-          # inotify watches
-          echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf
-          sudo sysctl -w fs.inotify.max_user_watches=524288
-          # allow unprivileged user namespaces (24.04 AppArmor restricts them, breaks pseudo)
-          echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/60-apparmor-namespace.conf
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev lz4 kmod cpio \
+            gcc-arm-linux-gnueabi file
 
       - name: Checkout dmxcsa (with libdvbcsa submodule)
         uses: actions/checkout@v4
@@ -63,58 +37,64 @@ jobs:
           path: dmxcsa
           submodules: recursive
 
-      - name: Checkout oe-alliance build-enviroment
-        uses: actions/checkout@v4
-        with:
-          repository: oe-alliance/build-enviroment
-          ref: ${{ env.BE_REF }}
-          path: build-enviroment
-          submodules: recursive
-
-      - name: Cache OE downloads and sstate
+      - name: Cache kernel tarball
         uses: actions/cache@v4
         with:
-          path: |
-            build-enviroment/sources
-            build-enviroment/builds/openatv/sstate-cache
-          key: oe-${{ env.MACHINE }}-${{ env.BE_REF }}-${{ github.run_id }}
-          restore-keys: |
-            oe-${{ env.MACHINE }}-${{ env.BE_REF }}-
+          path: ~/dl
+          key: ktar-${{ env.KSHA }}
 
-      - name: Initialise the build environment
-        working-directory: build-enviroment
-        run: |
-          git config --global user.name "ci"
-          git config --global user.email "ci@example.invalid"
-          export LANG=en_US.UTF-8
-          MACHINE=${MACHINE} DISTRO=${DISTRO} DISTRO_TYPE=${DISTRO_TYPE} make init
-
-      - name: bitbake the kernel (builds the toolchain too)
-        working-directory: build-enviroment
-        run: |
-          export LANG=en_US.UTF-8
-          BD="builds/${DISTRO}/${DISTRO_TYPE}/${MACHINE}"
-          cd "$BD"
-          source env.source
-          bitbake virtual/kernel
-
-      - name: Build the dmxcsa module against that kernel
+      - name: Fetch and unpack the kernel source
         run: |
           set -e
-          export LANG=en_US.UTF-8
-          TMP="$GITHUB_WORKSPACE/build-enviroment/builds/${DISTRO}/${DISTRO_TYPE}/${MACHINE}/tmp"
-          KSRC=$(ls -d "$TMP"/work-shared/${MACHINE}/kernel-source 2>/dev/null | head -1)
-          KBLD=$(ls -d "$TMP"/work-shared/${MACHINE}/kernel-build-artifacts 2>/dev/null | head -1)
-          TOOLS=$(ls -d "$TMP"/work/${MACHINE}-oe-linux-gnueabi/linux-*/*/recipe-sysroot-native/usr/bin/arm-oe-linux-gnueabi 2>/dev/null | head -1)
-          echo "KSRC=$KSRC"; echo "KBLD=$KBLD"; echo "TOOLS=$TOOLS"
-          test -n "$KSRC" && test -n "$KBLD" && test -n "$TOOLS" || { echo "kernel tree or toolchain not found"; find "$TMP"/work-shared -maxdepth 3 -type d 2>/dev/null | head; exit 1; }
-          export PATH="$TOOLS:$PATH"
-          export KCFLAGS="${KFLAGS}"
-          make -C "$KSRC" O="$KBLD" M="$GITHUB_WORKSPACE/dmxcsa/src" \
-               ARCH=arm CROSS_COMPILE=arm-oe-linux-gnueabi- \
-               DMXCSA_SIMD=${SIMD} modules
-          arm-oe-linux-gnueabi-strip --strip-unneeded \
-               -o "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" \
+          mkdir -p ~/dl ~/kbuild
+          TAR=~/dl/$(basename "$KURL")
+          if [ ! -f "$TAR" ]; then wget -q -O "$TAR" "$KURL"; fi
+          echo "$KSHA  $TAR" | sha256sum -c -
+          tar -C ~/kbuild -xf "$TAR"
+          KSRC=$(dirname "$(find ~/kbuild -maxdepth 3 -name Makefile -path '*/linux/Makefile' | head -1)")
+          [ -n "$KSRC" ] || KSRC=$(dirname "$(grep -rl 'PATCHLEVEL = 14' ~/kbuild/*/Makefile 2>/dev/null | head -1)")
+          echo "KSRC=$KSRC" | tee -a "$GITHUB_ENV"
+          head -5 "$KSRC/Makefile"
+
+      - name: Generic new-gcc build fixups (from oe-alliance kernel-fixups)
+        run: |
+          set -e
+          S="$KSRC"
+          # dtc: multiple definition of yylloc with modern linkers
+          if [ -f "$S/scripts/dtc/dtc-parser.tab.c_shipped" ] && \
+             grep -q '^YYLTYPE yylloc' "$S/scripts/dtc/dtc-parser.tab.c_shipped"; then
+            sed -i 's/^YYLTYPE yylloc/extern YYLTYPE yylloc/' "$S/scripts/dtc/dtc-parser.tab.c_shipped"
+          fi
+          # unifdef: 'constexpr' is a keyword for C23 host compilers
+          if [ -f "$S/scripts/unifdef.c" ] && grep -q '^static bool[[:space:]]*constexpr;' "$S/scripts/unifdef.c"; then
+            sed -i 's/\bconstexpr\b/constexpression/g' "$S/scripts/unifdef.c"
+          fi
+          # ARM: Solaris-style section flags rejected by modern gas (ARM 8933/1)
+          for f in "$S/arch/arm/boot/compressed/head.S" "$S/arch/arm/boot/compressed/piggy.lzma.S" \
+                   "$S/arch/arm/boot/bootp/init.S" "$S/arch/arm/boot/compressed/big-endian.S" \
+                   "$S/arch/arm/mm/proc-v7.S"; do
+            [ -f "$f" ] && grep -q '#alloc' "$f" && sed -i -e 's/,#alloc,#execinstr/, "ax"/' -e 's/, #alloc, #execinstr/, "ax"/' -e 's/,#alloc/, "a"/' -e 's/, #alloc/, "ax"/' "$f" || true
+          done
+          # ARM uaccess.h: const register variable warns/errors on modern gcc
+          U="$S/arch/arm/include/asm/uaccess.h"
+          [ -f "$U" ] && grep -q 'register const typeof.*__r2 asm' "$U" && \
+            sed -i 's/register const typeof(\*(p)) __r2 asm/register typeof(*(p)) __r2 asm/' "$U" || true
+          echo "fixups applied"
+
+      - name: Configure and prepare the kernel
+        run: |
+          set -e
+          wget -q -O "$KSRC/.config" "$DEFCONFIG_URL"
+          make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS olddefconfig
+          make -C "$KSRC" ARCH=$ARCH CROSS_COMPILE=$CROSS modules_prepare -j$(nproc)
+
+      - name: Build the dmxcsa module
+        run: |
+          set -e
+          export KCFLAGS="$KFLAGS"
+          make -C "$KSRC" M="$GITHUB_WORKSPACE/dmxcsa/src" \
+               ARCH=$ARCH CROSS_COMPILE=$CROSS DMXCSA_SIMD=$SIMD modules
+          ${CROSS}strip --strip-unneeded -o "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" \
                "$GITHUB_WORKSPACE/dmxcsa/src/dmxcsa.ko"
           echo "=== module info ==="
           file "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko"
