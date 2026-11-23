@@ -169,5 +169,141 @@
     "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": false
+  },
+  {
+    "machine": "dm500hd", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.2.tar.xz",
+    "sha": "dd96ed02b53fb5d57762e4b1f573460909de472ca588f81ec6660e4a172e7ba7", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.2.68.xz", "sha": "77368e2ab9d8d9282ff6e00973fe0ba7948e6b519f2efcab3b008c59526f1bd3" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm500hd/defconfig",
+    "runner": "ubuntu-22.04",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm500hdv2", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.2.tar.xz",
+    "sha": "dd96ed02b53fb5d57762e4b1f573460909de472ca588f81ec6660e4a172e7ba7", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.2.68.xz", "sha": "77368e2ab9d8d9282ff6e00973fe0ba7948e6b519f2efcab3b008c59526f1bd3" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm500hdv2/defconfig",
+    "runner": "ubuntu-22.04",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm7020hd", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.2.tar.xz",
+    "sha": "dd96ed02b53fb5d57762e4b1f573460909de472ca588f81ec6660e4a172e7ba7", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.2.68.xz", "sha": "77368e2ab9d8d9282ff6e00973fe0ba7948e6b519f2efcab3b008c59526f1bd3" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm7020hd/defconfig",
+    "runner": "ubuntu-22.04",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm7020hdv2", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.2.tar.xz",
+    "sha": "dd96ed02b53fb5d57762e4b1f573460909de472ca588f81ec6660e4a172e7ba7", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.2.68.xz", "sha": "77368e2ab9d8d9282ff6e00973fe0ba7948e6b519f2efcab3b008c59526f1bd3" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm7020hdv2/defconfig",
+    "runner": "ubuntu-22.04",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm8000", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.2.tar.xz",
+    "sha": "dd96ed02b53fb5d57762e4b1f573460909de472ca588f81ec6660e4a172e7ba7", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.2.68.xz", "sha": "77368e2ab9d8d9282ff6e00973fe0ba7948e6b519f2efcab3b008c59526f1bd3" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm8000/defconfig",
+    "runner": "ubuntu-22.04",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm800se", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.2.tar.xz",
+    "sha": "dd96ed02b53fb5d57762e4b1f573460909de472ca588f81ec6660e4a172e7ba7", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.2.68.xz", "sha": "77368e2ab9d8d9282ff6e00973fe0ba7948e6b519f2efcab3b008c59526f1bd3" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm800se/defconfig",
+    "runner": "ubuntu-22.04",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "dm800sev2", "fetch": "tar",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.2.tar.xz",
+    "sha": "dd96ed02b53fb5d57762e4b1f573460909de472ca588f81ec6660e4a172e7ba7", "branch": "",
+    "patches": [
+      { "url": "https://cdn.kernel.org/pub/linux/kernel/v3.x/patch-3.2.68.xz", "sha": "77368e2ab9d8d9282ff6e00973fe0ba7948e6b519f2efcab3b008c59526f1bd3" },
+      { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
+    ],
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm800sev2/defconfig",
+    "runner": "ubuntu-22.04",
+    "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
+    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": true
+  },
+  {
+    "machine": "vuzero4k", "fetch": "tar",
+    "url": "https://source.mynonpublic.com/vuplus/release/kernel/stblinux-4.1-1.9.tar.bz2",
+    "sha": "5f5a43e222716962336df55eb98bd96001de2caf7b7dce538e266f5ba6851af6", "branch": "",
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-4.1.20/vuzero4k/defconfig",
+    "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
+    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=23",
+    "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
+    "autoload": "vuplus", "deb": false
+  },
+  {
+    "machine": "axmultiboxse", "fetch": "tar",
+    "url": "https://source.mynonpublic.com/maxytec/linux-4.4.35-20200219-arm.tar.gz",
+    "sha": "45ae717b966a74326fd7297d81b3a17fd5b3962b7704170682a615ca7cdec644", "branch": "",
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-maxytec/recipes-linux/linux-maxytec-4.4.35/multiboxse/defconfig",
+    "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
+    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "modules-load", "deb": false
+  },
+  {
+    "machine": "e4hdultra", "fetch": "tar",
+    "url": "https://source.mynonpublic.com/ceryon/ceryon-linux-4.10.12-arm.tar.gz",
+    "sha": "67a3ac98727595a399d5c399d3b66a7fadbe8136ac517e08decba5ea6964674a", "branch": "",
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-ceryon/recipes-linux/linux-ceryon-4.10.12/8100s/defconfig",
+    "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
+    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=23",
+    "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
+    "modversions": true,
+    "autoload": "modules-load", "deb": false
   }
 ]
