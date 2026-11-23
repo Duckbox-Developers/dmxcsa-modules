@@ -139,6 +139,22 @@ def driver_params(provider, soc):
 
 TARBALL = (".tar.xz", ".tar.gz", ".tar.bz2", ".tgz", ".tbz2", ".txz")
 
+def resolve_file_patch(recipe, kver, name):
+    """map a recipe-local file://<name> to its raw URL in the oac checkout.
+    searches bitbake's usual FILESPATH dirs next to the recipe (<BPN>-<PV>/,
+    <BPN>/, files/, the recipe dir itself)."""
+    rdir = os.path.dirname(recipe)
+    base = os.path.basename(recipe)
+    pn = base.split("_", 1)[0]
+    pv = base.split("_", 1)[1].rsplit(".bb", 1)[0] if "_" in base else kver
+    name = name.lstrip("/")
+    for d in (f"{pn}-{pv}", pn, "files", ""):
+        cand = os.path.join(rdir, d, name) if d else os.path.join(rdir, name)
+        if os.path.isfile(cand):
+            return RAW + "/" + rel(cand)
+    return None
+
+
 def parse_src(recipe, racc, kver, arch_tune, machine, mb):
     """return (fetch, url, branch, patches[]); patches=[url].
     No sha: the URL is version/date-pinned (same as oe-alliance fetches) and the
@@ -163,13 +179,19 @@ def parse_src(recipe, racc, kver, arch_tune, machine, mb):
                 url = re.sub(r"^git(sm)?://", "https://", u)
                 branch = opts.get("branch", "")
             continue
-        is_patch = low.endswith((".patch", ".patch.xz", ".patch.bz2", ".patch.gz", ".diff.gz")) \
+        is_patch = low.endswith((".patch", ".patch.xz", ".patch.bz2", ".patch.gz", ".diff", ".diff.gz")) \
             or "patch-" in os.path.basename(low) or name.endswith("patch")
         if name == "kernel" or (not url and not is_patch and
                                 low.endswith(TARBALL) and "patch" not in low):
             url = u
         elif is_patch and low.startswith("http"):
             patches.append(u)
+        elif is_patch and low.startswith("file://"):
+            # recipe-local patches (the FP .set-hardfloat fixups for old kernels,
+            # gcc/binutils build fixes) live next to the recipe; emit their raw URL
+            pf = resolve_file_patch(recipe, kver, u[len("file://"):])
+            if pf:
+                patches.append(pf)
     return fetch, url, branch, patches
 
 builds = OrderedDict()      # unit-key -> build dict
