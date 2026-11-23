@@ -173,6 +173,9 @@ jobs:
           M="make -C $KSRC ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS=\"$KPREP -w\" HOSTCFLAGS=\"-std=gnu17 -O2 -w\""
           # olddefconfig arrived in 3.7; older kernels (3.4/3.2) call it oldnoconfig
           eval "$M olddefconfig" || eval "$M oldnoconfig"
+          # a vendor defconfig may hard-wire a prebuilt initramfs cpio we do not
+          # have; clear it so a vmlinux build does not fail on the missing file
+          sed -i 's|^CONFIG_INITRAMFS_SOURCE=.*|CONFIG_INITRAMFS_SOURCE=""|' "$KSRC/.config"
           if grep -q '^CONFIG_MODVERSIONS=y' "$KSRC/.config"; then
             # the module needs symbol CRCs matching the box kernel -> build vmlinux
             # so modpost writes Module.symvers; modules_prepare alone leaves CRC=0
