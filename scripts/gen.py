@@ -36,7 +36,7 @@ OVERRIDES = {}
 VAR = re.compile(r'^([A-Za-z_][\w./+-]*)\s*(:=|\?\?=|\?=|=)\s*"([^"]*)"')
 KORG = "https://cdn.kernel.org/pub"
 
-ASSIGN = re.compile(r'^([A-Za-z_][\w.+\[\]/-]*)(:append|:prepend)?\s*(\+=|=\+|:=|\?\?=|\?=|=)\s*"(.*)"\s*$', re.S)
+ASSIGN = re.compile(r'^([A-Za-z_][\w.+\[\]:/-]*?)(:append|:prepend)?\s*(\+=|=\+|:=|\?\?=|\?=|=)\s*"(.*)"\s*$', re.S)
 
 def logical_lines(path):
     """yield whole logical lines, joining backslash continuations."""
@@ -82,11 +82,19 @@ def read_vars(path, acc, seen):
         elif name not in acc:                       # =, ?=, := : first wins
             acc[name] = val
 
-def expand(val, acc, extra=None):
+def expand(val, acc, extra=None, ov=()):
+    """ov = override tokens (machinebuild, machine, arch...): a ${VAR} resolves
+    to VAR:<tok> for the first matching token, else VAR (OE override semantics)."""
     d = dict(acc); d.update(extra or {})
     d.setdefault("KERNELORG_MIRROR", KORG)
+    def sub(m):
+        name = m.group(1)
+        for tok in ov:
+            if tok and f"{name}:{tok}" in d:
+                return d[f"{name}:{tok}"]
+        return d.get(name, m.group(0))
     for _ in range(8):
-        n = re.sub(r"\$\{([A-Za-z_][\w./+-]*)\}", lambda m: d.get(m.group(1), m.group(0)), val)
+        n = re.sub(r"\$\{([A-Za-z_][\w./+-]*)\}", sub, val)
         if n == val: break
         val = n
     return val
@@ -139,7 +147,8 @@ def parse_src(recipe, racc, kver, arch_tune, machine, mb):
     env = {"PV": kver, "P": f"{os.path.basename(recipe).split('_')[0]}-{kver}",
            "PN": os.path.basename(recipe).split("_")[0], "ARCH": arch_tune,
            "MACHINE": machine, "MACHINEBUILD": mb}
-    entries = [e for e in expand(raw, racc, env).split() if "://" in e]
+    ov = [mb, machine, arch_tune, {"mips": "mipsel", "arm": "arm", "arm64": "aarch64"}.get(arch_tune, arch_tune)]
+    entries = [e for e in expand(raw, racc, env, ov).split() if "://" in e]
     fetch = "tar"; url = ""; branch = ""; patches = []
     for e in entries:
         parts = e.split(";")
