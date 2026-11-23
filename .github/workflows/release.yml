@@ -60,11 +60,18 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -e
-          mkdir -p ko
-          find artifacts -name 'dmxcsa-*.ko' -exec cp {} ko/ \;
+          mkdir -p ko src_ko
+          find artifacts -name 'dmxcsa-*.ko' -exec cp {} src_ko/ \;
+          # a consolidation builds one module; fan it out to every machinebuild
+          # (one ko per installable box, same binary under each box's name)
+          jq -r '.[] as $b | ($b.machinebuilds // [$b.machine])[] | "\($b.machine) \(.)"' boxes.json > map.txt
+          while read -r M MB; do
+            [ -f "src_ko/dmxcsa-${M}.ko" ] || { echo "no module for build $M"; exit 1; }
+            cp "src_ko/dmxcsa-${M}.ko" "ko/dmxcsa-${MB}.ko"
+          done < map.txt
           ls -la ko
-          # the public packaging metadata (no build recipe), travels with the release
-          jq -c '[.[] | {machine, arch, autoload, deb}]' boxes.json > packages.json
+          # the public packaging metadata (no build recipe), one row per machinebuild
+          jq -c '[.[] as $b | ($b.machinebuilds // [$b.machine])[] | {machine:., arch:$b.arch, autoload:$b.autoload, deb:$b.deb}]' boxes.json > packages.json
           cat packages.json
           # release notes = the CHANGELOG section for this version, if present
           VER=$(sed -n 's/.*DMXCSA_VERSION[^"]*"\([^"]*\)".*/\1/p' src/dmxcsa.h | head -1)
