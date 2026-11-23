@@ -5,7 +5,7 @@
     "sha": "8284670c28a4dad9e94752b38d37a4368f27ce15e671653a3e2ac83915f37db1", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-3.14.28/vuultimo4k/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=23",
+    "simd": "neon", "rebind": 23, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error=incompatible-pointer-types -Wno-error=address-of-packed-member -Wno-error=unused-result -Wno-error=format-overflow -Wno-error=stringop-overflow -Wno-error=unused-variable -Wno-error=int-conversion -Wno-error=array-parameter -Wno-error=unused-function -Wno-error=stringop-overread -Wno-error=unused-const-variable -Wno-error=maybe-uninitialized",
     "autoload": "vuplus", "deb": false
   },
@@ -14,7 +14,7 @@
     "url": "https://github.com/oe-alliance-kernels/linux-dreambox-meson64.git", "branch": "4.9.269", "sha": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-meson64/defconfig",
     "arch": "arm64", "cross": "aarch64-linux-gnu-", "pkg": "gcc-aarch64-linux-gnu",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=0",
+    "simd": "neon", "rebind": 0, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
     "modversions": true, "autoload": "modules-load", "deb": true
   },
@@ -23,7 +23,7 @@
     "url": "https://github.com/oe-alliance-kernels/linux-dreambox-meson64.git", "branch": "4.9.113", "sha": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/5.6/meta-brands/meta-dream/recipes-linux/linux-meson64/defconfig",
     "arch": "arm64", "cross": "aarch64-linux-gnu-", "pkg": "gcc-aarch64-linux-gnu",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=0",
+    "simd": "neon", "rebind": 0, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
     "modversions": true, "autoload": "modules-load", "deb": true
   },
@@ -33,7 +33,7 @@
     "sha": "0654d5aa21c51eaea46f7203014afe60052ec0990a92b9e289e1ca8a2793907c", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-octagon/recipes-linux/linux-octagon-4.4.35/sf8008/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
+    "simd": "neon", "rebind": 55, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": false
   },
@@ -43,7 +43,7 @@
     "sha": "18ecc79522f6b975c96cca7975eb31db93d2e8cfea6755451bba0a1a28feb0bd", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-4.1.45/vuduo4kse/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=23",
+    "simd": "neon", "rebind": 23, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
     "autoload": "vuplus", "deb": false
   },
@@ -53,7 +53,7 @@
     "sha": "0654d5aa21c51eaea46f7203014afe60052ec0990a92b9e289e1ca8a2793907c", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-octagon/recipes-linux/linux-octagon-4.4.35/sf8008m/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
+    "simd": "neon", "rebind": 55, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": false
   },
@@ -63,7 +63,7 @@
     "sha": "0654d5aa21c51eaea46f7203014afe60052ec0990a92b9e289e1ca8a2793907c", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-gigablue/recipes-linux/linux-gigablue-4.4.35/gbmv200/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
+    "simd": "neon", "rebind": 55, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": false
   },
@@ -73,7 +73,7 @@
     "sha": "45ae717b966a74326fd7297d81b3a17fd5b3962b7704170682a615ca7cdec644", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-abcom/recipes-linux/linux-abcom-4.4.35/pulse4kmini/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
+    "simd": "neon", "rebind": 55, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": false
   },
@@ -87,7 +87,7 @@
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.14/dm900/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -101,7 +101,7 @@
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.14/dm920/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -116,7 +116,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm520/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -131,7 +131,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm820/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -146,7 +146,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm7080/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -156,7 +156,7 @@
     "sha": "6a97857446c41b94de5a5fc618afa68a493b7cc6f7f0bca14b880d95be7966ad", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-gigablue/recipes-linux/linux-gigablue-4.1.20/gb7252/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=23",
+    "simd": "neon", "rebind": 23, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
     "autoload": "modules-load", "deb": false
   },
@@ -166,7 +166,7 @@
     "sha": "45ae717b966a74326fd7297d81b3a17fd5b3962b7704170682a615ca7cdec644", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-maxytec/recipes-linux/linux-maxytec-4.4.35/multibox/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
+    "simd": "neon", "rebind": 55, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": false
   },
@@ -181,7 +181,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm500hd/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -196,7 +196,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm500hdv2/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -211,7 +211,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm7020hd/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -226,7 +226,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm7020hdv2/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -241,7 +241,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm8000/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -256,7 +256,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm800se/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -271,7 +271,7 @@
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm800sev2/defconfig",
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
-    "simd": "uint32", "kflags": "-std=gnu11 -DDMXCSA_RELINK=1 -DDMXCSA_REBIND=17",
+    "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": true
   },
@@ -281,7 +281,7 @@
     "sha": "5f5a43e222716962336df55eb98bd96001de2caf7b7dce538e266f5ba6851af6", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-4.1.20/vuzero4k/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=23",
+    "simd": "neon", "rebind": 23, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
     "autoload": "vuplus", "deb": false
   },
@@ -291,7 +291,7 @@
     "sha": "45ae717b966a74326fd7297d81b3a17fd5b3962b7704170682a615ca7cdec644", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-maxytec/recipes-linux/linux-maxytec-4.4.35/multiboxse/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=55",
+    "simd": "neon", "rebind": 55, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
     "autoload": "modules-load", "deb": false
   },
@@ -301,7 +301,7 @@
     "sha": "67a3ac98727595a399d5c399d3b66a7fadbe8136ac517e08decba5ea6964674a", "branch": "",
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-ceryon/recipes-linux/linux-ceryon-4.10.12/8100s/defconfig",
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
-    "simd": "neon", "kflags": "-std=gnu11 -DDMXCSA_REBIND=23",
+    "simd": "neon", "rebind": 23, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
     "modversions": true,
     "autoload": "modules-load", "deb": false

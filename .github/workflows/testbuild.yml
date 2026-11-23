@@ -189,7 +189,7 @@ jobs:
       - name: Build the dmxcsa module
         run: |
           set -e
-          export KCFLAGS="$KFLAGS -w"
+          export KCFLAGS="$KFLAGS -w -DDMXCSA_REBIND=${{ matrix.box.rebind }} -DDMXCSA_RELINK=${{ matrix.box.relink || 0 }}"
           # a modules_prepare-only (no-modversions) kernel has no Module.symvers;
           # give it an empty one so modpost does not warn. a MODVERSIONS kernel
           # must keep the real one from the vmlinux build - assert it is there,
