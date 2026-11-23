@@ -8,6 +8,12 @@
 # host tools once, with the same -C and O:   ... scripts
 # (a full kernel or firmware build in that tree wipes them again)
 
+# Dual-mode: the kernel build includes this file with KERNELRELEASE set and
+# uses the kbuild part below. Invoked standalone (make modules) it recurses
+# into the kernel tree at KERNELDIR with M=$(CURDIR) - which is how oe's
+# module.bbclass drives an out-of-tree module.
+ifneq ($(KERNELRELEASE),)
+
 # the module is dmxcsa, so the main source must NOT be dmxcsa.c -
 # kbuild would then silently drop it from the link
 obj-m += dmxcsa.o
@@ -74,4 +80,16 @@ else ifeq ($(DMXCSA_SIMD),uint32)
   ccflags-y += -DDVBCSA_USE_UINT32
 else ifeq ($(DMXCSA_SIMD),uint64)
   ccflags-y += -DDVBCSA_USE_UINT64
+endif
+
+else   # KERNELRELEASE not set: standalone out-of-tree build
+
+# KERNELDIR is the prepared kernel tree; the oe recipe passes STAGING_KERNEL_DIR.
+# DMXCSA_SIMD / DMXCSA_REBIND / DMXCSA_RELINK given on the command line reach the
+# kbuild part above as make overrides.
+KERNELDIR ?= /lib/modules/$(shell uname -r)/build
+modules modules_install clean help:
+	$(MAKE) -C $(KERNELDIR) M=$(CURDIR) $@
+.PHONY: modules modules_install clean help
+
 endif
