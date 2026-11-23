@@ -1,10 +1,12 @@
 name: test-build
 
-# For each target in boxes.json: fetch the kernel source its recipe points at
-# (tarball or git), apply the recipe defconfig, prepare it with a modern cross
-# toolchain (recipe gcc-compat flags + generic fixups - no driver patches), then
-# build the module against it. No bitbake. boxes.json is the single source of
-# truth for targets; the matrix is generated from it.
+# The build matrix is generated dynamically from oe-alliance-core 6.0-next by
+# scripts/gen.py: one BUILD per distinct kernel (MACHINE, or MACHINEBUILD where
+# the recipe's kernel differs per box). For each build we fetch the kernel the
+# recipe points at (tar/git), apply its defconfig, prepare it with a modern
+# cross toolchain (generic fixups, no driver patches) and build the module.
+# No bitbake, no hand-maintained box list. rebind/relink come from gen.py's
+# small driver-family rule table.
 on:
   workflow_dispatch:
   workflow_call:
@@ -13,36 +15,51 @@ jobs:
   prep:
     runs-on: ubuntu-latest
     outputs:
-      boxes: ${{ steps.load.outputs.boxes }}
+      builds: ${{ steps.gen.outputs.builds }}
     steps:
       - uses: actions/checkout@v7
-      - id: load
-        run: echo "boxes=$(jq -c . boxes.json)" >> "$GITHUB_OUTPUT"
+      - name: Clone oe-alliance-core 6.0-next
+        run: git clone --depth 1 --branch 6.0-next --single-branch
+             https://github.com/oe-alliance/oe-alliance-core.git oac
+      - id: gen
+        name: Generate the build matrix
+        run: |
+          python3 scripts/gen.py oac matrix.json
+          echo "builds=$(jq -c .builds matrix.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: matrix
+          path: matrix.json
+          if-no-files-found: error
 
   build:
     needs: prep
-    # mips32 cross toolchains were dropped on ubuntu-24.04; those boxes set
-    # runner: ubuntu-22.04 (whose older gcc also suits the ancient kernels)
-    runs-on: ${{ matrix.box.runner || 'ubuntu-latest' }}
+    # mips32 cross toolchains were dropped on ubuntu-24.04; build those on 22.04
+    # (whose older gcc also suits the ancient kernels)
+    runs-on: ${{ matrix.b.arch == 'mips' && 'ubuntu-22.04' || 'ubuntu-latest' }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
+      max-parallel: 20
       matrix:
-        box: ${{ fromJSON(needs.prep.outputs.boxes) }}
-    name: ${{ matrix.box.machine }}
+        b: ${{ fromJSON(needs.prep.outputs.builds) }}
+    name: ${{ matrix.b.unit }}
     env:
-      MACHINE: ${{ matrix.box.machine }}
-      ARCH: ${{ matrix.box.arch }}
-      CROSS: ${{ matrix.box.cross }}
-      SIMD: ${{ matrix.box.simd }}
-      KFLAGS: ${{ matrix.box.kflags }}
-      KPREP: ${{ matrix.box.kprep }}
+      UNIT: ${{ matrix.b.unit }}
+      KVER: ${{ matrix.b.kver }}
+      ARCH: ${{ matrix.b.arch }}
+      CROSS: ${{ matrix.b.cross }}
+      SIMD: ${{ matrix.b.simd }}
+      KO: dmxcsa-${{ matrix.b.unit }}-${{ matrix.b.kver }}.ko
+      # a blanket -Wno-error downgrades the old-kernel/new-gcc errors; -w (added
+      # at build time) silences the noise. one prep flag set fits every target.
+      KPREP: "-std=gnu17 -Wno-error -Wno-attribute-alias"
     steps:
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libssl-dev lz4 kmod cpio file patch bzip2 xz-utils ${{ matrix.box.pkg }}
+            build-essential bc bison flex libssl-dev lz4 kmod cpio file patch bzip2 xz-utils ${{ matrix.b.pkg }}
 
       - name: Checkout dmxcsa (with libdvbcsa submodule)
         uses: actions/checkout@v7
@@ -50,35 +67,27 @@ jobs:
           path: dmxcsa
           submodules: recursive
 
-      - name: Cache kernel tarball
-        if: matrix.box.fetch == 'tar'
-        uses: actions/cache@v6
-        with:
-          path: ~/dl
-          key: ktar-${{ matrix.box.sha }}
-
       - name: Resolve source id for caching
         run: |
-          if [ "${{ matrix.box.fetch }}" = git ]; then
-            SID=$(git ls-remote "${{ matrix.box.url }}" "refs/heads/${{ matrix.box.branch }}" | cut -f1)
+          if [ "${{ matrix.b.fetch }}" = git ]; then
+            SID=$(git ls-remote "${{ matrix.b.url }}" "refs/heads/${{ matrix.b.branch }}" | cut -f1)
           else
-            SID="${{ matrix.box.sha }}"
+            SID=$(printf '%s' "${{ matrix.b.url }}" | sha256sum | cut -c1-12)
           fi
-          DCFG=$(wget -qO- "${{ matrix.box.defconfig }}" | sha256sum | cut -c1-12)
+          DCFG=$(wget -qO- "${{ matrix.b.defconfig }}" | sha256sum | cut -c1-12)
           echo "SID=${SID}-${DCFG}" >> "$GITHUB_ENV"
 
       - name: Cache the prepared kernel (MODVERSIONS targets)
-        if: matrix.box.modversions
+        if: matrix.b.modversions
         uses: actions/cache@v6
         with:
           path: ~/kbuild
-          key: kbuild-${{ matrix.box.machine }}-${{ env.SID }}-v1
+          key: kbuild-${{ matrix.b.unit }}-${{ env.SID }}-v1
 
       - name: Fetch and unpack the kernel source
         run: |
           set -e
           mkdir -p ~/dl ~/kbuild
-          # reuse a cached, already-prepared tree (marker) if the cache restored one
           KSRC=""
           for d in ~/kbuild/ksrc ~/kbuild/*/; do
             [ -f "$d/Makefile" ] && [ -f "$d/.dmxcsa-prepared" ] && { KSRC="${d%/}"; break; }
@@ -88,28 +97,25 @@ jobs:
             echo "CACHED=1" >> "$GITHUB_ENV"
           else
             rm -rf ~/kbuild/* 2>/dev/null || true
-            if [ "${{ matrix.box.fetch }}" = git ]; then
-              git clone --depth 1 --branch "${{ matrix.box.branch }}" "${{ matrix.box.url }}" ~/kbuild/ksrc
+            if [ "${{ matrix.b.fetch }}" = git ]; then
+              git clone --depth 1 --branch "${{ matrix.b.branch }}" "${{ matrix.b.url }}" ~/kbuild/ksrc
             else
-              TAR=~/dl/$(basename "${{ matrix.box.url }}")
-              [ -f "$TAR" ] || wget -q -O "$TAR" "${{ matrix.box.url }}"
-              echo "${{ matrix.box.sha }}  $TAR" | sha256sum -c -
+              TAR=~/dl/$(basename "${{ matrix.b.url }}")
+              [ -f "$TAR" ] || wget -q -O "$TAR" "${{ matrix.b.url }}"
               tar -C ~/kbuild -xf "$TAR"
             fi
             for d in ~/kbuild/ksrc ~/kbuild/*/; do
               [ -f "$d/Makefile" ] && grep -q '^PATCHLEVEL' "$d/Makefile" 2>/dev/null && { KSRC="${d%/}"; break; }
             done
             [ -n "$KSRC" ] || { echo "kernel source root not found"; ls -la ~/kbuild; exit 1; }
-            # a tar kernel may need extra patches applied in order (kernel.org
-            # stable patch, then the vendor patch) to reach the box kernel
-            PATCHES='${{ toJSON(matrix.box.patches) }}'
+            # extra patches in order (kernel.org stable patch, then vendor patch)
+            PATCHES='${{ toJSON(matrix.b.patches) }}'
             if [ "$PATCHES" != null ] && [ "$PATCHES" != '[]' ]; then
               i=0; n=$(echo "$PATCHES" | jq length)
               while [ "$i" -lt "$n" ]; do
-                pu=$(echo "$PATCHES" | jq -r ".[$i].url"); ps=$(echo "$PATCHES" | jq -r ".[$i].sha")
+                pu=$(echo "$PATCHES" | jq -r ".[$i]")
                 pf=~/dl/$(basename "$pu")
                 [ -f "$pf" ] || wget -q -O "$pf" "$pu"
-                echo "$ps  $pf" | sha256sum -c -
                 echo "applying $(basename "$pf")"
                 case "$pf" in
                   *.xz)  xz -dc "$pf" ;;
@@ -120,11 +126,10 @@ jobs:
                 i=$((i+1))
               done
             fi
-            # oe-alliance versions these kernels as PV-LOCALVERSION, without the
+            # oe-alliance versions some kernels as PV-LOCALVERSION without the
             # stable patch's sublevel; drop SUBLEVEL so uname -r / vermagic match
-            # the box (else the module installs under the wrong /lib/modules dir
-            # and never loads)
-            if [ "${{ matrix.box.zero_sublevel }}" = true ]; then
+            # the box (else the module lands under the wrong /lib/modules dir)
+            if [ "${{ matrix.b.zero_sublevel }}" = true ]; then
               sed -i 's/^SUBLEVEL = .*/SUBLEVEL =/' "$KSRC/Makefile"
             fi
           fi
@@ -136,9 +141,8 @@ jobs:
         run: |
           set -e
           S="$KSRC"
-          # dtc: multiple definition of yylloc with modern linkers - but only when
-          # BOTH the parser and the lexer define it; otherwise this is the sole
-          # definition and making it extern leaves yylloc undefined at link
+          # dtc: multiple definition of yylloc - only when BOTH parser and lexer
+          # define it, else making it extern leaves it undefined at link
           if [ -f "$S/scripts/dtc/dtc-parser.tab.c_shipped" ] && \
              grep -q '^YYLTYPE yylloc' "$S/scripts/dtc/dtc-parser.tab.c_shipped" && \
              grep -q '^YYLTYPE yylloc' "$S/scripts/dtc/dtc-lexer.lex.c_shipped" "$S/scripts/dtc/dtc-lexer.l" 2>/dev/null; then
@@ -173,19 +177,13 @@ jobs:
         if: env.CACHED != '1'
         run: |
           set -e
-          wget -q -O "$KSRC/.config" "${{ matrix.box.defconfig }}"
-          # -w: the vendor kernel trees are built with a far newer host/cross gcc
-          # than they were written for; silence that noise (this tree is throwaway,
-          # only used for headers/Module.symvers) so the log stays readable
+          wget -q -O "$KSRC/.config" "${{ matrix.b.defconfig }}"
           M="make -C $KSRC ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS=\"$KPREP -w\" HOSTCFLAGS=\"-std=gnu17 -O2 -w\""
-          # olddefconfig arrived in 3.7; older kernels (3.4/3.2) call it oldnoconfig
+          # olddefconfig arrived in 3.7; older kernels call it oldnoconfig
           eval "$M olddefconfig" || eval "$M oldnoconfig"
-          # a vendor defconfig may hard-wire a prebuilt initramfs cpio we do not
-          # have; clear it so a vmlinux build does not fail on the missing file
+          # a vendor defconfig may hard-wire a prebuilt initramfs cpio we do not have
           sed -i 's|^CONFIG_INITRAMFS_SOURCE=.*|CONFIG_INITRAMFS_SOURCE=""|' "$KSRC/.config"
           if grep -q '^CONFIG_MODVERSIONS=y' "$KSRC/.config"; then
-            # the module needs symbol CRCs matching the box kernel -> build vmlinux
-            # so modpost writes Module.symvers; modules_prepare alone leaves CRC=0
             echo "MODVERSIONS=y -> building vmlinux for Module.symvers"
             eval "$M -j$(nproc) vmlinux"
           else
@@ -196,31 +194,24 @@ jobs:
       - name: Build the dmxcsa module
         run: |
           set -e
-          export KCFLAGS="$KFLAGS -w -DDMXCSA_REBIND=${{ matrix.box.rebind }} -DDMXCSA_RELINK=${{ matrix.box.relink || 0 }}"
-          # a modules_prepare-only (no-modversions) kernel has no Module.symvers;
-          # give it an empty one so modpost does not warn. a MODVERSIONS kernel
-          # must keep the real one from the vmlinux build - assert it is there,
-          # or the module would get CRC=0 and never load.
-          if [ "${{ matrix.box.modversions }}" = "true" ]; then
+          export KCFLAGS="-std=gnu11 -w -DDMXCSA_REBIND=${{ matrix.b.rebind }} -DDMXCSA_RELINK=${{ matrix.b.relink }}"
+          if [ "${{ matrix.b.modversions }}" = "true" ]; then
             [ -s "$KSRC/Module.symvers" ] || { echo "FATAL: Module.symvers missing for a MODVERSIONS target"; exit 1; }
           else
             [ -f "$KSRC/Module.symvers" ] || : > "$KSRC/Module.symvers"
           fi
           make -C "$KSRC" M="$GITHUB_WORKSPACE/dmxcsa/src" \
                ARCH=$ARCH CROSS_COMPILE=$CROSS DMXCSA_SIMD=$SIMD modules
-          # --strip-debug drops the DWARF sections (--strip-unneeded alone keeps
-          # them); the imported kernel symbols stay, so file(1) still prints
-          # "not stripped" - that is normal and required for a loadable module
-          ${CROSS}strip --strip-debug --strip-unneeded -o "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" \
+          ${CROSS}strip --strip-debug --strip-unneeded -o "$GITHUB_WORKSPACE/$KO" \
                "$GITHUB_WORKSPACE/dmxcsa/src/dmxcsa.ko"
           echo "=== module info ==="
-          ls -l "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko"
-          file "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko"
-          strings "$GITHUB_WORKSPACE/dmxcsa-${MACHINE}.ko" | grep -E "^vermagic=|^version=|^license=|^depends=|^name=dmxcsa" || true
+          ls -l "$GITHUB_WORKSPACE/$KO"
+          file "$GITHUB_WORKSPACE/$KO"
+          strings "$GITHUB_WORKSPACE/$KO" | grep -E "^vermagic=|^version=|^license=|^name=dmxcsa" || true
 
       - name: Upload the module
         uses: actions/upload-artifact@v7
         with:
-          name: dmxcsa-${{ matrix.box.machine }}
-          path: dmxcsa-${{ matrix.box.machine }}.ko
+          name: dmxcsa-${{ matrix.b.unit }}-${{ matrix.b.kver }}
+          path: dmxcsa-${{ matrix.b.unit }}-${{ matrix.b.kver }}.ko
           if-no-files-found: error
