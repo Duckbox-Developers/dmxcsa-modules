@@ -311,5 +311,15 @@
     "kprep": "-std=gnu17 -Wno-error -Wno-attribute-alias",
     "modversions": true,
     "autoload": "modules-load", "deb": false
+  },
+  {
+    "machine": "vuuno4k", "fetch": "tar",
+    "url": "https://source.mynonpublic.com/vuplus/release/kernel/stblinux-3.14-1.12.tar.bz2",
+    "sha": "8284670c28a4dad9e94752b38d37a4368f27ce15e671653a3e2ac83915f37db1", "branch": "",
+    "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-vuplus/recipes-linux/linux-vuplus-3.14.28/vuuno4k/defconfig",
+    "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
+    "simd": "neon", "rebind": 23, "kflags": "-std=gnu11",
+    "kprep": "-std=gnu17 -Wno-error",
+    "autoload": "vuplus", "deb": false
   }
 ]
