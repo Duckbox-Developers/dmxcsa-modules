@@ -14,6 +14,18 @@
 # module.bbclass drives an out-of-tree module.
 ifneq ($(KERNELRELEASE),)
 
+# Pick the bitslice backend from what the kernel can do, not from the arch:
+# kernel-mode NEON needs CONFIG_KERNEL_MODE_NEON (arm64 and NEON-enabled arm);
+# without it (e.g. mips, or an arm kernel that disabled it) fall back to the
+# plain 32-bit word. An explicit DMXCSA_SIMD on the command line still wins.
+ifeq ($(DMXCSA_SIMD),)
+  ifeq ($(CONFIG_KERNEL_MODE_NEON),y)
+    DMXCSA_SIMD := neon
+  else
+    DMXCSA_SIMD := uint32
+  endif
+endif
+
 # the module is dmxcsa, so the main source must NOT be dmxcsa.c -
 # kbuild would then silently drop it from the link
 obj-m += dmxcsa.o
