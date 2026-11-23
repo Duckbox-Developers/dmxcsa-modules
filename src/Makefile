@@ -36,6 +36,7 @@ dmxcsa-objs := main.o engine.o line.o csa_kernel.o csa_neon.o \
 ccflags-y += -I$(src) -I$(src)/libdvbcsa/src \
 	     -I$(srctree)/drivers/media/dvb-core \
 	     -I$(srctree)/drivers/media/dvb/dvb-core \
+	     -I$(srctree)/include/media \
 	     -include $(src)/kcompat.h
 
 # libdvbcsa is userspace C99 and declares variables mid-block. The kernel

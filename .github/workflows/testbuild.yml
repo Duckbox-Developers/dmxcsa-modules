@@ -172,12 +172,30 @@ jobs:
             for n in $(seq $((HIGH+1)) "$MAX"); do cp "$CG/compiler-gcc$HIGH.h" "$CG/compiler-gcc$n.h"; done
             echo "compiler-gcc shim: $HIGH -> $MAX"
           fi
+          # from oe-alliance kernel-fixups.bbclass: log2 tools __ilog2_NaN noreturn
+          L="$S/tools/include/linux/log2.h"
+          if [ -f "$L" ] && grep -q '____ilog2_NaN' "$L"; then
+            sed -i '/extern __attribute__((const, noreturn))/,/____ilog2_NaN(void);/d' "$L"
+            sed -i 's/____ilog2_NaN()/1/' "$L"
+          fi
+          # mem_section NULL check only valid under SPARSEMEM_EXTREME (gcc14 -Werror=address)
+          MZ="$S/include/linux/mmzone.h"
+          if [ -f "$MZ" ] && grep -q 'if (!mem_section\[SECTION_NR_TO_ROOT' "$MZ"; then
+            sed -i '/if (!mem_section\[SECTION_NR_TO_ROOT/{
+              i\#ifdef CONFIG_SPARSEMEM_EXTREME
+              n
+              a\#endif
+            }' "$MZ"
+          fi
 
       - name: Configure and prepare the kernel
         if: env.CACHED != '1'
         run: |
           set -e
           wget -q -O "$KSRC/.config" "${{ matrix.b.defconfig }}"
+          # the MIPS kernel always builds -msoft-float (arch/mips/Makefile); the
+          # recipe's .set-hardfloat patches let r4k_fpu.S assemble without flipping
+          # the ABI. Do not force any float here - match the kernel (soft).
           M="make -C $KSRC ARCH=$ARCH CROSS_COMPILE=$CROSS KCFLAGS=\"$KPREP -w\" HOSTCFLAGS=\"-std=gnu17 -O2 -w\""
           # olddefconfig arrived in 3.7; older kernels call it oldnoconfig
           eval "$M olddefconfig" || eval "$M oldnoconfig"
@@ -208,6 +226,16 @@ jobs:
           ls -l "$GITHUB_WORKSPACE/$KO"
           file "$GITHUB_WORKSPACE/$KO"
           strings "$GITHUB_WORKSPACE/$KO" | grep -E "^vermagic=|^version=|^license=|^name=dmxcsa" || true
+          # guard the float ABI: the MIPS kernel is always built -msoft-float, so
+          # every mipsel kernel module must be soft-float to match it (userland is
+          # hard via the mips32el tune, but that is a separate ABI). fail loudly if
+          # a mipsel module ever comes out hard-float.
+          if [ "$ARCH" = mips ]; then
+            ${CROSS}readelf -A "$GITHUB_WORKSPACE/$KO" | grep -iE "FP|float" || true
+            if ${CROSS}readelf -A "$GITHUB_WORKSPACE/$KO" | grep -qi "hard float"; then
+              echo "FATAL: mips module is hard-float but the kernel is soft-float"; exit 1
+            fi
+          fi
 
       - name: Upload the module
         uses: actions/upload-artifact@v7
