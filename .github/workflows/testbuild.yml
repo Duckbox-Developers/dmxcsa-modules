@@ -120,6 +120,13 @@ jobs:
                 i=$((i+1))
               done
             fi
+            # oe-alliance versions these kernels as PV-LOCALVERSION, without the
+            # stable patch's sublevel; drop SUBLEVEL so uname -r / vermagic match
+            # the box (else the module installs under the wrong /lib/modules dir
+            # and never loads)
+            if [ "${{ matrix.box.zero_sublevel }}" = true ]; then
+              sed -i 's/^SUBLEVEL = .*/SUBLEVEL =/' "$KSRC/Makefile"
+            fi
           fi
           echo "KSRC=$KSRC" | tee -a "$GITHUB_ENV"
           head -4 "$KSRC/Makefile"

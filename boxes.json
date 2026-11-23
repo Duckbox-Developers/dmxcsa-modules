@@ -88,6 +88,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.14-6fa88d2001194cbff63ad94cb713b6cd5ea02739.patch.xz", "sha": "85a18df9f07e221c0fd305cc213e5557d9006a40b3229bf9d13e5bc9ba8e2371" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.14/dm900/defconfig",
+    "zero_sublevel": true,
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
@@ -102,6 +103,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.14-6fa88d2001194cbff63ad94cb713b6cd5ea02739.patch.xz", "sha": "85a18df9f07e221c0fd305cc213e5557d9006a40b3229bf9d13e5bc9ba8e2371" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.14/dm920/defconfig",
+    "zero_sublevel": true,
     "arch": "arm", "cross": "arm-linux-gnueabi-", "pkg": "gcc-arm-linux-gnueabi",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
     "kprep": "-std=gnu17 -Wno-error",
@@ -116,6 +118,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm520/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -131,6 +134,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm820/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -146,6 +150,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.4-30070c78a23d461935d9db0b6ce03afc70a10c51.patch.xz", "sha": "5ed3938ec088a868bcd344fd03adedbcefc5198c5255bd48f26fb87e1f8b7b07" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.4/dm7080/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -183,6 +188,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm500hd/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -198,6 +204,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm500hdv2/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -213,6 +220,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm7020hd/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -228,6 +236,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm7020hdv2/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -243,6 +252,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm8000/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -258,6 +268,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm800se/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
@@ -273,6 +284,7 @@
       { "url": "https://source.mynonpublic.com/dreambox/linux-dreambox-3.2-3c7230bc0819495db75407c365f4d1db70008044.patch.bz2", "sha": "8914df36eb1f6a270d2b32c46d93cb81bbaae02604fba6135a9b1509e1ec1d84" }
     ],
     "defconfig": "https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/6.0/meta-brands/meta-dream/recipes-linux/linux-dreambox-3.2/dm800sev2/defconfig",
+    "zero_sublevel": true,
     "runner": "ubuntu-22.04",
     "arch": "mips", "cross": "mipsel-linux-gnu-", "pkg": "gcc-mipsel-linux-gnu",
     "simd": "uint32", "rebind": 17, "relink": 1, "kflags": "-std=gnu11",
