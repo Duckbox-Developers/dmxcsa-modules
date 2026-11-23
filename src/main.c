@@ -1046,6 +1046,30 @@ static ssize_t kwrite(struct file *f, const char *b, size_t n)
 	return r;
 }
 
+/* the dvr source numbers do not always start at DMX_SOURCE_DVR0; some boxes
+ * offset them. enigma2 learns the base from this file, so the shadow's dvr
+ * source matches what the driver expects. Absent or unreadable -> the default,
+ * which is what every box without the file uses. */
+static int dvr_src_base = DMX_SOURCE_DVR0;
+
+static void read_dvr_src_base(void)
+{
+	struct file *f = filp_open("/proc/stb/frontend/dvr_source_offset", O_RDONLY, 0);
+	char b[16];
+	ssize_t n;
+	int v;
+
+	if (IS_ERR(f))
+		return;
+	n = kread(f, b, sizeof(b) - 1);
+	filp_close(f, NULL);
+	if (n > 0) {
+		b[n] = 0;
+		if (!kstrtoint(strim(b), 10, &v) && v >= 0)
+			dvr_src_base = v;
+	}
+}
+
 /* ------------------------------------------------------------ the paths */
 
 /*
@@ -1585,7 +1609,7 @@ static void shadow_pick(void)
  * it is taken; a tuner set on it meanwhile closed what the dvr feeds */
 static bool shadow_source(void)
 {
-	int src = DMX_SOURCE_DVR0, ret = -ENODEV;
+	int src = dvr_src_base, ret = -ENODEV;
 	struct file *f = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
 
 	if (f) {
@@ -1604,7 +1628,7 @@ static void note_source(struct file *f, unsigned long arg)
 	if (node < 0 || get_user(src, (int __user *)arg))
 		return;
 	foreign_src[node] = src;
-	if (node == shadow && act_node >= 0 && src < DMX_SOURCE_DVR0)
+	if (node == shadow && act_node >= 0 && src < dvr_src_base)
 		shadow_lost = true;
 }
 
@@ -2699,9 +2723,13 @@ static void unhook_ca_nodes(void)
 
 static int __init dmxcsa_init(void)
 {
-	int i, src = DMX_SOURCE_DVR0, ret = -ENOMEM;
+	int i, src, ret = -ENOMEM;
 	struct file *f;
 
+	read_dvr_src_base();
+	src = dvr_src_base;
+	if (dvr_src_base != DMX_SOURCE_DVR0)
+		pr_info("dmxcsa: dvr source base %d\n", dvr_src_base);
 	buf = kmalloc(BUFSZ, GFP_KERNEL);
 	obuf = kmalloc(BUFSZ, GFP_KERNEL);
 	pbuf = dmxcsa_buf_alloc();
