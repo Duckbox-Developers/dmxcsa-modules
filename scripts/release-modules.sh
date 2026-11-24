@@ -1,0 +1,69 @@
+#!/bin/bash
+# Collect every dmxcsa-*.ko from the deploy folders of a build environment and
+# publish them as a release in the modules repo. Publishing the release starts
+# the installer packaging there.
+#
+#   BUILD_SSH='ssh user@buildhost' BUILDENV=/path/to/buildenv \
+#       scripts/release-modules.sh [--dry-run] [--publish] [--replace] [--boxes=<file>]
+#
+# --dry-run       only lists the modules found, nothing is fetched or uploaded
+# --publish       publish right away instead of creating a draft
+# --replace       replace an existing release of this version
+# --boxes=<file>  only the modules of the boxes listed there, one name per line
+set -euo pipefail
+
+REPO=${MODULES_REPO:-oe-alliance-kernels/dmxcsa-modules}
+: "${BUILD_SSH:?set BUILD_SSH, e.g. 'ssh user@buildhost'}"
+: "${BUILDENV:?set BUILDENV to the build environment on the build host}"
+glob='builds/*/*/*/tmp/deploy/images/*/dmxcsa-*.ko'
+
+dry=0
+publish=0
+replace=0
+boxes=
+for a in "$@"; do
+	case $a in
+	--dry-run) dry=1 ;;
+	--publish) publish=1 ;;
+	--replace) replace=1 ;;
+	--boxes=*) boxes=${a#--boxes=}; [ -r "$boxes" ] || { echo "cannot read $boxes" >&2; exit 2; } ;;
+	*) echo "unknown option: $a" >&2; exit 2 ;;
+	esac
+done
+
+# the box of a module: dmxcsa-<box>-<kernel version>[-<variant>].ko
+listed() {
+	local b=${1#dmxcsa-}
+	[ -z "$boxes" ] || tr -d '\r' < "$boxes" | grep -qx "${b%%-*}"
+}
+
+if [ $dry = 1 ]; then
+	$BUILD_SSH "cd '$BUILDENV' && ls $glob" | sed 's|.*/||' | sort |
+		while read -r k; do listed "$k" && echo "$k"; done |
+		tee /dev/stderr | wc -l | sed 's/^/modules: /'
+	exit 0
+fi
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+ver=$(sed -n 's/.*DMXCSA_VERSION[^"]*"\([^"]*\)".*/\1/p' "$top/src/dmxcsa.h" | head -1)
+tag="v${ver// /-}"
+notes=$(awk -v h="## $ver" 'index($0,h)==1{f=1;next} /^## /{f=0} f' "$top/CHANGELOG.md")
+[ -n "$notes" ] || { echo "no CHANGELOG section '## $ver'" >&2; exit 1; }
+
+# gh uploads from here, so the modules pass through a folder that is removed again
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+$BUILD_SSH "cd '$BUILDENV' && tar -c --transform='s|.*/||' $glob" | tar -x -C "$work"
+for k in "$work"/*.ko; do
+	listed "$(basename "$k")" || { rm -f "$k"; continue; }
+	grep -a -q "version=$ver" "$k" || { echo "$(basename "$k") is not version '$ver'" >&2; exit 1; }
+done
+
+if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+	[ $replace = 1 ] || { echo "release $tag exists in $REPO; pass --replace to replace it" >&2; exit 1; }
+	gh release delete "$tag" -R "$REPO" --cleanup-tag --yes
+fi
+flags=(--title "$tag" --notes "$notes")
+[ $publish = 1 ] || flags+=(--draft)
+gh release create "$tag" -R "$REPO" "${flags[@]}" "$work"/*.ko
+[ $publish = 1 ] || echo "draft created; publish it with: gh release edit $tag -R $REPO --draft=false"

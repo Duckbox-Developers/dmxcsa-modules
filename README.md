@@ -27,7 +27,7 @@ kernel. Free and plain-csa services never touch the module.
 Runs across four kernel generations and three CPU families (3.2 to 4.9; arm64,
 arm and mips). One csa-alt service on the decoder, any number read alongside.
 What each target reports, and why it needs what it needs, is derived from the
-survey the `boxinfo/` script produces.
+survey script `boxinfo/dmxcsa-boxinfo.sh` in the modules repo.
 
 | | |
 |---|---|
@@ -58,7 +58,8 @@ src/            the module
   csa_neon.c      runs the bitslice under kernel_neon_begin() on arm
   kcompat.h       lets libdvbcsa build unchanged inside a kernel module
   libdvbcsa/      submodule, github.com/oe-mirrors/libdvbcsa (GPL-2)
-boxinfo/        a read-only survey script for a target
+recipes/        the bitbake recipes of the build environment
+scripts/        build and release, see scripts/README.md
 ```
 
 ### Why `csa_kernel.c` exists
