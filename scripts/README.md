@@ -52,13 +52,57 @@ bitbake dmxcsa-ko
 init` reports for it. Boxes that share a machine share the folder; their
 modules lie side by side in its deploy folder.
 
+## dreamone and dreamtwo with the 4.9.113 kernel
+
+Older images of these two boxes run kernel 4.9.113 (it reports itself as
+`4.y`). The build environment only has 4.9.269, so the older kernel is built
+from the `4.9.113` branch of the same kernel repository, with a copy of the
+4.9.269 recipe under a name of its own. The files are in `recipes/kernel-4.9.113/`:
+
+| file | goes to |
+|---|---|
+| `linux-meson64-4.9.113.bb` | `meta-oe-alliance/meta-brands/meta-dream/recipes-linux/`, next to the 4.9.269 recipe - the same recipe with branch and version changed, without `PROVIDES` |
+| `linux-meson64-4.9.113/defconfig` | the same folder - the kernel configuration of the 4.9.113 images |
+| `kernel-4.9.113.conf` | `meta-local/recipes-local/dmxcsa/` |
+
+The kernel recipe has to sit in the Dream layer, not in `meta-local`:
+`meta-local` is parsed for every machine, and the recipe needs an include that
+only exists with the Dream layer.
+
+It must not be named `linux-meson64_<version>.bb`. The machine prefers the
+kernel version `4.9.%`, and of two `linux-meson64` recipes matching that,
+bitbake takes the first one it parsed, not the newest - the 4.9.113 kernel
+would then become the default of these boxes.
+
+```sh
+cd <buildenv>
+MACHINE=dreamone DISTRO=openatv DISTRO_TYPE=release make init
+cd builds/openatv/release/dms922x
+source ./env.source
+bitbake -R <buildenv>/meta-local/recipes-local/dmxcsa/kernel-4.9.113.conf dmxcsa-ko
+```
+
+and the same with `MACHINE=dreamtwo`. The conf selects the 4.9.113 kernel for
+this one call and sets `DMXCSA_KVER`, because the branch's sources no longer
+carry the `113`. It also gives the 4.9.113 kernel a source and build tree of
+its own under `tmp/work-shared/<machine>/`: the kernel trees there are shared
+by all recipes of a machine, and a module would otherwise be built against
+whichever kernel was unpacked last. The result is `dmxcsa-<box>-4.9.113.ko`,
+next to the 4.9.269 module. Without `-R` the same command builds against
+4.9.269 again.
+
+`build-all.sh` does this step itself, after all boxes are through; its
+`EXTRA_KERNELS` list names the boxes and the kernel. In `results.tsv` these
+builds appear as `<box>@4.9.113`.
+
 ## All boxes
 
 ```sh
 BUILDENV=<buildenv> setsid nohup scripts/build-all.sh > build-all.out 2>&1 < /dev/null &
 ```
 
-Builds every box of `make list` in turn, which takes hours. In `~/dmxcsa-ko-all/`
+Builds every box of `make list` in turn and then the second kernels, which
+takes hours. In `~/dmxcsa-ko-all/`
 (or `$OUT`):
 
 - `progress.log` - the box being built

@@ -13,16 +13,23 @@ O=${OUT:-$HOME/dmxcsa-ko-all}
 MIN_FREE_GB=${MIN_FREE_GB:-150}
 here=$(cd "$(dirname "$0")" && pwd)
 
+# boxes that also run a second kernel: "box machine arch kernel-version", built
+# with meta-local/recipes-local/dmxcsa/kernel-<kernel-version>.conf
+EXTRA_KERNELS="
+dreamone dms922x aarch64 4.9.113
+dreamtwo dms922x aarch64 4.9.113
+"
+
 mkdir -p "$O/log"
 cd "$BUILDENV"
 make list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {print $2, $3, $5}' > "$O/boxes.txt"
 [ -s "$O/results.tsv" ] || printf "box\tdir\tarch\tresult\tsecs\tko\tvermagic\tparams\tneon\n" > "$O/results.tsv"
 while pgrep -f "bitbake .*dmxcsa-ko" >/dev/null; do sleep 5; done
 
-# build one box
+# build one box; with a kernel version as 4th argument against that kernel
 build() {
-	m=$1 oem=$2 arch=$3
-	label=$m
+	m=$1 oem=$2 arch=$3 kver=$4
+	label=$m${kver:+@$kver}
 	grep -qP "^$label\t[^\t]*\t[^\t]*\tOK\t" "$O/results.tsv" && return 0
 	free=$(df --output=avail -BG "$BUILDENV" | tail -1 | tr -dc 0-9)
 	if [ "$free" -lt "$MIN_FREE_GB" ]; then
@@ -31,6 +38,14 @@ build() {
 	fi
 	echo "$pos $label ($oem) start $(date +%H:%M:%S) free=${free}G" >> "$O/progress.log"
 	t0=$(date +%s)
+	conf=
+	if [ -n "$kver" ]; then
+		conf=$BUILDENV/meta-local/recipes-local/dmxcsa/kernel-$kver.conf
+		if [ ! -f "$conf" ]; then
+			printf "%s\t%s\t%s\tNO-CONF\t0\t\t\t%s\t\n" "$label" "$oem" "$arch" "$conf" >> "$O/results.tsv"
+			return 0
+		fi
+	fi
 	cd "$BUILDENV"
 	MACHINE=$m DISTRO=openatv DISTRO_TYPE=release make init > "$O/log/$label.init.log" 2>&1 < /dev/null
 	dir=$BUILDENV/builds/openatv/release/$oem
@@ -39,11 +54,11 @@ build() {
 		return 0
 	fi
 	( cd "$dir" && source ./env.source >/dev/null 2>&1 &&
-	  bitbake dmxcsa-ko > "$O/log/$label.log" 2>&1 < /dev/null )
+	  bitbake ${conf:+-R "$conf"} dmxcsa-ko > "$O/log/$label.log" 2>&1 < /dev/null )
 	rc=$?
 	secs=$(( $(date +%s) - t0 ))
-	# the module just deployed
-	k=$(ls -t "$dir"/tmp/deploy/images/*/dmxcsa-"$m"-*.ko 2>/dev/null | head -1)
+	# the module just deployed: by name for a given kernel, else the newest
+	k=$(ls -t "$dir"/tmp/deploy/images/*/dmxcsa-"$m"-${kver:-*}.ko 2>/dev/null | head -1)
 	if [ $rc -eq 0 ] && [ -n "$k" ]; then
 		vm=$(strings "$k" | grep -m1 -E '^vermagic=' | cut -d= -f2-)
 		pa=$(python3 "$here/kparam.py" "$k" rebind relink 2>/dev/null)
@@ -63,6 +78,13 @@ while read -r m oem arch; do
 	pos="[$n/$total]"
 	build "$m" "$oem" "$arch" < /dev/null || break
 done < "$O/boxes.txt"
+
+# the second kernels last
+echo "$EXTRA_KERNELS" | while read -r m oem arch kver; do
+	[ -n "$m" ] || continue
+	pos="[extra]"
+	build "$m" "$oem" "$arch" "$kver" < /dev/null || break
+done
 
 echo "DONE $(date +%H:%M:%S)" >> "$O/progress.log"
 touch "$O/DONE"
