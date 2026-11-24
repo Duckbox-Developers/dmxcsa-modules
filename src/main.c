@@ -35,6 +35,7 @@
 #include <linux/kernel.h>
 #include <linux/kallsyms.h>
 #include <linux/fs.h>
+#include <linux/namei.h>
 #include <linux/file.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -289,9 +290,21 @@ static struct avdev *av_by_minor(int minor)
 	return NULL;
 }
 
-static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
+/* by its node, else by the table it was opened through */
+static struct avdev *av_of(struct file *f)
 {
 	struct avdev *a = av_by_minor(iminor(file_inode(f)));
+	int i;
+
+	for (i = 0; !a && i < nav; i++)
+		if (av[i].fops == f->f_op)
+			a = &av[i];
+	return a;
+}
+
+static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	struct avdev *a = av_of(f);
 	unsigned long flags;
 	bool locked;
 	long ret;
@@ -356,7 +369,7 @@ static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 
 static int av_release_hook(struct inode *ino, struct file *f)
 {
-	struct avdev *a = av_by_minor(iminor(ino));
+	struct avdev *a = av_of(f);
 	unsigned long flags;
 	int ret;
 
@@ -607,6 +620,7 @@ struct dvbcsa_bs_pkt_buf *dmxcsa_buf_alloc(void);
 void dmxcsa_buf_free(struct dvbcsa_bs_pkt_buf *b);
 
 static struct file *open_dev(const char *kind, int nr, int flags);
+static int node_minor(struct dvb_device *d, const char *kind);
 
 void say(const char *fmt, ...)
 {
@@ -935,12 +949,16 @@ static void ca_seen(int node, unsigned int cmd, unsigned long arg)
 	}
 }
 
-static struct cahook *cah_by_minor(int minor)
+/* by its node, else by the table it was opened through - never lost */
+static struct cahook *cah_of(struct file *f)
 {
-	int i;
+	int i, minor = iminor(file_inode(f));
 
 	for (i = 0; i < ncah; i++)
 		if (cah[i].minor == minor)
+			return &cah[i];
+	for (i = 0; i < ncah; i++)
+		if (cah[i].fops == f->f_op)
 			return &cah[i];
 	return NULL;
 }
@@ -1109,7 +1127,7 @@ static void ca_trace(int node, unsigned int cmd, unsigned long arg, const char *
 
 static long ca_hook(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	struct cahook *h = cah_by_minor(iminor(file_inode(f)));
+	struct cahook *h = cah_of(f);
 	long ret = 0;
 
 	if (!h || !h->orig)
@@ -2566,7 +2584,7 @@ static int hook_dmx(void)
 			if (i == n_dmx_fops && n_dmx_fops < MAX_NODES)
 				dmx_fops[n_dmx_fops++] = fo;
 			if (d->id < MAX_NODES) {
-				dmx_minor[d->id] = d->minor;
+				dmx_minor[d->id] = node_minor(d, "demux");
 				nodes = max_t(int, nodes, d->id + 1);
 			}
 		}
@@ -2751,6 +2769,28 @@ static const struct file_operations pops = {
 
 /* ------------------------------------------------------------- setup */
 
+/*
+ * The minor a node's files show, read from the node itself. Some kernels
+ * keep another number in the dvb device than the node has, and then
+ * nothing of ours would find its files.
+ */
+static int node_minor(struct dvb_device *d, const char *kind)
+{
+	char name[64];
+	struct path p;
+	int minor = d->minor;
+
+	snprintf(name, sizeof(name), "/dev/dvb/adapter%d/%s%d", d->adapter->num, kind, d->id);
+	if (!kern_path(name, LOOKUP_FOLLOW, &p)) {
+		if (p.dentry->d_inode)
+			minor = iminor(p.dentry->d_inode);
+		path_put(&p);
+	}
+	if (minor != d->minor)
+		pr_info("dmxcsa: %s %d has minor %d, its device says %d\n", kind, d->id, minor, d->minor);
+	return minor;
+}
+
 static struct file *open_dev(const char *kind, int nr, int flags)
 {
 	char name[64];
@@ -2797,7 +2837,7 @@ static int hook_ca_nodes(void)
 
 			cah[ncah].fops = (struct file_operations *)d->fops;
 			cah[ncah].orig = d->fops->unlocked_ioctl;
-			cah[ncah].minor = d->minor;
+			cah[ncah].minor = node_minor(d, "ca");
 			cah[ncah].id = d->id;
 			cah[ncah].fops->unlocked_ioctl = ca_hook;
 			ncah++;
@@ -2832,7 +2872,7 @@ static int hook_av_nodes(void)
 			av[nav].fops = fo;
 			av[nav].orig = same ? same->orig : fo->unlocked_ioctl;
 			av[nav].release_orig = same ? same->release_orig : fo->release;
-			av[nav].minor = d->minor;
+			av[nav].minor = node_minor(d, d->type == DVB_DEVICE_VIDEO ? "video" : "audio");
 			av[nav].id = d->id;
 			av[nav].video = d->type == DVB_DEVICE_VIDEO;
 			nav++;
