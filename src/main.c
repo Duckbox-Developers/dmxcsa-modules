@@ -52,6 +52,21 @@
 #include <linux/dvb/dmx.h>
 #include <linux/dvb/video.h>
 #include <linux/dvb/audio.h>
+#include <linux/version.h>
+
+/* signal_pending() moved here in 4.11 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+#include <linux/sched/signal.h>
+#endif
+
+/* from 5.10 on, set_fs() goes away arch by arch */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0) || defined(CONFIG_SET_FS)
+#define HAVE_SET_FS
+#else
+#include <linux/mm.h>
+#include <linux/mman.h>
+#include <linux/sched/mm.h>
+#endif
 
 #include "dvbdev.h"
 #include "dmxdev.h"
@@ -65,6 +80,85 @@
 #define MAX_TAP		16
 #define MAX_RDR		16
 #define RBUFSZ		(TS_LEN * 1024)
+
+#ifndef HAVE_SET_FS
+/*
+ * Without set_fs() the kernel cannot hand its own buffers to code that copies
+ * from and to user memory - the drivers' read, write and ioctl. Such calls go
+ * through user memory instead: the worker uses a buffer in the address space
+ * of the process that loaded the module, kept for good; any other caller maps
+ * one in its own for the call.
+ */
+#define UBUFSZ		PAGE_ALIGN(BUFSZ)
+
+static struct mm_struct *umm;
+static void __user *uarea;
+
+static void __user *umap(size_t n)
+{
+	unsigned long a;
+
+	if (current->mm == umm)
+		return n <= UBUFSZ ? uarea : NULL;
+	if (!current->mm)
+		return NULL;
+	a = vm_mmap(NULL, 0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	return IS_ERR_VALUE(a) ? NULL : (void __user *)a;
+}
+
+static void uunmap(void __user *u, size_t n)
+{
+	if (current->mm != umm)
+		vm_munmap((unsigned long)u, n);
+}
+
+/* an ioctl with a kernel argument; a value or no argument passes as it is */
+static long ucall(long (*fn)(struct file *, unsigned int, unsigned long),
+		  struct file *f, unsigned int cmd, void *karg)
+{
+	size_t n = _IOC_SIZE(cmd);
+	void __user *u;
+	long r;
+
+	if (!karg || !n || _IOC_DIR(cmd) == _IOC_NONE)
+		return fn(f, cmd, (unsigned long)karg);
+	u = umap(n);
+	if (!u)
+		return -ENOMEM;
+	if (copy_to_user(u, karg, n))
+		r = -EFAULT;
+	else
+		r = fn(f, cmd, (unsigned long)u);
+	if (r >= 0 && (_IOC_DIR(cmd) & _IOC_READ) && copy_from_user(karg, u, n))
+		r = -EFAULT;
+	uunmap(u, n);
+	return r;
+}
+
+static int uinit(void)
+{
+	unsigned long a;
+
+	umm = get_task_mm(current);
+	if (!umm)
+		return -EINVAL;
+	a = vm_mmap(NULL, 0, UBUFSZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	if (IS_ERR_VALUE(a)) {
+		mmput(umm);
+		umm = NULL;
+		return -ENOMEM;
+	}
+	uarea = (void __user *)a;
+	return 0;
+}
+
+static void uexit(void)
+{
+	if (umm)
+		mmput(umm);
+	umm = NULL;
+}
+#endif
 
 /* the playback delay, as a userspace software descrambler has it */
 #define MAX_DELAY_MS		5000
@@ -382,7 +476,9 @@ static void pts_sample(void)
 	struct avdev *a = NULL;
 	struct file *f = NULL;
 	unsigned long flags, now = jiffies;
+#ifdef HAVE_SET_FS
 	mm_segment_t old;
+#endif
 	u64 pts = 0;
 	long r;
 	int i, ms = -1;
@@ -400,10 +496,14 @@ static void pts_sample(void)
 	spin_unlock_irqrestore(&avlock, flags);
 	if (f) {
 		down_read(&av_sem);
+#ifdef HAVE_SET_FS
 		old = get_fs();
 		set_fs(KERNEL_DS);
 		r = a->orig(f, VIDEO_GET_PTS, (unsigned long)&pts);
 		set_fs(old);
+#else
+		r = ucall(a->orig, f, VIDEO_GET_PTS, &pts);
+#endif
 		up_read(&av_sem);
 		fput(f);
 		if (!r) {
@@ -843,6 +943,7 @@ static struct cahook *cah_by_minor(int minor)
 
 static long korig(struct cahook *h, struct file *f, unsigned int cmd, void *karg)
 {
+#ifdef HAVE_SET_FS
 	mm_segment_t old = get_fs();
 	long r;
 
@@ -850,6 +951,9 @@ static long korig(struct cahook *h, struct file *f, unsigned int cmd, void *karg
 	r = h->orig(f, cmd, (unsigned long)karg);
 	set_fs(old);
 	return r;
+#else
+	return ucall(h->orig, f, cmd, karg);
+#endif
 }
 
 /*
@@ -1022,6 +1126,7 @@ static long ca_hook(struct file *f, unsigned int cmd, unsigned long arg)
 
 /* ------------------------------------------------------- kernel file io */
 
+#ifdef HAVE_SET_FS
 static ssize_t kread(struct file *f, char *b, size_t n)
 {
 	mm_segment_t old = get_fs();
@@ -1045,6 +1150,48 @@ static ssize_t kwrite(struct file *f, const char *b, size_t n)
 	set_fs(old);
 	return r;
 }
+#else
+/* the device nodes only read and write user memory; files with iterators
+ * take kernel buffers as they are */
+static ssize_t kread(struct file *f, char *b, size_t n)
+{
+	void __user *u;
+	loff_t pos = 0;
+	ssize_t r;
+
+	if (!f->f_op->read)
+		return kernel_read(f, b, n, &pos);
+	u = umap(n);
+	if (!u)
+		return -ENOMEM;
+	r = f->f_op->read(f, u, n, &pos);
+	if (r > 0 && copy_from_user(b, u, r))
+		r = -EFAULT;
+	uunmap(u, n);
+	return r;
+}
+
+/* may write less than asked, as any write may */
+static ssize_t kwrite(struct file *f, const char *b, size_t n)
+{
+	void __user *u;
+	loff_t pos = 0;
+	ssize_t r;
+
+	if (!f->f_op->write)
+		return kernel_write(f, b, n, &pos);
+	n = min_t(size_t, n, UBUFSZ);
+	u = umap(n);
+	if (!u)
+		return -ENOMEM;
+	if (copy_to_user(u, b, n))
+		r = -EFAULT;
+	else
+		r = f->f_op->write(f, u, n, &pos);
+	uunmap(u, n);
+	return r;
+}
+#endif
 
 /* the dvr source numbers do not always start at DMX_SOURCE_DVR0; some boxes
  * offset them. enigma2 learns the base from this file, so the shadow's dvr
@@ -1245,6 +1392,7 @@ static u64 now_ns(void)
 /* an ioctl on a demux file, past our own hook, with a kernel argument */
 static long dmx_call(struct file *f, unsigned int cmd, void *karg)
 {
+#ifdef HAVE_SET_FS
 	mm_segment_t old = get_fs();
 	long r;
 
@@ -1252,6 +1400,9 @@ static long dmx_call(struct file *f, unsigned int cmd, void *karg)
 	r = dmx_orig(f, cmd, (unsigned long)karg);
 	set_fs(old);
 	return r;
+#else
+	return ucall(dmx_orig, f, cmd, karg);
+#endif
 }
 
 /*
@@ -1860,6 +2011,9 @@ static int worker_fn(void *unused)
 {
 	size_t gathered = 0;
 
+#ifndef HAVE_SET_FS
+	kthread_use_mm(umm);
+#endif
 	while (!kthread_should_stop()) {
 		ssize_t n = -EAGAIN;
 		int want;
@@ -1947,6 +2101,9 @@ unlock:
 	mutex_lock(&lock);
 	path_down();
 	mutex_unlock(&lock);
+#ifndef HAVE_SET_FS
+	kthread_unuse_mm(umm);
+#endif
 	return 0;
 }
 
@@ -2567,6 +2724,14 @@ static int popen(struct inode *ip, struct file *fp)
 	return single_open(fp, show, NULL);
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+static const struct proc_ops pops = {
+	.proc_open = popen,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+#else
 static const struct file_operations pops = {
 	.owner = THIS_MODULE,
 	.open = popen,
@@ -2574,6 +2739,7 @@ static const struct file_operations pops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif
 
 /* ------------------------------------------------------------- setup */
 
@@ -2726,6 +2892,12 @@ static int __init dmxcsa_init(void)
 	int i, src, ret = -ENOMEM;
 	struct file *f;
 
+#ifndef HAVE_SET_FS
+	ret = uinit();
+	if (ret)
+		return ret;
+	ret = -ENOMEM;
+#endif
 	read_dvr_src_base();
 	src = dvr_src_base;
 	if (dvr_src_base != DMX_SOURCE_DVR0)
@@ -2803,6 +2975,9 @@ fail:
 	kfree(obuf);
 	kfree(buf);
 	vfree(rbuf);
+#ifndef HAVE_SET_FS
+	uexit();
+#endif
 	return ret;
 }
 
@@ -2831,6 +3006,9 @@ static void __exit dmxcsa_exit(void)
 	kfree(obuf);
 	kfree(buf);
 	vfree(rbuf);
+#ifndef HAVE_SET_FS
+	uexit();
+#endif
 	pr_info("dmxcsa: unloaded\n");
 }
 
