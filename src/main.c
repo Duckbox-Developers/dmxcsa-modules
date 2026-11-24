@@ -210,9 +210,13 @@ MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken ba
 #define REBIND_TYPE	4	/* set its stream type again */
 #define REBIND_NOCLOCK	16	/* no clock reference on the shadow */
 #define REBIND_STARTSEQ	32	/* started the way userspace starts it */
+/* Where stopping the clock filter stops the system time until userspace
+ * starts the picture again, the path is not set up anew after a dark period. */
+#define REBIND_KEEPPATH	64
+#define REBIND_HOOKED	(~REBIND_KEEPPATH)	/* the bits that need the decoder hooks */
 static int rebind = DMXCSA_REBIND;
 module_param(rebind, int, 0644);
-MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence; set per build target");
+MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence, 64 the path stays after a dark period; set per build target");
 
 /* ---------------------------------------------------------------- state */
 
@@ -1973,7 +1977,11 @@ static unsigned long event_nodes[DMXCSA_EV_N];	/* a bit per node */
  */
 void dmxcsa_resync(int node)
 {
-	if (node == act_node)
+	if (node != act_node)
+		return;
+	if (rebind & REBIND_KEEPPATH)
+		say("demux%d: a word opens again after a dark period, the path stays", node);
+	else
 		path_stale = true;
 }
 
@@ -2947,7 +2955,7 @@ static int __init dmxcsa_init(void)
 		goto fail;
 	}
 
-	if (rebind && hook_av_nodes())
+	if ((rebind & REBIND_HOOKED) && hook_av_nodes())
 		pr_warn("dmxcsa: no decoder nodes found, decoders are not started again\n");
 
 	proc_create("dmxcsa", 0444, NULL, &pops);

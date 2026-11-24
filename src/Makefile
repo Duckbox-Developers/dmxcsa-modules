@@ -30,7 +30,7 @@ endif
 # config. Precedence: DMXCSA_REBIND/DMXCSA_RELINK on the command line, then a
 # per-box exception (DMXCSA_BOX = the box name), then the family.
 ifneq ($(CONFIG_AMLOGIC_DRIVER),)
-  family-rebind := 0
+  family-rebind := 64
   family-relink := 0
 else ifneq ($(filter CONFIG_DREAMBOX%,$(.VARIABLES)),)
   family-rebind := 17
