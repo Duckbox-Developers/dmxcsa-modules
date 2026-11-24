@@ -26,6 +26,34 @@ ifeq ($(DMXCSA_SIMD),)
   endif
 endif
 
+# rebind/relink defaults follow the DVB driver family, read from the kernel
+# config. Precedence: DMXCSA_REBIND/DMXCSA_RELINK on the command line, then a
+# per-box exception (DMXCSA_BOX = the box name), then the family.
+ifneq ($(CONFIG_AMLOGIC_DRIVER),)
+  family-rebind := 0
+  family-relink := 0
+else ifneq ($(filter CONFIG_DREAMBOX%,$(.VARIABLES)),)
+  family-rebind := 17
+  family-relink := 1
+else ifneq ($(filter CONFIG_ARCH_HI3% CONFIG_ARCH_S40,$(.VARIABLES)),)
+  family-rebind := 55
+  family-relink := 0
+else ifneq ($(CONFIG_BRCMSTB)$(CONFIG_ARCH_BRCMSTB)$(CONFIG_BMIPS_GENERIC),)
+  family-rebind := 23
+  family-relink := 0
+endif
+
+# per-box exceptions: rebind-<box> := N, relink-<box> := N
+
+DMXCSA_REBIND ?= $(or $(rebind-$(DMXCSA_BOX)),$(family-rebind))
+DMXCSA_RELINK ?= $(or $(relink-$(DMXCSA_BOX)),$(family-relink))
+ifneq ($(DMXCSA_REBIND),)
+  ccflags-y += -DDMXCSA_REBIND=$(DMXCSA_REBIND)
+endif
+ifneq ($(DMXCSA_RELINK),)
+  ccflags-y += -DDMXCSA_RELINK=$(DMXCSA_RELINK)
+endif
+
 # the module is dmxcsa, so the main source must NOT be dmxcsa.c -
 # kbuild would then silently drop it from the link
 obj-m += dmxcsa.o
@@ -97,8 +125,8 @@ endif
 else   # KERNELRELEASE not set: standalone out-of-tree build
 
 # KERNELDIR is the prepared kernel tree; the oe recipe passes STAGING_KERNEL_DIR.
-# DMXCSA_SIMD / DMXCSA_REBIND / DMXCSA_RELINK given on the command line reach the
-# kbuild part above as make overrides.
+# DMXCSA_SIMD / DMXCSA_REBIND / DMXCSA_RELINK / DMXCSA_BOX given on the command
+# line reach the kbuild part above as make overrides.
 KERNELDIR ?= /lib/modules/$(shell uname -r)/build
 modules modules_install clean help:
 	$(MAKE) -C $(KERNELDIR) M=$(CURDIR) $@
