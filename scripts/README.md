@@ -95,6 +95,14 @@ next to the 4.9.269 module. Without `-R` the same command builds against
 `EXTRA_KERNELS` list names the boxes and the kernel. In `results.tsv` these
 builds appear as `<box>@4.9.113`.
 
+## dm900 and dm920 without NEON
+
+The kernel of these two boxes has kernel mode NEON in the build environment,
+the images in the field run the same kernel version without it. Their module
+is therefore built a second time without NEON and deployed as
+`dmxcsa-<box>-<kernel version>-noneon.ko`; the installer of the modules repo
+picks the one the running kernel can load.
+
 ## All boxes
 
 ```sh
