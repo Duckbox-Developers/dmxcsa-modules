@@ -217,10 +217,13 @@ MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken ba
  * starts the picture again, the path is not set up anew after a dark period. */
 #define REBIND_KEEPPATH	64
 #define REBIND_HOOKED	(~REBIND_KEEPPATH)	/* the bits that need the decoder hooks */
-static int rebind = DMXCSA_REBIND;
+/* -1: the build target's value, and the full start sequence on drivers with
+ * fast channel change devices - once a player has paused a decoder there,
+ * it plays on only when let go explicitly */
+static int rebind = -1;
 #define FCC_IOCTL_SYM	"video_primer_ioctl"	/* the driver's fast channel change */
 module_param(rebind, int, 0644);
-MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence, 64 the path stays after a dark period; set per build target");
+MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence, 64 the path stays after a dark period; -1 = set per build target, with 32 where the driver has fast channel change devices");
 
 /* ---------------------------------------------------------------- state */
 
@@ -3416,6 +3419,11 @@ static int __init dmxcsa_init(void)
 		return ret;
 	ret = -ENOMEM;
 #endif
+	if (rebind < 0) {
+		rebind = DMXCSA_REBIND;
+		if (kallsyms_lookup_name(FCC_IOCTL_SYM))
+			rebind |= REBIND_STARTSEQ;
+	}
 	read_dvr_src_base();
 	src = dvr_src_base;
 	if (dvr_src_base != DMX_SOURCE_DVR0)
