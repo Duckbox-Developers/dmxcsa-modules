@@ -1335,7 +1335,9 @@ static void node_credit(int node, int ms)
 /*
  * What a late word measured is what the delay fell short by. Automatic covers
  * it in one step, up to the ceiling - stepping would stall the picture once
- * per step. A value the user set is theirs, so there only the gap is taken.
+ * per step. A shortfall even the ceiling would not cover is a word that went
+ * missing rather than late, and it leaves the delay as it is. A value the
+ * user set is theirs, so there only the gap is taken.
  */
 static void node_late(int node, int late)
 {
@@ -1349,6 +1351,14 @@ static void node_late(int node, int late)
 			dmxcsa_event(DMXCSA_EV_LIMIT, node);
 		if (was && (++n->limits <= 5 || !(n->limits % 50)))
 			say("demux%d: control word was %d ms late, the delay is fixed at %d ms",
+			    node, late, was);
+		return;
+	}
+
+	if (was + late > MAX_DELAY_MS) {
+		dmxcsa_event(DMXCSA_EV_LIMIT, node);
+		if (++n->limits <= 5 || !(n->limits % 50))
+			say("demux%d: control word was %d ms late, more than the delay can take up; it stays at %d ms",
 			    node, late, was);
 		return;
 	}

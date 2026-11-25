@@ -204,7 +204,10 @@ they leave.
   the clock kept.
 - Automatic starts at 100 ms. When a word opens its period late, that
   shortfall plus a fifth of it, at least 100 ms, is added at the next period
-  boundary, in one step, up to 5000 ms. All descramblers on the node are
+  boundary, in one step, up to 5000 ms. A shortfall that even 5000 ms would
+  not cover leaves the delay as it is, and so does the first word after a
+  period no word opened: it ends an outage of its source, so how late it
+  came says nothing about the delay. All descramblers on the node are
   credited with the step, so the same late word is not counted twice.
 - A word for the parity coming out is the next period's once the word in
   force has opened the running one; until then it is the running period's

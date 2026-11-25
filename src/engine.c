@@ -482,7 +482,7 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 	u16 pid = ts_pid(pkt);
 	const char *name = parity ? "odd" : "even";
 	int late = 0;
-	bool bad = false;
+	bool bad = false, catching_up = e->after_dark;
 
 	if (!st->probe_armed || !st->live)
 		return;
@@ -499,13 +499,15 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 		note_pes_pid(e, pid);
 
 		/* it had gone without a word that opens it, and that is what
-		 * the delay is short of: up to when the word came in */
+		 * the delay is short of: up to when the word came in. The first
+		 * word after a dark period ends an outage of its source, so how
+		 * late it came says nothing about the delay */
 		if (st->run_dead || st->word_late_ns) {
 			u64 at = st->word_late_ns ? st->word_late_ns : ktime_get_ns();
 
 			late = at > st->period_start_ns
 				? (int)div_u64(at - st->period_start_ns, NSEC_PER_MSEC) : 0;
-			if (late > st->late_ms)
+			if (late > st->late_ms && !catching_up)
 				st->late_ms = late;
 			st->run_dead = false;
 			st->word_late_ns = 0;
@@ -546,7 +548,10 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 		}
 	}
 
-	if (late > 0)
+	if (late > 0 && catching_up)
+		say("%s cw arrived %d ms into its period, the first after a dark one: not counted",
+		    name, late);
+	else if (late > 0)
 		say("%s cw arrived %d ms into its period", name, late);
 	if (bad)
 		dmxcsa_event(DMXCSA_EV_BADCW, s->node);
