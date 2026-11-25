@@ -39,8 +39,10 @@ struct parity_state {
 	u8 cw_judged[8];			/* last word a probe accepted */
 	u8 mode, mode_waiting;			/* the key table each was built with */
 	u64 period_start_ns;			/* when this period began coming out */
+	u64 word_late_ns;			/* a word came in while this period was out unopened */
 	int late_ms;				/* what this period ran short, until the boundary */
 	bool live;				/* the register in force holds a word */
+	bool opened;				/* the word in force has opened this period */
 	bool has_waiting;
 	bool probe_armed;			/* the register has still to prove itself */
 	bool probe_retry;			/* one probe has missed */
@@ -80,8 +82,9 @@ static void parity_reset(struct parity_state *st)
 	memset(st->cw_judged, 0, 8);
 	st->mode = st->mode_waiting = 0;
 	st->period_start_ns = 0;
+	st->word_late_ns = 0;
 	st->late_ms = 0;
-	st->live = st->has_waiting = false;
+	st->live = st->has_waiting = st->opened = false;
 	st->probe_armed = st->probe_retry = false;
 	st->run_dead = st->reported = st->miss_pending = false;
 	st->probe_tries = 0;
@@ -172,7 +175,7 @@ void engine_credit(struct engine *e, int ms)
 static void set_key(struct engine *e, int par, u8 mode, const u8 *cw)
 {
 	struct parity_state *st = &e->ps[par];
-	bool missing = false;
+	bool missing = false, had_word = st->live;
 
 	/* an all-zero half is no word for this parity */
 	if (!memcmp(cw, zero_cw, 8))
@@ -186,8 +189,10 @@ static void set_key(struct engine *e, int par, u8 mode, const u8 *cw)
 		return;
 	}
 
-	/* the word the packets coming out still need stays, so a new one waits */
-	if (e->cur_parity == par && st->live && !st->run_dead) {
+	/* once the word in force has opened the period coming out, it is still
+	 * needed there and a new one waits; before that, the new one is the
+	 * late word of this very period */
+	if (e->cur_parity == par && st->live && st->opened) {
 		dmxcsa_key_set_ecm(mode, cw, st->waiting);
 		memcpy(st->cw_waiting, cw, 8);
 		st->mode_waiting = mode;
@@ -203,9 +208,15 @@ static void set_key(struct engine *e, int par, u8 mode, const u8 *cw)
 		missing = e->ps[par ^ 1].miss_pending;
 		e->ps[par ^ 1].miss_pending = false;
 
+		/* late for the period coming out: what it ran short counts once
+		 * the word opens it - not the first word of a service, that one
+		 * no delay brings forward */
+		if (e->cur_parity == par && had_word && !st->word_late_ns)
+			st->word_late_ns = ktime_get_ns();
+
 		/* leave the run standing: only a word that opens the packets
 		 * coming out ends it, and the probe is what decides that */
-		if (st->run_dead) {
+		if (e->cur_parity == par) {
 			st->probe_armed = true;
 			st->probe_retry = false;
 			st->reported = false;
@@ -397,6 +408,8 @@ static void enter_period(struct engine *e, int parity)
 	e->after_dark = e->periods && e->ps[e->cur_parity].run_dead;
 	e->cur_parity = parity;
 	st->period_start_ns = ktime_get_ns();
+	st->word_late_ns = 0;
+	st->opened = false;
 	st->probe_armed = true;
 	st->probe_retry = false;
 	st->run_dead = false;
@@ -486,16 +499,18 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 		note_pes_pid(e, pid);
 
 		/* it had gone without a word that opens it, and that is what
-		 * the delay is short of */
-		if (st->run_dead) {
-			u64 now = ktime_get_ns();
+		 * the delay is short of: up to when the word came in */
+		if (st->run_dead || st->word_late_ns) {
+			u64 at = st->word_late_ns ? st->word_late_ns : ktime_get_ns();
 
-			late = now > st->period_start_ns
-				? (int)div_u64(now - st->period_start_ns, NSEC_PER_MSEC) : 0;
+			late = at > st->period_start_ns
+				? (int)div_u64(at - st->period_start_ns, NSEC_PER_MSEC) : 0;
 			if (late > st->late_ms)
 				st->late_ms = late;
 			st->run_dead = false;
+			st->word_late_ns = 0;
 		}
+		st->opened = true;
 		st->miss_pending = false;
 		memcpy(st->cw_judged, st->cw, 8);
 		st->probe_armed = false;

@@ -206,6 +206,9 @@ they leave.
   shortfall plus a fifth of it, at least 100 ms, is added at the next period
   boundary, in one step, up to 5000 ms. All descramblers on the node are
   credited with the step, so the same late word is not counted twice.
+- A word for the parity coming out is the next period's once the word in
+  force has opened the running one; until then it is the running period's
+  own, late word, takes over at once and is measured.
 - A raise stops the stream to the decoder for as long as it buys, while the
   box's clock runs on. A userspace descrambler sets the video up again at that
   point; the module is invisible to the player, so it moves every clock
