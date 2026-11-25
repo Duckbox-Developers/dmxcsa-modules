@@ -41,6 +41,7 @@
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/kthread.h>
+#include <linux/workqueue.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/sysfs.h>
@@ -94,12 +95,13 @@
 
 static struct mm_struct *umm;
 static void __user *uarea;
+static struct task_struct *worker;	/* the one thread the kept buffer is for */
 
 static void __user *umap(size_t n)
 {
 	unsigned long a;
 
-	if (current->mm == umm)
+	if (current->mm == umm && current == worker)
 		return n <= UBUFSZ ? uarea : NULL;
 	if (!current->mm)
 		return NULL;
@@ -109,7 +111,7 @@ static void __user *umap(size_t n)
 
 static void uunmap(void __user *u, size_t n)
 {
-	if (current->mm != umm)
+	if (u != uarea)
 		vm_munmap((unsigned long)u, n);
 }
 
@@ -216,6 +218,7 @@ MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken ba
 #define REBIND_KEEPPATH	64
 #define REBIND_HOOKED	(~REBIND_KEEPPATH)	/* the bits that need the decoder hooks */
 static int rebind = DMXCSA_REBIND;
+#define FCC_IOCTL_SYM	"video_primer_ioctl"	/* the driver's fast channel change */
 module_param(rebind, int, 0644);
 MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence, 64 the path stays after a dark period; set per build target");
 
@@ -248,6 +251,10 @@ static int ncah;
 static atomic_t ca_inflight = ATOMIC_INIT(0);
 static int last_ca_id = -1;	/* node the last ca ioctl came in on */
 
+/* fast channel change, further down: a picture waits for its decoder file */
+static bool fcc_waiting;
+static void fcc_kick(void);
+
 /* ------------------------------------------------------- decoder nodes */
 
 /*
@@ -266,6 +273,7 @@ struct avdev {
 	int id;
 	bool video;
 	struct file *owner;	/* the file that started it, under avlock */
+	struct file *user;	/* the last file that worked it, under avlock */
 	bool playing, frozen;
 	struct file *held;	/* stopped by us, to be started again */
 	unsigned long source, type;	/* as the last caller set them */
@@ -328,6 +336,7 @@ static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 			a->id, f, _IOC_NR(cmd), arg, ret);
 	if (!ret) {
 		spin_lock_irqsave(&avlock, flags);
+		a->user = f;
 		switch (cmd) {
 		case VIDEO_SELECT_SOURCE:
 		case AUDIO_SELECT_SOURCE:
@@ -362,6 +371,8 @@ static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		spin_unlock_irqrestore(&avlock, flags);
+		if (a->video && READ_ONCE(fcc_waiting))
+			fcc_kick();
 	}
 	atomic_dec(&av_inflight);
 	return ret;
@@ -383,6 +394,8 @@ static int av_release_hook(struct inode *ino, struct file *f)
 		a->owner = NULL;
 		a->playing = false;
 	}
+	if (a->user == f)
+		a->user = NULL;
 	spin_unlock_irqrestore(&avlock, flags);
 	down_read(&av_sem);
 	ret = a->release_orig ? a->release_orig(ino, f) : 0;
@@ -1421,20 +1434,27 @@ static u64 now_ns(void)
 
 /* -------------------------------------------- tap, shadow, hand-over */
 
-/* an ioctl on a demux file, past our own hook, with a kernel argument */
-static long dmx_call(struct file *f, unsigned int cmd, void *karg)
+/* an ioctl with a kernel argument */
+static long kcall(long (*fn)(struct file *, unsigned int, unsigned long),
+		  struct file *f, unsigned int cmd, void *karg)
 {
 #ifdef HAVE_SET_FS
 	mm_segment_t old = get_fs();
 	long r;
 
 	set_fs(KERNEL_DS);
-	r = dmx_orig(f, cmd, (unsigned long)karg);
+	r = fn(f, cmd, (unsigned long)karg);
 	set_fs(old);
 	return r;
 #else
-	return ucall(dmx_orig, f, cmd, karg);
+	return ucall(fn, f, cmd, karg);
 #endif
+}
+
+/* an ioctl on a demux file, past our own hook, with a kernel argument */
+static long dmx_call(struct file *f, unsigned int cmd, void *karg)
+{
+	return kcall(dmx_orig, f, cmd, karg);
 }
 
 /*
@@ -1861,6 +1881,8 @@ static void path_up(int node, struct decf *fresh)
 
 	say("demux%d: decoder runs via demux%d, %d pids, delay %s%d ms", node, shadow, tap_n,
 	    nd[node].automatic ? "automatic from " : "", nd[node].ms);
+	/* a picture on the fast channel change may turn out ours now */
+	fcc_kick();
 }
 
 /*
@@ -2648,6 +2670,432 @@ static void unhook_dmx(void)
 		pr_err("dmxcsa: unloaded with %d demux calls in flight\n", busy_calls);
 }
 
+/* ------------------------------------------------- fast channel change */
+
+/*
+ * Some drivers keep the picture of the services next in line ready on
+ * devices of their own (fast channel change): userspace hands such a device
+ * tuner, pids and codec, and on a channel change the device hands its picture
+ * to the decoder. That picture comes straight from the tuner and passes no
+ * demux filter of ours - a csa-alt service stays black. For those the
+ * hand-over is not passed on: the picture is started the ordinary way
+ * instead, through a filter on the service's node that we move like any
+ * other, and the decoder file userspace keeps open. Free and plain csa
+ * services keep the fast change.
+ */
+#define FCC_SET_VPID		100
+#define FCC_SET_PCRPID		102
+#define FCC_SET_VCODEC		103
+#define FCC_SET_FRONTEND_ID	105
+#define FCC_START		106
+#define FCC_STOP		107
+#define FCC_DECODER_START	108
+#define FCC_DECODER_STOP	109
+#define MAX_FCC			8
+
+struct fccdev {
+	struct file *f;		/* userspace's, from its first call to its release */
+	int fe, vpid, vtype;
+	bool driving;		/* the device feeds the decoder */
+	bool taken;		/* we feed it instead, through flt */
+	bool pending;		/* ours, the decoder file not open again yet */
+	bool given_up;		/* taking it failed; not again until the next hand-over */
+	unsigned long pending_jif;
+	u32 gen;		/* which taking-over the entry is in */
+	struct file *flt;
+	int node;
+};
+
+static struct fccdev fcc[MAX_FCC];
+static struct file_operations *fcc_fops[MAX_FCC];
+static int n_fcc_fops;
+static long (*fcc_orig)(struct file *, unsigned int, unsigned long);
+static int (*fcc_release_orig)(struct inode *, struct file *);
+static DEFINE_MUTEX(fcc_mtx);	/* fcc[]; taken before the path lock */
+static atomic_t fcc_inflight = ATOMIC_INIT(0);
+static u32 fcc_gen;
+static u64 st_fcc_taken;
+
+static struct fccdev *fcc_of(struct file *f, bool create)
+{
+	int i;
+
+	for (i = 0; i < MAX_FCC; i++)
+		if (fcc[i].f == f)
+			return &fcc[i];
+	if (!create)
+		return NULL;
+	for (i = 0; i < MAX_FCC; i++)
+		if (!fcc[i].f) {
+			memset(&fcc[i], 0, sizeof(fcc[i]));
+			fcc[i].f = f;
+			fcc[i].fe = fcc[i].vpid = fcc[i].vtype = fcc[i].node = -1;
+			return &fcc[i];
+		}
+	return NULL;
+}
+
+/* the node on the device's tuner that has the picture pid as one of ours */
+static int fcc_node(const struct fccdev *c)
+{
+	unsigned long flags;
+	bool alt;
+	int n;
+
+	if (c->fe < 0 || c->vpid <= 0 || c->vpid >= 0x1fff)
+		return -1;
+	for (n = 0; n < n_nodes; n++) {
+		if (n == shadow || foreign_src[n] != c->fe)
+			continue;
+		spin_lock_irqsave(&slotlock, flags);
+		alt = slot_for_pid(n, c->vpid) != NULL;
+		spin_unlock_irqrestore(&slotlock, flags);
+		if (alt)
+			return n;
+	}
+	return -1;
+}
+
+/* the first picture decoder's file as userspace keeps it open */
+static struct file *video_user_get(void)
+{
+	unsigned long flags;
+	struct file *f = NULL;
+	int i;
+
+	for (i = 0; i < nav; i++) {
+		if (!av[i].video || av[i].id)
+			continue;
+		spin_lock_irqsave(&avlock, flags);
+		if (av[i].user && atomic_long_inc_not_zero(&av[i].user->f_count))
+			f = av[i].user;
+		spin_unlock_irqrestore(&avlock, flags);
+		break;
+	}
+	return f;
+}
+
+/*
+ * Take the picture over: the device is told to let go when it drives the
+ * decoder, a filter on the service's node is started, and the decoder file
+ * comes back, held, for fcc_play() - NULL when it is not to be taken over
+ * (yet). Under fcc_mtx, no other lock held.
+ */
+static struct file *fcc_take(struct fccdev *c, bool driving)
+{
+	struct dmx_pes_filter_params p;
+	struct file *vf, *flt;
+	int node = fcc_node(c);
+
+	if (node < 0 || c->given_up)
+		return NULL;
+	vf = video_user_get();
+	if (!vf)
+		return NULL;
+	flt = open_dev("demux", node, O_RDWR | O_NONBLOCK);
+	if (!flt) {
+		fput(vf);
+		c->given_up = true;
+		return NULL;
+	}
+	if (driving)
+		fcc_orig(c->f, FCC_DECODER_STOP, 0);
+
+	av_ioctl_hook(vf, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX);
+	if (c->vtype >= 0)
+		av_ioctl_hook(vf, VIDEO_SET_STREAMTYPE, c->vtype);
+	memset(&p, 0, sizeof(p));
+	p.pid = c->vpid;
+	p.input = DMX_IN_FRONTEND;
+	p.output = DMX_OUT_DECODER;
+	p.pes_type = DMX_PES_VIDEO0;
+	if (kcall(dmx_ioctl_hook, flt, DMX_SET_PES_FILTER, &p) ||
+	    kcall(dmx_ioctl_hook, flt, DMX_START, NULL)) {
+		say("demux%d: picture pid %04x cannot be started", node, c->vpid);
+		filp_close(flt, NULL);
+		if (driving)
+			fcc_orig(c->f, FCC_DECODER_START, 0);
+		fput(vf);
+		c->given_up = true;
+		return NULL;
+	}
+	c->flt = flt;
+	c->node = node;
+	c->taken = true;
+	c->driving = c->pending = false;
+	c->gen = ++fcc_gen;
+	return vf;
+}
+
+/*
+ * Start the picture as userspace does. Freezing it first waits until the
+ * decoder has a picture - before the first word that can be a second or
+ * two - so it goes without the lock, and the rest only if the entry is
+ * still in this taking-over. Called and returns with fcc_mtx held.
+ */
+static void fcc_play(struct fccdev *c, struct file *vf)
+{
+	u32 gen = c->gen;
+
+	mutex_unlock(&fcc_mtx);
+	av_ioctl_hook(vf, VIDEO_FREEZE, 0);
+	mutex_lock(&fcc_mtx);
+	if (c->taken && c->gen == gen) {
+		av_ioctl_hook(vf, VIDEO_PLAY, 0);
+		av_ioctl_hook(vf, VIDEO_SLOWMOTION, 0);
+		av_ioctl_hook(vf, VIDEO_FAST_FORWARD, 0);
+		av_ioctl_hook(vf, VIDEO_CONTINUE, 0);
+		st_fcc_taken++;
+		say("demux%d: picture pid %04x taken off the fast channel change", c->node, c->vpid);
+	}
+	fput(vf);
+}
+
+/* stop what fcc_take started; the device keeps its own picture ready */
+static void fcc_give(struct fccdev *c)
+{
+	struct file *vf;
+
+	if (!c->taken)
+		return;
+	vf = video_user_get();
+	if (vf) {
+		av_ioctl_hook(vf, VIDEO_STOP, 1);
+		fput(vf);
+	}
+	kcall(dmx_ioctl_hook, c->flt, DMX_STOP, NULL);
+	filp_close(c->flt, NULL);
+	c->flt = NULL;
+	c->taken = false;
+}
+
+static long fcc_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	struct fccdev *c;
+	long ret;
+
+	atomic_inc(&fcc_inflight);
+	mutex_lock(&fcc_mtx);
+	c = fcc_of(f, true);
+	if (debug > 1)
+		pr_info("dmxcsa: fcc %p ioctl %u arg %lx\n", f, cmd, arg);
+
+	switch (cmd) {
+	case FCC_DECODER_START:
+		if (c && (c->taken || c->pending)) {
+			ret = 0;
+			break;
+		}
+		if (c)
+			c->given_up = false;
+		/* not passed on: userspace opens the decoder file again only
+		 * after the hand-over, the picture is started once it has */
+		if (c && enabled && fcc_node(c) >= 0) {
+			c->pending = true;
+			c->pending_jif = jiffies;
+			WRITE_ONCE(fcc_waiting, true);
+			fcc_kick();
+			ret = 0;
+			break;
+		}
+		ret = fcc_orig(f, cmd, arg);
+		if (!ret && c)
+			c->driving = true;
+		break;
+	case FCC_DECODER_STOP:
+		if (c && (c->taken || c->pending)) {
+			fcc_give(c);
+			c->pending = false;
+			ret = 0;
+			break;
+		}
+		ret = fcc_orig(f, cmd, arg);
+		if (c)
+			c->driving = false;
+		break;
+	case FCC_START:
+	case FCC_STOP:
+		if (c) {
+			fcc_give(c);
+			c->driving = c->pending = false;
+		}
+		ret = fcc_orig(f, cmd, arg);
+		break;
+	default:
+		ret = fcc_orig(f, cmd, arg);
+		if (ret || !c)
+			break;
+		if (cmd == FCC_SET_FRONTEND_ID)
+			c->fe = arg;
+		else if (cmd == FCC_SET_VPID)
+			c->vpid = arg;
+		else if (cmd == FCC_SET_VCODEC)
+			c->vtype = arg;
+		break;
+	}
+	mutex_unlock(&fcc_mtx);
+	atomic_dec(&fcc_inflight);
+	return ret;
+}
+
+static int fcc_release_hook(struct inode *ino, struct file *f)
+{
+	struct fccdev *c;
+	int ret;
+
+	atomic_inc(&fcc_inflight);
+	mutex_lock(&fcc_mtx);
+	c = fcc_of(f, false);
+	if (c) {
+		fcc_give(c);
+		memset(c, 0, sizeof(*c));
+	}
+	mutex_unlock(&fcc_mtx);
+	ret = fcc_release_orig(ino, f);
+	atomic_dec(&fcc_inflight);
+	return ret;
+}
+
+/*
+ * A held-back hand-over is carried out once the decoder file is open again;
+ * if it never is, the device gets its hand-over after all. A service whose
+ * words come only after the hand-over is still on the device; once its
+ * picture pid turns out to be ours it is taken over. Run as work on the
+ * queue for long work, when a hand-over comes, the decoder file is used
+ * while one waits, or a decoder starts going through the shadow: starting a
+ * picture may wait for the decoder for a second or two, which neither
+ * userspace nor our worker can afford. Nothing runs while nothing happens.
+ */
+static void fcc_work_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(fcc_dwork, fcc_work_fn);
+
+static void fcc_kick(void)
+{
+	if (n_fcc_fops)
+		mod_delayed_work(system_long_wq, &fcc_dwork, 0);
+}
+
+static void fcc_work_fn(struct work_struct *w)
+{
+	unsigned long due = 0;
+	struct fccdev *c;
+	struct file *vf;
+	bool wait = false;
+	int i;
+
+	if (!enabled)
+		return;
+#ifndef HAVE_SET_FS
+	kthread_use_mm(umm);
+#endif
+	mutex_lock(&fcc_mtx);
+	for (i = 0; i < MAX_FCC; i++) {
+		c = &fcc[i];
+		if (!c->f || c->taken)
+			continue;
+		vf = NULL;
+		if (c->pending) {
+			vf = fcc_take(c, false);
+			if (!vf && (c->given_up || time_after(jiffies, c->pending_jif + 2 * HZ))) {
+				c->pending = false;
+				c->given_up = true;
+				if (!fcc_orig(c->f, FCC_DECODER_START, 0))
+					c->driving = true;
+				say("tuner %d pid %04x: picture left to the fast channel change", c->fe, c->vpid);
+			}
+		} else if (c->driving) {
+			vf = fcc_take(c, true);
+		}
+		if (vf)
+			fcc_play(c, vf);
+		/* fcc_play() lets go of the lock: look again */
+		if (c->f && c->pending && (!wait || time_before(c->pending_jif + 2 * HZ, due))) {
+			due = c->pending_jif + 2 * HZ;
+			wait = true;
+		}
+	}
+	WRITE_ONCE(fcc_waiting, wait);
+	mutex_unlock(&fcc_mtx);
+#ifndef HAVE_SET_FS
+	kthread_unuse_mm(umm);
+#endif
+	/* once more when the oldest wait runs out */
+	if (wait)
+		queue_delayed_work(system_long_wq, &fcc_dwork,
+				   time_after(due, jiffies) ? due - jiffies + 1 : 1);
+}
+
+/*
+ * The devices have no place in the dvb adapter, so their tables are found
+ * through the driver's ioctl function: every table in its module that
+ * carries it and its release.
+ */
+static void hook_fcc(void)
+{
+	unsigned long ioc = kallsyms_lookup_name(FCC_IOCTL_SYM);
+	unsigned long rel = kallsyms_lookup_name("video_primer_release");
+	unsigned long base, size, a;
+	struct module *mod;
+	int i;
+
+	if (!ioc || !rel || !nav)
+		return;
+	preempt_disable();
+	mod = __module_address(ioc);
+	preempt_enable();
+	if (!mod)
+		return;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+	base = (unsigned long)mod->mem[MOD_DATA].base;
+	size = mod->mem[MOD_DATA].size;
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
+	base = (unsigned long)mod->core_layout.base;
+	size = mod->core_layout.size;
+#else
+	base = (unsigned long)mod->module_core;
+	size = mod->core_size;
+#endif
+	for (a = ALIGN(base, sizeof(long));
+	     a + sizeof(struct file_operations) <= base + size && n_fcc_fops < MAX_FCC;
+	     a += sizeof(long)) {
+		struct file_operations *fo = (struct file_operations *)a;
+
+		if ((unsigned long)fo->unlocked_ioctl == ioc &&
+		    (unsigned long)fo->release == rel)
+			fcc_fops[n_fcc_fops++] = fo;
+	}
+	if (!n_fcc_fops)
+		return;
+	fcc_orig = (long (*)(struct file *, unsigned int, unsigned long))ioc;
+	fcc_release_orig = (int (*)(struct inode *, struct file *))rel;
+	for (i = 0; i < n_fcc_fops; i++) {
+		fcc_fops[i]->unlocked_ioctl = fcc_ioctl_hook;
+		fcc_fops[i]->release = fcc_release_hook;
+	}
+	say("fast channel change: %d devices", n_fcc_fops);
+}
+
+static void unhook_fcc(void)
+{
+	int i, n = n_fcc_fops, waited = 0;
+
+	for (i = 0; i < n; i++) {
+		if (fcc_fops[i]->unlocked_ioctl == fcc_ioctl_hook) {
+			fcc_fops[i]->unlocked_ioctl = fcc_orig;
+			fcc_fops[i]->release = fcc_release_orig;
+		}
+	}
+	while (atomic_read(&fcc_inflight) && waited++ < 100)
+		msleep(100);
+	n_fcc_fops = 0;		/* no more work queued */
+	cancel_delayed_work_sync(&fcc_dwork);
+	mutex_lock(&fcc_mtx);
+	for (i = 0; i < MAX_FCC; i++)
+		if (fcc[i].f)
+			fcc_give(&fcc[i]);
+	mutex_unlock(&fcc_mtx);
+}
+
 /* ------------------------------------------------------------ reporting */
 
 static int show(struct seq_file *m, void *v)
@@ -2686,6 +3134,18 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, "decoders started again: %llu (rebind=%d)\n", st_restarts, rebind);
 	else
 		seq_printf(m, "decoders started again: never (rebind=%d)\n", rebind);
+	if (n_fcc_fops) {
+		seq_printf(m, "fast channel change: %d devices, pictures taken over: %llu\n",
+			   n_fcc_fops, st_fcc_taken);
+		mutex_lock(&fcc_mtx);
+		for (i = 0; debug && i < MAX_FCC; i++)
+			if (fcc[i].f && fcc[i].vpid > 0)
+				seq_printf(m, "  tuner %d pid %04x %s\n", fcc[i].fe, fcc[i].vpid,
+					   fcc[i].taken ? "taken over" :
+					   fcc[i].pending ? "waiting for the decoder" :
+					   fcc[i].driving ? "on the decoder" : "kept ready");
+		mutex_unlock(&fcc_mtx);
+	}
 	if (nav && debug) {
 		unsigned int k, n0 = pts_hist_n;
 
@@ -3007,6 +3467,7 @@ static int __init dmxcsa_init(void)
 
 	if ((rebind & REBIND_HOOKED) && hook_av_nodes())
 		pr_warn("dmxcsa: no decoder nodes found, decoders are not started again\n");
+	hook_fcc();
 
 	proc_create("dmxcsa", 0444, NULL, &pops);
 	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr))
@@ -3018,6 +3479,7 @@ static int __init dmxcsa_init(void)
 		worker = NULL;
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 		remove_proc_entry("dmxcsa", NULL);
+		unhook_fcc();
 		unhook_av_nodes();
 		unhook_ca_nodes();
 		unhook_dmx();
@@ -3049,6 +3511,7 @@ static void __exit dmxcsa_exit(void)
 	int i;
 
 	unhook_ca_nodes();
+	unhook_fcc();
 	if (worker)
 		kthread_stop(worker);	/* takes the path down */
 	unhook_av_nodes();

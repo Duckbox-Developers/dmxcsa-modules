@@ -124,6 +124,12 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   batch; what does not fit must not be left scrambled.
 - **The CA client needs no patch and is not the problem.** When it stops
   delivering, the module is doing something to its demux.
+- **Fast channel change bypasses the demux for the picture.** Where a driver
+  keeps the next services' pictures ready on devices of its own, the picture
+  goes from the tuner to the decoder without any demux filter. For a csa-alt
+  service the module does not pass the hand-over on and starts the picture
+  through a filter on the service's node instead; free and plain csa services
+  keep the fast change.
 
 ## Building
 
