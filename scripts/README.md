@@ -26,9 +26,10 @@ tables patch for libdvbcsa (`patchdir=${S}/libdvbcsa`). The patch is not part of
 this repository.
 
 The recipes take the current `master` (`AUTOREV`). The package version comes
-from the newest git tag through the `gittag` class: tag `v2.0-preview1` gives
-`2.0-preview1`, later commits `2.0-preview1-git<count>+<hash>`. The tag is
-`DMXCSA_VERSION` from `src/dmxcsa.h` with a `v` in front and `-` for spaces.
+from the newest git tag through the `gittag` class: tag `2.0-preview2` gives
+`2.0-preview2`, later commits `2.0-preview2-git<count>+<hash>`. The tag is
+`DMXCSA_VERSION` from `src/dmxcsa.h` as it stands; the `tag-version` workflow
+sets it on the commit that changes the version.
 
 Nothing box specific is passed in by the recipes. The module's Makefile reads
 it from the kernel configuration:

@@ -1,0 +1,32 @@
+# Tags the commit that sets a new DMXCSA_VERSION in src/dmxcsa.h:
+# "2.0-preview2" is tagged 2.0-preview2. A version already tagged is left alone.
+name: tag-version
+
+on:
+  push:
+    branches: [master]
+    paths: [src/dmxcsa.h]
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag the version
+        run: |
+          ver=$(sed -n 's/.*DMXCSA_VERSION[^"]*"\([^"]*\)".*/\1/p' src/dmxcsa.h | head -1)
+          [ -n "$ver" ] || { echo "no DMXCSA_VERSION in src/dmxcsa.h"; exit 1; }
+          tag="$ver"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag exists already"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "dmxcsa $tag" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+          echo "tagged $GITHUB_SHA as $tag"

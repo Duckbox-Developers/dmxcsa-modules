@@ -46,7 +46,7 @@ fi
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 ver=$(sed -n 's/.*DMXCSA_VERSION[^"]*"\([^"]*\)".*/\1/p' "$top/src/dmxcsa.h" | head -1)
-tag="v${ver// /-}"
+tag="$ver"
 notes=$(awk -v h="## $ver" 'index($0,h)==1{f=1;next} /^## /{f=0} f' "$top/CHANGELOG.md")
 [ -n "$notes" ] || { echo "no CHANGELOG section '## $ver'" >&2; exit 1; }
 
