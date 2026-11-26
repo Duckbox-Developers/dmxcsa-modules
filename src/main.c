@@ -2972,6 +2972,16 @@ static int fcc_release_hook(struct inode *ino, struct file *f)
 static void fcc_work_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(fcc_dwork, fcc_work_fn);
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 7, 0)
+/* before 3.7: a work already waiting is queued anew instead of moved */
+static bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw,
+			     unsigned long delay)
+{
+	cancel_delayed_work(dw);
+	return queue_delayed_work(wq, dw, delay);
+}
+#endif
+
 static void fcc_kick(void)
 {
 	if (n_fcc_fops)
@@ -3037,14 +3047,17 @@ static void hook_fcc(void)
 {
 	unsigned long ioc = kallsyms_lookup_name(FCC_IOCTL_SYM);
 	unsigned long rel = kallsyms_lookup_name("video_primer_release");
+	/* no longer exported on newer kernels */
+	struct module *(*module_address)(unsigned long) =
+		(void *)kallsyms_lookup_name("__module_address");
 	unsigned long base, size, a;
 	struct module *mod;
 	int i;
 
-	if (!ioc || !rel || !nav)
+	if (!ioc || !rel || !nav || !module_address)
 		return;
 	preempt_disable();
-	mod = __module_address(ioc);
+	mod = module_address(ioc);
 	preempt_enable();
 	if (!mod)
 		return;
