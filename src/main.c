@@ -597,6 +597,7 @@ static struct file *f_tap, *f_dvr;
 static struct file *f_stc;	/* the shadow, for clock queries */
 static int stc_shift_ms;	/* the decoder's time stamps moved on by this */
 static DEFINE_SPINLOCK(stclock);
+static bool feed_held;		/* the owner stopped its decoder filters, see feed() */
 static int act_node = -1;	/* node whose decoder runs on the shadow */
 static u16 tap_pid[MAX_TAP];
 static int tap_n;
@@ -1913,6 +1914,7 @@ static void path_up(int node, struct decf *fresh)
 		return;
 	}
 	act_node = node;
+	WRITE_ONCE(feed_held, false);
 	live = path_new(node, true);
 	if (live && live->delayed && (rebind & REBIND_NOCLOCK)) {
 		live->hold.on = true;
@@ -1949,6 +1951,54 @@ static void path_up(int node, struct decf *fresh)
 }
 
 /*
+ * The Amlogic driver does not turn a dvr write away when the decoder has no
+ * room: it waits inside the write, without end, and holds the shadow's demux
+ * meanwhile. Once the owner stops a decoder filter - the clock filter stops the
+ * system time there, and the decoder takes no more - the next writes fill the
+ * decoder, and the owner's next call waits behind the write that never ends.
+ * So from the owner's first stop on nothing goes to the decoder until its
+ * filters run again or the path is set up anew. The stop is noted before the
+ * lock is taken, since the write may be holding it.
+ */
+#ifdef CONFIG_AMLOGIC_DRIVER
+#define FEED_STOPS_WITH_OWNER	1
+#else
+#define FEED_STOPS_WITH_OWNER	0
+#endif
+static u64 st_unfed;
+
+static bool decoder_taking(void)
+{
+	return !FEED_STOPS_WITH_OWNER || !READ_ONCE(feed_held);
+}
+
+/* the owner stops one of its moved sound, picture or clock filters */
+static void feed_hold(const struct decf *d)
+{
+	int type;
+
+	if (!FEED_STOPS_WITH_OWNER || !d || !d->sh || d->node != act_node)
+		return;
+	type = d->par.pes_type;
+	if (type < 20 && (type % 5 == 0 || type % 5 == 1 || type % 5 == 4))
+		WRITE_ONCE(feed_held, true);
+}
+
+/* the owner started its filters again: once none of the moved ones is left
+ * stopped, the decoder takes data again. Called with the lock held. */
+static void feed_resume(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_DEC; i++)
+		if (dec[i].f && dec[i].sh && dec[i].node == act_node && !dec[i].running &&
+		    dec[i].par.pes_type < 20 && dec[i].par.pes_type % 5 != 2 &&
+		    dec[i].par.pes_type % 5 != 3)
+			return;
+	WRITE_ONCE(feed_held, false);
+}
+
+/*
  * Everything must arrive: what is dropped here, the decoder never sees. When
  * the decoder is not taking data yet we wait - but not on the lock, which the
  * hooks and the readers need meanwhile. Called with the lock held.
@@ -1959,8 +2009,22 @@ static void feed(const char *b, size_t n)
 	ssize_t w = 0;
 	int tries = 0;
 
+	if (!decoder_taking()) {
+		st_unfed += n;
+		return;
+	}
+
 	while (done < n && f_dvr && !kthread_should_stop()) {
-		w = kwrite(f_dvr, b + done, n - done);
+		struct file *out = f_dvr;
+
+		/* a driver may wait inside the write until the decoder makes
+		 * room - the hooks and readers its owner needs to get there must
+		 * not wait behind it. Only this thread closes the dvr. */
+		get_file(out);
+		mutex_unlock(&lock);
+		w = kwrite(out, b + done, n - done);
+		mutex_lock(&lock);
+		fput(out);
 
 		if (w > 0) {
 			done += w;
@@ -2498,6 +2562,8 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 	} else if (!dec_find(f)) {
 		return false;
 	}
+	if (cmd == DMX_STOP)
+		feed_hold(dec_find(f));
 
 	mutex_lock(&lock);
 	d = dec_find(f);
@@ -2533,6 +2599,8 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 		if (d->sh) {
 			*ret = dmx_call(d->sh, DMX_SET_PES_FILTER, &p);
 			st_carried++;
+			if (d->running)
+				feed_resume();
 		} else if (enabled && d->node >= 0 &&
 			   (d->node == act_node ||
 			    (act_node < 0 && slot_for_pid(d->node, p.pid)))) {
@@ -2564,6 +2632,8 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 		} else {
 			*ret = dmx_orig(f, cmd, arg);
 		}
+		if (cmd == DMX_START)
+			feed_resume();
 		break;
 	}
 	mutex_unlock(&lock);
@@ -2645,6 +2715,7 @@ static int dmx_release_hook(struct inode *ino, struct file *f)
 	atomic_inc(&dmx_inflight);
 	rdr_track(f, false);
 	if (dec_find(f)) {
+		feed_hold(dec_find(f));
 		mutex_lock(&lock);
 		d = dec_find(f);
 		if (d) {
@@ -3325,6 +3396,9 @@ static int show(struct seq_file *m, void *v)
 			   st_hold_ms, st_hold_gap);
 	seq_printf(m, "  tap: pieces of %zu KB%s, %llu overflows\n", tap_size >> 10,
 		   tap_blocky ? " (driver hands over in blocks)" : "", st_tap_ovf);
+	if (FEED_STOPS_WITH_OWNER)
+		seq_printf(m, "  held back while the owner stopped its filters: %llu KB%s\n",
+			   st_unfed >> 10, READ_ONCE(feed_held) ? " (now)" : "");
 
 	seq_puts(m, "\ndecoder filters:\n");
 	for (i = 0; i < MAX_DEC; i++) {
