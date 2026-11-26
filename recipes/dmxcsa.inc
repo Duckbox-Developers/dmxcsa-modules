@@ -6,7 +6,7 @@ LIC_FILES_CHKSUM = "file://../LICENSE;md5=570a9b3749dd0463a1778803b12a6dce"
 
 inherit module gittag
 
-SRC_URI = "gitsm://git@github.com/WXbet/dmxcsa;protocol=ssh;branch=master"
+SRC_URI = "gitsm://git@github.com/WXbet-org/dmxcsa;protocol=ssh;branch=master"
 SRCREV = "${AUTOREV}"
 PV = "git"
 PKGV = "${GITPKGVTAG}"
