@@ -82,27 +82,31 @@
 #define MAX_TAP		16
 #define MAX_RDR		16
 #define RBUFSZ		(TS_LEN * 1024)
+#define MAX_PATHS	4	/* decoders fed at once: a picture in picture, four windows */
+
+static struct task_struct *worker[MAX_PATHS];	/* one per path */
 
 #ifndef HAVE_SET_FS
 /*
  * Without set_fs() the kernel cannot hand its own buffers to code that copies
  * from and to user memory - the drivers' read, write and ioctl. Such calls go
- * through user memory instead: the worker uses a buffer in the address space
+ * through user memory instead: each worker uses a buffer in the address space
  * of the process that loaded the module, kept for good; any other caller maps
  * one in its own for the call.
  */
 #define UBUFSZ		PAGE_ALIGN(BUFSZ)
 
 static struct mm_struct *umm;
-static void __user *uarea;
-static struct task_struct *worker;	/* the one thread the kept buffer is for */
+static void __user *uarea[MAX_PATHS];
 
 static void __user *umap(size_t n)
 {
 	unsigned long a;
+	int i;
 
-	if (current->mm == umm && current == worker)
-		return n <= UBUFSZ ? uarea : NULL;
+	for (i = 0; current->mm == umm && i < MAX_PATHS; i++)
+		if (current == worker[i])
+			return n <= UBUFSZ ? uarea[i] : NULL;
 	if (!current->mm)
 		return NULL;
 	a = vm_mmap(NULL, 0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
@@ -111,8 +115,12 @@ static void __user *umap(size_t n)
 
 static void uunmap(void __user *u, size_t n)
 {
-	if (u != uarea)
-		vm_munmap((unsigned long)u, n);
+	int i;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		if (u == uarea[i])
+			return;
+	vm_munmap((unsigned long)u, n);
 }
 
 /* an ioctl with a kernel argument; a value or no argument passes as it is */
@@ -141,17 +149,20 @@ static long ucall(long (*fn)(struct file *, unsigned int, unsigned long),
 static int uinit(void)
 {
 	unsigned long a;
+	int i;
 
 	umm = get_task_mm(current);
 	if (!umm)
 		return -EINVAL;
-	a = vm_mmap(NULL, 0, UBUFSZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
-	if (IS_ERR_VALUE(a)) {
-		mmput(umm);
-		umm = NULL;
-		return -ENOMEM;
+	for (i = 0; i < MAX_PATHS; i++) {
+		a = vm_mmap(NULL, 0, UBUFSZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+		if (IS_ERR_VALUE(a)) {
+			mmput(umm);
+			umm = NULL;
+			return -ENOMEM;
+		}
+		uarea[i] = (void __user *)a;
 	}
-	uarea = (void __user *)a;
 	return 0;
 }
 
@@ -587,27 +598,64 @@ struct rdrf {
 static struct rdrf rdr[MAX_RDR];
 static DEFINE_SPINLOCK(rdrlock);
 static u8 *rbuf;		/* their data while we work on it; under lock */
-static DEFINE_MUTEX(lock);	/* dec[] and the whole path */
-
-static struct task_struct *worker;
-static char *buf;		/* what the tap brought */
-static char *obuf;		/* what the delay line releases */
-struct dvbcsa_bs_pkt_buf *pbuf;
-static struct file *f_tap, *f_dvr;
-static struct file *f_stc;	/* the shadow, for clock queries */
-static int stc_shift_ms;	/* the decoder's time stamps moved on by this */
+static DEFINE_MUTEX(lock);	/* dec[] and all paths */
+struct dvbcsa_bs_pkt_buf *pbuf;	/* under the lock */
 static DEFINE_SPINLOCK(stclock);
-static bool feed_held;		/* the owner stopped its decoder filters, see feed() */
-static int act_node = -1;	/* node whose decoder runs on the shadow */
-static u16 tap_pid[MAX_TAP];
-static int tap_n;
-static unsigned long retry_jif;
+
+/*
+ * The way a service node's decoders are fed: tapped on that node, descrambled,
+ * written to the dvr of a shadow node, and the decoder filters run there. One
+ * for each node a decoder plays a csa-alt service from - the main picture,
+ * a picture in picture on another tuner, the windows of a mosaic - each with
+ * a worker of its own, so that a decoder that makes another wait in its write
+ * holds up no other. Decoders on one node share its path.
+ */
+struct dpath {
+	int idx;
+	int node;		/* whose decoders run on the shadow, -1 = free */
+	int sh;			/* the shadow node, -1 = none chosen yet */
+	struct file *tap, *dvr;
+	struct file *stc;	/* the shadow, for clock queries; under stclock */
+	int stc_shift_ms;	/* the decoder's time stamps moved on by this */
+	struct pbpath *live;	/* its delay and descramblers */
+	u16 tap_pid[MAX_TAP];
+	int tap_n;
+	size_t tap_size;
+	bool feed_held;		/* the owner stopped its decoder filters, see feed() */
+	bool shadow_lost;	/* its dvr went away under us */
+	bool stale;		/* a dark period ended; set up anew */
+	unsigned long retry_jif;
+	char *buf;		/* what the tap brought */
+	char *obuf;		/* what the delay line releases */
+};
+
+static struct dpath paths[MAX_PATHS];
 
 static int n_nodes;			/* demux nodes on our adapter */
 static int foreign_src[MAX_NODES];	/* source others set last, -1 = never */
 static bool shadow_fixed;		/* given at load, kept whatever happens */
-static bool shadow_lost;		/* its dvr went away under us */
-static bool path_stale;			/* a dark period ended; set up anew */
+
+/* the path serving a node; lockless callers get a snapshot */
+static struct dpath *path_of(int node)
+{
+	int i;
+
+	for (i = 0; node >= 0 && i < MAX_PATHS; i++)
+		if (READ_ONCE(paths[i].node) == node)
+			return &paths[i];
+	return NULL;
+}
+
+/* a node one of the paths feeds its decoders through */
+static bool is_shadow(int node)
+{
+	int i;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		if (paths[i].sh == node && (paths[i].node >= 0 || !i))
+			return true;
+	return false;
+}
 
 /* one table shared by all demux nodes, or a copy per node (4.4 makes one
  * for every device it registers) - either way the same functions */
@@ -1306,7 +1354,14 @@ struct nodedelay {
 };
 
 static struct nodedelay nd[MAX_NODES];
-static struct pbpath *live;		/* the decoder's, while it runs on the shadow */
+
+/* the decoder's playback path on a node, while it runs on a shadow */
+static struct pbpath *live_of(int node)
+{
+	struct dpath *dp = path_of(node);
+
+	return dp ? dp->live : NULL;
+}
 
 static struct pbpath *path_new(int node, bool decoder)
 {
@@ -1353,10 +1408,10 @@ static void path_free(struct pbpath *p)
 /* every descrambler of every path on the node moves its periods along */
 static void node_credit(int node, int ms)
 {
-	struct pbpath *ps[MAX_RDR + 1];
+	struct pbpath *ps[MAX_RDR + 1], *live = live_of(node);
 	int i, j, n = 0;
 
-	if (live && live->node == node)
+	if (live)
 		ps[n++] = live;
 	for (i = 0; i < MAX_RDR; i++)
 		if (rdr[i].p && rdr[i].p->node == node)
@@ -1412,8 +1467,8 @@ static void node_late(int node, int late)
 	n->ms = want;
 	n->raises++;
 	dmxcsa_event(DMXCSA_EV_RAISED, node);
-	if (live && live->node == node)
-		live->shift_pending += want - was;
+	if (live_of(node))
+		live_of(node)->shift_pending += want - was;
 	say("demux%d: control word was %d ms late for a %d ms delay, raised to %d ms",
 	    node, late, was, want);
 	/* the gap moves the periods in flight along with it */
@@ -1526,8 +1581,7 @@ static struct decf *dec_find(const struct file *f)
  */
 #define TAP_MIN		(64 * 1024)
 #define TAP_BLOCKY_MS	200	/* a gap this long between handovers */
-static size_t tap_size = TAP_BUFFER;
-static bool tap_blocky;
+static bool tap_blocky;		/* the driver's way, seen on any tap */
 static u64 st_tap_ovf;
 static int st_hold_ms = -1, st_hold_gap;	/* the last decoder start held */
 
@@ -1536,51 +1590,53 @@ static int st_hold_ms = -1, st_hold_gap;	/* the last decoder start held */
 #define HOLD_MAX_MS	1500	/* the longest hold, past key and data */
 #define HOLD_GIVE_UP_MS	3000	/* after the path came up, whatever is missing */
 
-static void tap_resize(size_t size)
+static void tap_resize(struct dpath *dp, size_t size)
 {
 	ssize_t n;
 
-	if (!f_tap || size == tap_size)
+	if (!dp->tap || size == dp->tap_size)
 		return;
 	/* what it holds goes on, the stop would drop it */
-	while ((n = kread(f_tap, buf, BUFSZ)) > 0) {
+	while ((n = kread(dp->tap, dp->buf, BUFSZ)) > 0) {
 		st_reads++;
 		st_bytes += n;
-		if (live && live->delayed)
-			line_push(&live->line, buf, n, now_ns(),
-				  nd[act_node].ms + HOLD_GIVE_UP_MS);
+		if (dp->live && dp->live->delayed)
+			line_push(&dp->live->line, dp->buf, n, now_ns(),
+				  nd[dp->node].ms + HOLD_GIVE_UP_MS);
 	}
-	dmx_call(f_tap, DMX_STOP, NULL);
-	dmx_call(f_tap, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)size);
-	dmx_call(f_tap, DMX_START, NULL);
-	say("tap takes the stream in pieces of %zu KB", size >> 10);
-	tap_size = size;
+	dmx_call(dp->tap, DMX_STOP, NULL);
+	dmx_call(dp->tap, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)size);
+	dmx_call(dp->tap, DMX_START, NULL);
+	say("demux%d: tap takes the stream in pieces of %zu KB", dp->node, size >> 10);
+	dp->tap_size = size;
 }
 
-static void tap_close(void)
+static void tap_close(struct dpath *dp)
 {
-	if (!f_tap)
+	if (!dp->tap)
 		return;
-	dmx_call(f_tap, DMX_STOP, NULL);
-	filp_close(f_tap, NULL);
-	f_tap = NULL;
-	tap_n = 0;
+	dmx_call(dp->tap, DMX_STOP, NULL);
+	filp_close(dp->tap, NULL);
+	dp->tap = NULL;
+	dp->tap_n = 0;
 }
 
 /*
- * The tap carries exactly the pids the moved decoder filters ask for, and is
- * set up the way a recording sets its own up: one filter, further pids added
- * to it.
+ * The tap carries exactly the pids the moved decoder filters of its node ask
+ * for, and is set up the way a recording sets its own up: one filter, further
+ * pids added to it.
  */
-static void tap_sync(void)
+static void tap_sync(struct dpath *dp)
 {
 	struct dmx_pes_filter_params p;
 	u16 want[MAX_TAP];
 	int n = 0, i, j;
 	bool same;
 
+	if (!dp || dp->node < 0)
+		return;
 	for (i = 0; i < MAX_DEC; i++) {
-		if (!dec[i].f || !dec[i].sh)
+		if (!dec[i].f || !dec[i].sh || dec[i].node != dp->node)
 			continue;
 		for (j = 0; j < n; j++)
 			if (want[j] == dec[i].par.pid)
@@ -1589,25 +1645,25 @@ static void tap_sync(void)
 			want[n++] = dec[i].par.pid;
 	}
 
-	same = n == tap_n;
+	same = n == dp->tap_n;
 	for (i = 0; same && i < n; i++) {
-		for (j = 0; j < tap_n; j++)
-			if (tap_pid[j] == want[i])
+		for (j = 0; j < dp->tap_n; j++)
+			if (dp->tap_pid[j] == want[i])
 				break;
-		same = j < tap_n;
+		same = j < dp->tap_n;
 	}
 	if (same)
 		return;
 
 	if (!n) {
-		tap_close();
+		tap_close(dp);
 		return;
 	}
-	if (!f_tap) {
-		f_tap = open_dev("demux", act_node, O_RDWR | O_NONBLOCK);
-		if (!f_tap)
+	if (!dp->tap) {
+		dp->tap = open_dev("demux", dp->node, O_RDWR | O_NONBLOCK);
+		if (!dp->tap)
 			return;
-		dmx_call(f_tap, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)tap_size);
+		dmx_call(dp->tap, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)dp->tap_size);
 	}
 
 	memset(&p, 0, sizeof(p));
@@ -1616,29 +1672,29 @@ static void tap_sync(void)
 	p.output = DMX_OUT_TSDEMUX_TAP;
 	p.pes_type = DMX_PES_OTHER;
 	p.flags = DMX_IMMEDIATE_START;
-	if (dmx_call(f_tap, DMX_SET_PES_FILTER, &p)) {
-		say("tap on demux%d refused", act_node);
-		tap_close();
+	if (dmx_call(dp->tap, DMX_SET_PES_FILTER, &p)) {
+		say("tap on demux%d refused", dp->node);
+		tap_close(dp);
 		return;
 	}
 	for (i = 1; i < n; i++)
-		dmx_call(f_tap, DMX_ADD_PID, &want[i]);
+		dmx_call(dp->tap, DMX_ADD_PID, &want[i]);
 
-	memcpy(tap_pid, want, sizeof(tap_pid));
-	tap_n = n;
-	relink_node(act_node);
+	memcpy(dp->tap_pid, want, sizeof(dp->tap_pid));
+	dp->tap_n = n;
+	relink_node(dp->node);
 }
 
-/* start one decoder filter on the shadow node; it must not be running on its
- * own node at this point */
-static bool shadow_on(struct decf *d)
+/* start one decoder filter on the shadow node of its path; it must not be
+ * running on its own node at this point */
+static bool shadow_on(struct dpath *dp, struct decf *d)
 {
 	struct dmx_pes_filter_params p = d->par;
 	struct file *sh;
 
 	if (d->sh)
 		return true;
-	sh = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
+	sh = open_dev("demux", dp->sh, O_RDWR | O_NONBLOCK);
 	if (!sh)
 		return false;
 	/* held on the shadow, but not started there */
@@ -1653,7 +1709,7 @@ static bool shadow_on(struct decf *d)
 	else
 		p.flags &= ~DMX_IMMEDIATE_START;
 	if (dmx_call(sh, DMX_SET_PES_FILTER, &p)) {
-		say("pid %04x cannot be started on demux%d", p.pid, shadow);
+		say("pid %04x cannot be started on demux%d", p.pid, dp->sh);
 		filp_close(sh, NULL);
 		return false;
 	}
@@ -1794,18 +1850,18 @@ static bool node_has_pids(int node)
 	return has;
 }
 
-static void path_down(void)
+static void path_down(struct dpath *dp)
 {
 	struct file *stc;
 	bool staying;
-	int i, r;
+	int i, r, node = dp->node;
 
-	if (act_node < 0)
+	if (node < 0)
 		return;
 
 	spin_lock(&stclock);
-	stc = f_stc;
-	f_stc = NULL;
+	stc = dp->stc;
+	dp->stc = NULL;
 	spin_unlock(&stclock);
 	if (stc)
 		filp_close(stc, NULL);
@@ -1814,66 +1870,84 @@ static void path_down(void)
 	 * decoders itself. Started again here they would only take that stop
 	 * a second longer. They are ours to start again where the service
 	 * goes on without us. */
-	staying = node_has_pids(act_node);
+	staying = node_has_pids(node);
 	if (staying)
-		decoders_stop(act_node, NULL);
+		decoders_stop(node, NULL);
 	/* off the shadow first, all of them, then back onto their own node */
 	for (r = 0; r < N_RANKS; r++)
 		for (i = 0; i < MAX_DEC; i++)
-			if (dec[i].f && dec[i].sh && rank(&dec[i].par) == r) {
+			if (dec[i].f && dec[i].sh && dec[i].node == node &&
+			    rank(&dec[i].par) == r) {
 				shadow_off(&dec[i]);
 				dec[i].back = true;
 			}
 	for (r = 0; r < N_RANKS; r++)
 		for (i = 0; i < MAX_DEC; i++)
-			if (dec[i].f && dec[i].back && rank(&dec[i].par) == r) {
+			if (dec[i].f && dec[i].back && dec[i].node == node &&
+			    rank(&dec[i].par) == r) {
 				dec[i].back = false;
 				restore(&dec[i]);
 			}
 	if (staying)
 		av_release_held();
 
-	tap_close();
-	if (f_dvr) {
-		filp_close(f_dvr, NULL);
-		f_dvr = NULL;
+	tap_close(dp);
+	if (dp->dvr) {
+		filp_close(dp->dvr, NULL);
+		dp->dvr = NULL;
 	}
-	path_free(live);
-	live = NULL;
-	WRITE_ONCE(stc_shift_ms, 0);
-	say("demux%d: decoder back on its own node", act_node);
-	act_node = -1;
+	path_free(dp->live);
+	dp->live = NULL;
+	WRITE_ONCE(dp->stc_shift_ms, 0);
+	say("demux%d: decoder back on its own node", node);
+	WRITE_ONCE(dp->node, -1);
+}
+
+/* a node this path may take as its shadow */
+static bool shadow_free(const struct dpath *dp, int n)
+{
+	int i;
+
+	if (n < 1 || n > n_nodes - 2 || n >= MAX_NODES || dmx_minor[n] < 0 ||
+	    foreign_src[n] >= 0)
+		return false;
+	for (i = 0; i < MAX_PATHS; i++)
+		if (&paths[i] != dp && paths[i].sh == n && (paths[i].node >= 0 || !i))
+			return false;
+	return true;
 }
 
 /*
  * userspace takes nodes for its tuners from the front and for playback from the
- * back, sets their source when it does, and knows nothing of ours. The shadow
+ * back, sets their source when it does, and knows nothing of ours. A shadow
  * is a node nobody else has set a source on yet, as near the middle as there
- * is one - the first and the last are left to userspace.
+ * is one - the first and the last are left to userspace. Each path has a
+ * shadow of its own.
  */
-static void shadow_pick(void)
+static void shadow_pick(struct dpath *dp)
 {
 	int k, n;
 
-	if (shadow_fixed)
+	if (shadow_fixed && !dp->idx)
 		return;
 	for (k = 0; k < n_nodes; k++) {
 		n = n_nodes / 2 + ((k & 1) ? (k + 1) / 2 : -(k / 2));
-		if (n < 1 || n > n_nodes - 2 || dmx_minor[n] < 0)
-			continue;
-		if (foreign_src[n] < 0) {
-			shadow = n;
+		if (shadow_free(dp, n)) {
+			dp->sh = n;
+			if (!dp->idx)
+				shadow = n;
 			return;
 		}
 	}
+	dp->sh = -1;
 }
 
 /* like a playback demux, the shadow gets its dvr as source each time
  * it is taken; a tuner set on it meanwhile closed what the dvr feeds */
-static bool shadow_source(void)
+static bool shadow_source(struct dpath *dp)
 {
 	int src = dvr_src_base, ret = -ENODEV;
-	struct file *f = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
+	struct file *f = dp->sh >= 0 ? open_dev("demux", dp->sh, O_RDWR | O_NONBLOCK) : NULL;
 
 	if (f) {
 		ret = dmx_call(f, DMX_SET_SOURCE, &src);
@@ -1886,36 +1960,39 @@ static bool shadow_source(void)
 /* someone else set a source on a node */
 static void note_source(struct file *f, unsigned long arg)
 {
-	int node = node_of(f), src;
+	int node = node_of(f), src, i;
 
 	if (node < 0 || get_user(src, (int __user *)arg))
 		return;
 	foreign_src[node] = src;
-	if (node == shadow && act_node >= 0 && src < dvr_src_base)
-		shadow_lost = true;
+	for (i = 0; i < MAX_PATHS; i++)
+		if (node == paths[i].sh && paths[i].node >= 0 && src < dvr_src_base)
+			paths[i].shadow_lost = true;
 }
 
 /* fresh: a filter that has never been started on its own node */
-static void path_up(int node, struct decf *fresh)
+static void path_up(struct dpath *dp, int node, struct decf *fresh)
 {
+	struct pbpath *live;
 	struct file *stc;
 	int i, r;
 
-	if (time_before(jiffies, retry_jif))
+	if (time_before(jiffies, dp->retry_jif))
 		return;
-	shadow_pick();
-	if (!shadow_source()) {
-		retry_jif = jiffies + HZ;
-		return;
-	}
-	f_dvr = open_dev("dvr", shadow, O_WRONLY | O_NONBLOCK);
-	if (!f_dvr) {
-		retry_jif = jiffies + HZ;
+	shadow_pick(dp);
+	if (!shadow_source(dp)) {
+		dp->retry_jif = jiffies + HZ;
 		return;
 	}
-	act_node = node;
-	WRITE_ONCE(feed_held, false);
-	live = path_new(node, true);
+	dp->dvr = open_dev("dvr", dp->sh, O_WRONLY | O_NONBLOCK);
+	if (!dp->dvr) {
+		dp->retry_jif = jiffies + HZ;
+		return;
+	}
+	WRITE_ONCE(dp->node, node);
+	WRITE_ONCE(dp->feed_held, false);
+	dp->tap_size = tap_blocky ? TAP_MIN : TAP_BUFFER;
+	live = dp->live = path_new(node, true);
 	if (live && live->delayed && (rebind & REBIND_NOCLOCK)) {
 		live->hold.on = true;
 		live->hold.start_ns = now_ns();
@@ -1933,19 +2010,21 @@ static void path_up(int node, struct decf *fresh)
 	for (r = 0; r < N_RANKS; r++)
 		for (i = 0; i < MAX_DEC; i++)
 			if (dec[i].f && dec[i].node == node &&
-			    rank(&dec[i].par) == r && !shadow_on(&dec[i]) &&
+			    rank(&dec[i].par) == r && !shadow_on(dp, &dec[i]) &&
 			    &dec[i] != fresh)
 				restore(&dec[i]);
-	tap_sync();
+	tap_sync(dp);
 	av_release_held();
 
-	stc = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
+	stc = open_dev("demux", dp->sh, O_RDWR | O_NONBLOCK);
 	spin_lock(&stclock);
-	f_stc = stc;
+	dp->stc = stc;
 	spin_unlock(&stclock);
 
-	say("demux%d: decoder runs via demux%d, %d pids, delay %s%d ms", node, shadow, tap_n,
+	say("demux%d: decoder runs via demux%d, %d pids, delay %s%d ms", node, dp->sh, dp->tap_n,
 	    nd[node].automatic ? "automatic from " : "", nd[node].ms);
+	if (worker[dp->idx])
+		wake_up_process(worker[dp->idx]);
 	/* a picture on the fast channel change may turn out ours now */
 	fcc_kick();
 }
@@ -1967,55 +2046,62 @@ static void path_up(int node, struct decf *fresh)
 #endif
 static u64 st_unfed;
 
-static bool decoder_taking(void)
+static bool decoder_taking(const struct dpath *dp)
 {
-	return !FEED_STOPS_WITH_OWNER || !READ_ONCE(feed_held);
+	return !FEED_STOPS_WITH_OWNER || !READ_ONCE(dp->feed_held);
 }
 
 /* the owner stops one of its moved sound, picture or clock filters */
 static void feed_hold(const struct decf *d)
 {
+	struct dpath *dp;
 	int type;
 
-	if (!FEED_STOPS_WITH_OWNER || !d || !d->sh || d->node != act_node)
+	if (!FEED_STOPS_WITH_OWNER || !d || !d->sh)
 		return;
+	dp = path_of(d->node);
 	type = d->par.pes_type;
-	if (type < 20 && (type % 5 == 0 || type % 5 == 1 || type % 5 == 4))
-		WRITE_ONCE(feed_held, true);
+	if (dp && type < 20 && (type % 5 == 0 || type % 5 == 1 || type % 5 == 4))
+		WRITE_ONCE(dp->feed_held, true);
 }
 
-/* the owner started its filters again: once none of the moved ones is left
- * stopped, the decoder takes data again. Called with the lock held. */
-static void feed_resume(void)
+/* the owner started its filters again: once none of the moved ones of the
+ * node is left stopped, the decoder takes data again. Called with the lock
+ * held. */
+static void feed_resume(int node)
 {
+	struct dpath *dp = path_of(node);
 	int i;
 
+	if (!dp)
+		return;
 	for (i = 0; i < MAX_DEC; i++)
-		if (dec[i].f && dec[i].sh && dec[i].node == act_node && !dec[i].running &&
+		if (dec[i].f && dec[i].sh && dec[i].node == node && !dec[i].running &&
 		    dec[i].par.pes_type < 20 && dec[i].par.pes_type % 5 != 2 &&
 		    dec[i].par.pes_type % 5 != 3)
 			return;
-	WRITE_ONCE(feed_held, false);
+	WRITE_ONCE(dp->feed_held, false);
 }
 
 /*
  * Everything must arrive: what is dropped here, the decoder never sees. When
  * the decoder is not taking data yet we wait - but not on the lock, which the
- * hooks and the readers need meanwhile. Called with the lock held.
+ * hooks, the readers and the other paths need meanwhile. Called with the lock
+ * held, from the path's own worker.
  */
-static void feed(const char *b, size_t n)
+static void feed(struct dpath *dp, const char *b, size_t n)
 {
 	size_t done = 0;
 	ssize_t w = 0;
 	int tries = 0;
 
-	if (!decoder_taking()) {
+	if (!decoder_taking(dp)) {
 		st_unfed += n;
 		return;
 	}
 
-	while (done < n && f_dvr && !kthread_should_stop()) {
-		struct file *out = f_dvr;
+	while (done < n && dp->dvr && !kthread_should_stop()) {
+		struct file *out = dp->dvr;
 
 		/* a driver may wait inside the write until the decoder makes
 		 * room - the hooks and readers its owner needs to get there must
@@ -2043,49 +2129,61 @@ static void feed(const char *b, size_t n)
 		st_writes++;
 	} else {
 		st_werrs++;
-		st_werr_last = f_dvr ? (long)w : -EBADF;
+		st_werr_last = dp->dvr ? (long)w : -EBADF;
 		/* the node was set to a tuner behind our back */
 		if (w == -EOPNOTSUPP) {
-			if (foreign_src[shadow] < 0)
-				foreign_src[shadow] = DMX_SOURCE_FRONT0;
-			shadow_lost = true;
+			if (dp->sh >= 0 && foreign_src[dp->sh] < 0)
+				foreign_src[dp->sh] = DMX_SOURCE_FRONT0;
+			dp->shadow_lost = true;
 		}
 	}
 }
 
 /*
- * The node whose decoder filters should run on the shadow right now, or -1:
- * one where a decoder has a filter on a pid of ours. A recording alone does
- * not move anything, and a decoder on a free or plain-csa service stays on
- * the hardware path even while a csa-alt recording runs next to it.
+ * Whether a node's decoder filters should run on a shadow: a decoder has a
+ * filter on a pid of ours there. A recording alone does not move anything, and
+ * a decoder on a free or plain-csa service stays on the hardware path even
+ * while a csa-alt recording runs next to it.
  *
- * Any decoder counts, not only the first: with several windows open the
- * pictures are fed through taps of their own, but the sound of the selected
- * window is a decoder filter of a further decoder. The shadow is fed from one
- * node at a time, so the node being served stays, and the main decoder goes
- * before the others.
+ * Any decoder counts, not only the first: a picture in picture, the windows of
+ * a mosaic, or the sound of the selected window where the pictures are fed
+ * through taps of their own.
  */
-static int wanted_node(void)
+static bool node_wanted(int node)
 {
-	int i, main_node = -1, other = -1;
+	int i;
 
-	if (!enabled)
-		return -1;
-	for (i = 0; i < MAX_DEC; i++) {
-		if (!dec[i].f || dec[i].node < 0)
-			continue;
-		if (!slot_for_pid(dec[i].node, dec[i].par.pid))
-			continue;
-		if (dec[i].node == act_node)
-			return act_node;
-		if (dec[i].par.pes_type < 5) {
-			if (main_node < 0)
-				main_node = dec[i].node;
-		} else if (other < 0) {
-			other = dec[i].node;
-		}
-	}
-	return main_node >= 0 ? main_node : other;
+	if (!enabled || node < 0)
+		return false;
+	for (i = 0; i < MAX_DEC; i++)
+		if (dec[i].f && dec[i].node == node &&
+		    slot_for_pid(node, dec[i].par.pid))
+			return true;
+	return false;
+}
+
+/* a node that wants a path and has none yet, -1 if there is none */
+static int node_unserved(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_DEC; i++)
+		if (dec[i].f && dec[i].node >= 0 && !path_of(dec[i].node) &&
+		    node_wanted(dec[i].node))
+			return dec[i].node;
+	return -1;
+}
+
+/* a path that serves no node and may be set up now */
+static struct dpath *path_spare(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		if (paths[i].node < 0 && worker[i] &&
+		    !time_before(jiffies, paths[i].retry_jif))
+			return &paths[i];
+	return NULL;
 }
 
 /*
@@ -2154,12 +2252,14 @@ static unsigned long event_nodes[DMXCSA_EV_N];	/* a bit per node */
  */
 void dmxcsa_resync(int node)
 {
-	if (node != act_node)
+	struct dpath *dp = path_of(node);
+
+	if (!dp)
 		return;
 	if (rebind & REBIND_KEEPPATH)
 		say("demux%d: a word opens again after a dark period, the path stays", node);
 	else
-		path_stale = true;
+		dp->stale = true;
 }
 
 void dmxcsa_event(int what, int node)
@@ -2215,18 +2315,20 @@ static void hold_scan(struct hold *h)
 	h->last_ns = now;
 }
 
-/* a tap seen handing over in blocks takes the stream in small pieces */
-static void hold_tap(struct hold *h)
+/* a tap seen handing over in blocks takes the stream in small pieces; the
+ * taps set up later do so from the start */
+static void hold_tap(struct dpath *dp, struct hold *h)
 {
-	if (h->handovers && h->gap_ms >= TAP_BLOCKY_MS && !tap_blocky) {
+	if (h->handovers && h->gap_ms >= TAP_BLOCKY_MS && !tap_blocky)
 		tap_blocky = true;
-		tap_resize(TAP_MIN);
-	}
+	if (tap_blocky && dp->tap_size > TAP_MIN)
+		tap_resize(dp, TAP_MIN);
 }
 
 /* true while the decoder's start is still held back */
-static bool hold_on(struct pbpath *p)
+static bool hold_on(struct dpath *dp)
 {
+	struct pbpath *p = dp->live;
 	struct hold *h = &p->hold;
 	u64 now = now_ns(), gap;
 	int need;
@@ -2251,54 +2353,71 @@ static bool hold_on(struct pbpath *p)
 	st_hold_gap = h->gap_ms;
 	say("demux%d: decoder start held %d ms, tap gaps up to %d ms",
 	    p->node, st_hold_ms, h->gap_ms);
-	hold_tap(h);
+	hold_tap(dp, h);
 	return false;
 }
 
 /* as much as goes on to the decoder in one piece at most */
 #define GATHER_MAX	(64 * TS_LEN)
 
-static int worker_fn(void *unused)
+/*
+ * One worker per path. Each takes its path down when its node no longer
+ * wants it, and any of them sets up a spare path for a node that wants one.
+ * The first also does what goes on with no path at all: the status file, the
+ * events, the held words.
+ */
+static int worker_fn(void *arg)
 {
+	struct dpath *dp = arg, *spare;
 	size_t gathered = 0;
 
 #ifndef HAVE_SET_FS
 	kthread_use_mm(umm);
 #endif
 	while (!kthread_should_stop()) {
+		struct pbpath *live;
 		ssize_t n = -EAGAIN;
-		int want;
+		int node, want;
 
 		mutex_lock(&lock);
-		want = wanted_node();
-		if (want != act_node ||
-		    ((shadow_lost || path_stale) && act_node >= 0)) {
+		node = dp->node;
+		if (node >= 0 && (!node_wanted(node) || dp->shadow_lost || dp->stale)) {
+			want = node_wanted(node) ? node : -1;
 			/* not again at once, should no free node be left */
-			if (shadow_lost && act_node >= 0) {
-				say("demux%d was taken by its owner, the shadow moves", shadow);
-				retry_jif = jiffies + HZ / 5;
-			} else if (path_stale && act_node >= 0) {
+			if (dp->shadow_lost) {
+				say("demux%d was taken by its owner, the shadow moves", dp->sh);
+				dp->retry_jif = jiffies + HZ / 5;
+			} else if (dp->stale) {
 				say("demux%d: a word opens again after a dark period, the decoder starts over",
-				    act_node);
+				    node);
 				/* files this thread closes go later, through the
 				 * delayed fput: the old dvr's release would hang its
 				 * demux back on the tuner after the new one is open,
 				 * and some drivers then refuse every write */
-				retry_jif = jiffies + HZ / 5;
+				dp->retry_jif = jiffies + HZ / 5;
 			}
-			shadow_lost = false;
-			path_stale = false;
-			path_down();
+			dp->shadow_lost = false;
+			dp->stale = false;
+			path_down(dp);
 			if (want >= 0)
-				path_up(want, NULL);
+				path_up(dp, want, NULL);
 		}
-		if (f_tap) {
-			n = kread(f_tap, buf, BUFSZ);
+		want = node_unserved();
+		if (want >= 0) {
+			spare = dp->node < 0 && !time_before(jiffies, dp->retry_jif) ?
+				dp : path_spare();
+			if (spare)
+				path_up(spare, want, NULL);
+		}
+
+		live = dp->live;
+		if (dp->tap) {
+			n = kread(dp->tap, dp->buf, BUFSZ);
 			/* the stream outran a small tap: take larger pieces */
 			if (n == -EOVERFLOW) {
 				st_tap_ovf++;
-				if (tap_size < TAP_BUFFER)
-					tap_resize(min_t(size_t, tap_size * 2, TAP_BUFFER));
+				if (dp->tap_size < TAP_BUFFER)
+					tap_resize(dp, min_t(size_t, dp->tap_size * 2, TAP_BUFFER));
 			}
 			if (n > 0) {
 				st_reads++;
@@ -2306,14 +2425,14 @@ static int worker_fn(void *unused)
 				if (live && live->hold.on)
 					hold_scan(&live->hold);
 				if (live && live->delayed) {
-					line_push(&live->line, buf, n, now_ns(), nd[act_node].ms +
+					line_push(&live->line, dp->buf, n, now_ns(), nd[dp->node].ms +
 						  (live->hold.on ? HOLD_GIVE_UP_MS : 0));
 					gathered += n;
 				} else {
 					if (live)
-						path_run(live, (u8 *)buf, n);
-					if (f_dvr)
-						feed(buf, n);
+						path_run(live, (u8 *)dp->buf, n);
+					if (dp->dvr)
+						feed(dp, dp->buf, n);
 				}
 			}
 		}
@@ -2324,8 +2443,8 @@ static int worker_fn(void *unused)
 		if (n > 0 && gathered < GATHER_MAX)
 			goto unlock;
 		gathered = 0;
-		while (live && live->delayed && f_dvr && !hold_on(live)) {
-			size_t m = line_take(&live->line, obuf, BUFSZ, now_ns(),
+		while (live && live->delayed && dp->dvr && !hold_on(dp)) {
+			size_t m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
 					     nd[live->node].ms);
 
 			if (!m)
@@ -2339,27 +2458,34 @@ static int worker_fn(void *unused)
 					say("demux%d: decoder time stamps moved on by %d ms",
 					    live->node, live->shift_ms);
 			}
-			path_run(live, (u8 *)obuf, m);
+			path_run(live, (u8 *)dp->obuf, m);
 			if (live->shift_ms)
-				restamp((u8 *)obuf, m, live->shift_ms);
-			WRITE_ONCE(stc_shift_ms, live->shift_ms);
-			feed(obuf, m);
+				restamp((u8 *)dp->obuf, m, live->shift_ms);
+			WRITE_ONCE(dp->stc_shift_ms, live->shift_ms);
+			feed(dp, dp->obuf, m);
 		}
-		pts_sample();
+		if (!dp->idx)
+			pts_sample();
 unlock:
+		node = dp->node;
 		mutex_unlock(&lock);
-		active_tell();
-		event_tell();
-		hold_tell();
+		if (!dp->idx) {
+			active_tell();
+			event_tell();
+			hold_tell();
+		}
 
-		if (n == -EAGAIN || n == -EWOULDBLOCK || n == 0)
+		/* a spare path waits to be woken; the first keeps the pace */
+		if (node < 0 && dp->idx)
+			schedule_timeout_interruptible(HZ / 10);
+		else if (n == -EAGAIN || n == -EWOULDBLOCK || n == 0)
 			msleep(5);
 		else if (n < 0)
 			msleep(50);
 	}
 
 	mutex_lock(&lock);
-	path_down();
+	path_down(dp);
 	mutex_unlock(&lock);
 #ifndef HAVE_SET_FS
 	kthread_unuse_mm(umm);
@@ -2546,8 +2672,9 @@ static ssize_t dmx_read_hook(struct file *f, char __user *ubuf, size_t len,
 static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long *ret)
 {
 	struct dmx_pes_filter_params p;
+	struct dpath *dp;
 	struct decf *d;
-	int i;
+	int i, node;
 
 	if (cmd == DMX_SET_PES_FILTER) {
 		if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
@@ -2573,10 +2700,10 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 		if (p.output != DMX_OUT_DECODER) {
 			/* the file is put to another use */
 			if (d) {
+				node = d->node;
 				shadow_off(d);
 				memset(d, 0, sizeof(*d));
-				if (act_node >= 0)
-					tap_sync();
+				tap_sync(path_of(node));
 			}
 			*ret = dmx_orig(f, cmd, arg);
 			break;
@@ -2600,14 +2727,14 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 			*ret = dmx_call(d->sh, DMX_SET_PES_FILTER, &p);
 			st_carried++;
 			if (d->running)
-				feed_resume();
+				feed_resume(d->node);
 		} else if (enabled && d->node >= 0 &&
-			   (d->node == act_node ||
-			    (act_node < 0 && slot_for_pid(d->node, p.pid)))) {
-			if (act_node < 0)
-				path_up(d->node, d);
+			   ((dp = path_of(d->node)) ||
+			    (slot_for_pid(d->node, p.pid) && (dp = path_spare())))) {
+			if (dp->node < 0)
+				path_up(dp, d->node, d);
 			else
-				shadow_on(d);
+				shadow_on(dp, d);
 			if (d->sh)
 				*ret = 0;	/* never started on its own node at all */
 			else
@@ -2615,8 +2742,7 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 		} else {
 			*ret = dmx_orig(f, cmd, arg);
 		}
-		if (act_node >= 0)
-			tap_sync();
+		tap_sync(path_of(d->node));
 		break;
 
 	case DMX_START:
@@ -2633,7 +2759,7 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 			*ret = dmx_orig(f, cmd, arg);
 		}
 		if (cmd == DMX_START)
-			feed_resume();
+			feed_resume(d->node);
 		break;
 	}
 	mutex_unlock(&lock);
@@ -2649,16 +2775,18 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
  */
 static bool stc_ioctl(struct file *f, unsigned long arg, long *ret)
 {
-	struct file *sh;
+	struct dpath *dp = path_of(node_of(f));
+	struct file *sh = NULL;
 	int shift;
 
-	if (act_node < 0 || node_of(f) != act_node)
+	if (!dp)
 		return false;
 
 	spin_lock(&stclock);
-	sh = f_stc;
-	if (sh)
+	if (dp->stc) {
+		sh = dp->stc;
 		get_file(sh);
+	}
 	spin_unlock(&stclock);
 	if (!sh)
 		return false;
@@ -2667,7 +2795,7 @@ static bool stc_ioctl(struct file *f, unsigned long arg, long *ret)
 	fput(sh);
 	if (*ret)
 		return false;
-	shift = READ_ONCE(stc_shift_ms);
+	shift = READ_ONCE(dp->stc_shift_ms);
 	if (shift) {
 		struct dmx_stc stc;
 
@@ -2719,10 +2847,11 @@ static int dmx_release_hook(struct inode *ino, struct file *f)
 		mutex_lock(&lock);
 		d = dec_find(f);
 		if (d) {
+			int node = d->node;
+
 			shadow_off(d);
 			memset(d, 0, sizeof(*d));
-			if (act_node >= 0)
-				tap_sync();
+			tap_sync(path_of(node));
 		}
 		mutex_unlock(&lock);
 	}
@@ -2954,7 +3083,7 @@ static int fcc_node(const struct fccdev *c)
 	if (c->fe < 0 || c->vpid <= 0 || c->vpid >= 0x1fff)
 		return -1;
 	for (n = 0; n < n_nodes; n++) {
-		if (n == shadow || foreign_src[n] != c->fe)
+		if (is_shadow(n) || foreign_src[n] != c->fe)
 			continue;
 		spin_lock_irqsave(&slotlock, flags);
 		alt = slot_for_pid(n, c->vpid) != NULL;
@@ -3322,15 +3451,17 @@ static void unhook_fcc(void)
 
 static int show(struct seq_file *m, void *v)
 {
-	int i, j;
+	int i, j, n = 0;
 
 	seq_printf(m, "dmxcsa %s: enabled=%d  shadow=demux%d  ", DMXCSA_VERSION,
 		   enabled, shadow);
-	if (act_node >= 0)
-		seq_printf(m, "ACTIVE: demux%d -> [csa] -> dvr%d -> decoder\n",
-			   act_node, shadow);
-	else
-		seq_puts(m, "decoder on its own node\n");
+	mutex_lock(&lock);
+	for (i = 0; i < MAX_PATHS; i++)
+		if (paths[i].node >= 0)
+			seq_printf(m, "%s demux%d -> [csa] -> dvr%d -> decoder",
+				   n++ ? "," : "ACTIVE:", paths[i].node, paths[i].sh);
+	mutex_unlock(&lock);
+	seq_puts(m, n ? "\n" : "decoder on its own node\n");
 	if (lastmsg[0])
 		seq_printf(m, "last: %s\n", lastmsg);
 
@@ -3387,30 +3518,46 @@ static int show(struct seq_file *m, void *v)
 			   nd[i].raises, nd[i].last_late, nd[i].paths,
 			   nd[i].paths == 1 ? "" : "s");
 	}
-	if (live && live->delayed)
-		seq_printf(m, "  decoder line: %zu KB of %zu KB, %llu dropped\n",
-			   line_used(&live->line) >> 10, live->line.size >> 10,
-			   live->line.dropped);
+	mutex_lock(&lock);
+	for (i = 0; i < MAX_PATHS; i++) {
+		struct dpath *dp = &paths[i];
+		struct pbpath *live = dp->live;
+
+		if (dp->node < 0)
+			continue;
+		seq_printf(m, "  decoder path demux%d -> demux%d:", dp->node, dp->sh);
+		if (live && live->delayed)
+			seq_printf(m, " line %zu KB of %zu KB, %llu dropped,",
+				   line_used(&live->line) >> 10, live->line.size >> 10,
+				   live->line.dropped);
+		seq_printf(m, " tap pieces of %zu KB%s\n", dp->tap_size >> 10,
+			   FEED_STOPS_WITH_OWNER && READ_ONCE(dp->feed_held) ?
+			   ", held back while the owner stopped its filters" : "");
+	}
 	if (st_hold_ms >= 0)
 		seq_printf(m, "  decoder start: last held %d ms, tap gaps up to %d ms\n",
 			   st_hold_ms, st_hold_gap);
-	seq_printf(m, "  tap: pieces of %zu KB%s, %llu overflows\n", tap_size >> 10,
-		   tap_blocky ? " (driver hands over in blocks)" : "", st_tap_ovf);
+	seq_printf(m, "  tap: %s%llu overflows\n",
+		   tap_blocky ? "driver hands over in blocks, " : "", st_tap_ovf);
 	if (FEED_STOPS_WITH_OWNER)
-		seq_printf(m, "  held back while the owner stopped its filters: %llu KB%s\n",
-			   st_unfed >> 10, READ_ONCE(feed_held) ? " (now)" : "");
+		seq_printf(m, "  held back while the owner stopped its filters: %llu KB\n",
+			   st_unfed >> 10);
 
 	seq_puts(m, "\ndecoder filters:\n");
 	for (i = 0; i < MAX_DEC; i++) {
+		struct dpath *dp;
+
 		if (!dec[i].f)
 			continue;
 		seq_printf(m, "  demux%d pid %04x type %d %s", dec[i].node,
 			   dec[i].par.pid, dec[i].par.pes_type,
 			   dec[i].running ? "running" : "stopped");
-		if (dec[i].sh)
-			seq_printf(m, "  -> shadowed on demux%d", shadow);
+		dp = path_of(dec[i].node);
+		if (dec[i].sh && dp)
+			seq_printf(m, "  -> shadowed on demux%d", dp->sh);
 		seq_putc(m, '\n');
 	}
+	mutex_unlock(&lock);
 
 	seq_printf(m, "\nreaders (recording, timeshift, stream): %llu reads, %llu bytes processed\n",
 		   st_rd_reads, st_rd_bytes);
@@ -3655,20 +3802,28 @@ static int __init dmxcsa_init(void)
 	src = dvr_src_base;
 	if (dvr_src_base != DMX_SOURCE_DVR0)
 		pr_info("dmxcsa: dvr source base %d\n", dvr_src_base);
-	buf = kmalloc(BUFSZ, GFP_KERNEL);
-	obuf = kmalloc(BUFSZ, GFP_KERNEL);
+	for (i = 0; i < MAX_PATHS; i++) {
+		struct dpath *dp = &paths[i];
+
+		dp->idx = i;
+		dp->node = dp->sh = -1;
+		dp->tap_size = TAP_BUFFER;
+		/* jiffies start five minutes short of wrapping, which a 32-bit
+		 * long sees as before 0 */
+		dp->retry_jif = jiffies;
+		dp->buf = kmalloc(BUFSZ, GFP_KERNEL);
+		dp->obuf = kmalloc(BUFSZ, GFP_KERNEL);
+		if (!dp->buf || !dp->obuf)
+			goto fail;
+	}
 	pbuf = dmxcsa_buf_alloc();
 	rbuf = vmalloc(RBUFSZ);
-	if (!buf || !obuf || !pbuf || !rbuf)
+	if (!pbuf || !rbuf)
 		goto fail;
 	for (i = 0; i < MAX_SLOTS; i++) {
 		slots[i].ecm_mode = ecm_modes[0];
 		slots[i].node = -1;
 	}
-	/* jiffies start five minutes short of wrapping, which a 32-bit long
-	 * sees as before 0 */
-	retry_jif = jiffies;
-
 	shadow_fixed = shadow >= 0;
 	for (i = 0; i < MAX_NODES; i++)
 		foreign_src[i] = -1;
@@ -3692,6 +3847,7 @@ static int __init dmxcsa_init(void)
 		goto fail;
 	}
 	filp_close(f, NULL);
+	paths[0].sh = shadow;
 
 	ret = hook_ca_nodes();
 	if (ret) {
@@ -3708,10 +3864,23 @@ static int __init dmxcsa_init(void)
 	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr))
 		pr_warn("dmxcsa: /sys/module/dmxcsa/active is missing\n");
 
-	worker = kthread_run(worker_fn, NULL, "dmxcsa");
-	if (IS_ERR(worker)) {
-		ret = PTR_ERR(worker);
-		worker = NULL;
+	for (i = 0; i < MAX_PATHS; i++) {
+		struct task_struct *t = i ? kthread_create(worker_fn, &paths[i], "dmxcsa%d", i) :
+					    kthread_create(worker_fn, &paths[i], "dmxcsa");
+
+		if (IS_ERR(t)) {
+			ret = PTR_ERR(t);
+			break;
+		}
+		worker[i] = t;
+		wake_up_process(t);
+	}
+	if (!worker[0] || i < MAX_PATHS) {
+		for (i = MAX_PATHS - 1; i >= 0; i--)
+			if (worker[i]) {
+				kthread_stop(worker[i]);
+				worker[i] = NULL;
+			}
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 		remove_proc_entry("dmxcsa", NULL);
 		unhook_fcc();
@@ -3727,8 +3896,10 @@ static int __init dmxcsa_init(void)
 fail:
 	if (pbuf)
 		dmxcsa_buf_free(pbuf);
-	kfree(obuf);
-	kfree(buf);
+	for (i = 0; i < MAX_PATHS; i++) {
+		kfree(paths[i].obuf);
+		kfree(paths[i].buf);
+	}
 	vfree(rbuf);
 #ifndef HAVE_SET_FS
 	uexit();
@@ -3747,8 +3918,9 @@ static void __exit dmxcsa_exit(void)
 
 	unhook_ca_nodes();
 	unhook_fcc();
-	if (worker)
-		kthread_stop(worker);	/* takes the path down */
+	for (i = MAX_PATHS - 1; i >= 0; i--)
+		if (worker[i])
+			kthread_stop(worker[i]);	/* takes its path down */
 	unhook_av_nodes();
 	unhook_dmx();
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
@@ -3759,8 +3931,10 @@ static void __exit dmxcsa_exit(void)
 		rdr[i].p = NULL;
 	}
 	dmxcsa_buf_free(pbuf);
-	kfree(obuf);
-	kfree(buf);
+	for (i = 0; i < MAX_PATHS; i++) {
+		kfree(paths[i].obuf);
+		kfree(paths[i].buf);
+	}
 	vfree(rbuf);
 #ifndef HAVE_SET_FS
 	uexit();
