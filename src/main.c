@@ -1564,6 +1564,73 @@ static int node_of(struct file *f)
 	return -1;
 }
 
+/*
+ * Which nodes others are using right now: a file of theirs that has set
+ * anything up on a node counts until it is closed - the way userspace knows
+ * its own nodes in use. A node once used and given back is free again, also
+ * after a scan went through all the tuners. Our own calls do not pass the
+ * hook and do not count.
+ */
+#define MAX_USERS	256
+
+static struct {
+	struct file *f;
+	int node;
+} users[MAX_USERS];
+static int node_users[MAX_NODES];
+static bool users_lost;		/* more files than we can follow */
+static DEFINE_SPINLOCK(userlock);
+
+static void user_note(struct file *f)
+{
+	unsigned long flags;
+	int node = node_of(f), i, free = -1;
+
+	if (node < 0)
+		return;
+	spin_lock_irqsave(&userlock, flags);
+	for (i = 0; i < MAX_USERS; i++) {
+		if (users[i].f == f)
+			break;
+		if (!users[i].f && free < 0)
+			free = i;
+	}
+	if (i == MAX_USERS) {
+		if (free >= 0) {
+			users[free].f = f;
+			users[free].node = node;
+			node_users[node]++;
+		} else {
+			users_lost = true;
+		}
+	}
+	spin_unlock_irqrestore(&userlock, flags);
+}
+
+static void user_drop(struct file *f)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&userlock, flags);
+	for (i = 0; i < MAX_USERS; i++)
+		if (users[i].f == f) {
+			node_users[users[i].node]--;
+			users[i].f = NULL;
+			break;
+		}
+	spin_unlock_irqrestore(&userlock, flags);
+}
+
+/* does anybody else have a node in use */
+static bool node_in_use(int node)
+{
+	/* past what we can follow, a source ever set is all we know */
+	if (READ_ONCE(users_lost))
+		return foreign_src[node] >= 0;
+	return READ_ONCE(node_users[node]) > 0;
+}
+
 static struct decf *dec_find(const struct file *f)
 {
 	int i;
@@ -1909,7 +1976,7 @@ static bool shadow_free(const struct dpath *dp, int n)
 	int i;
 
 	if (n < 1 || n > n_nodes - 2 || n >= MAX_NODES || dmx_minor[n] < 0 ||
-	    foreign_src[n] >= 0)
+	    node_in_use(n))
 		return false;
 	for (i = 0; i < MAX_PATHS; i++)
 		if (&paths[i] != dp && paths[i].sh == n && (paths[i].node >= 0 || !i))
@@ -2815,6 +2882,7 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 	bool done = false;
 
 	atomic_inc(&dmx_inflight);
+	user_note(f);
 	if (debug > 1 && (cmd == DMX_START || cmd == DMX_STOP || cmd == DMX_SET_SOURCE))
 		pr_info("dmxcsa: demux%d %s %lx\n", node_of(f),
 			cmd == DMX_START ? "start" : cmd == DMX_STOP ? "stop" : "source", arg);
@@ -2841,6 +2909,7 @@ static int dmx_release_hook(struct inode *ino, struct file *f)
 	int ret;
 
 	atomic_inc(&dmx_inflight);
+	user_drop(f);
 	rdr_track(f, false);
 	if (dec_find(f)) {
 		feed_hold(dec_find(f));
@@ -3542,6 +3611,12 @@ static int show(struct seq_file *m, void *v)
 	if (FEED_STOPS_WITH_OWNER)
 		seq_printf(m, "  held back while the owner stopped its filters: %llu KB\n",
 			   st_unfed >> 10);
+
+	seq_puts(m, "  nodes in use by others:");
+	for (i = 0; i < n_nodes; i++)
+		if (node_in_use(i))
+			seq_printf(m, " %d", i);
+	seq_puts(m, users_lost ? " (more files than followed)\n" : "\n");
 
 	seq_puts(m, "\ndecoder filters:\n");
 	for (i = 0; i < MAX_DEC; i++) {
