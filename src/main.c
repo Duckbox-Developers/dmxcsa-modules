@@ -654,6 +654,7 @@ struct dpath {
 	int stc_shift_ms;	/* the decoder's time stamps moved on by this */
 	struct pbpath *live;	/* its delay and descramblers */
 	u16 tap_pid[MAX_TAP];
+	u8 tap_cc[MAX_TAP];	/* last continuity counter, TAP_CC_NONE = none yet */
 	int tap_n;
 	size_t tap_size;
 	bool feed_held;		/* the owner stopped its decoder filters, see feed() */
@@ -1684,13 +1685,47 @@ static struct decf *dec_find(const struct file *f)
 #define TAP_MIN		(64 * 1024)
 #define TAP_BLOCKY_MS	200	/* a gap this long between handovers */
 static bool tap_blocky;		/* the driver's way, seen on any tap */
-static u64 st_tap_ovf;
+static u64 st_tap_ovf, st_tap_cc;
 static int st_hold_ms = -1, st_hold_gap;	/* the last decoder start held */
 
 #define HOLD_MARGIN_MS	100
 #define HOLD_BLOCKY_MS	700	/* behind a tap that hands over in blocks */
 #define HOLD_MAX_MS	1500	/* the longest hold, past key and data */
 #define HOLD_GIVE_UP_MS	3000	/* after the path came up, whatever is missing */
+
+#define TAP_CC_NONE	0x10
+
+/* a packet of the tap that does not follow its pid's last one was lost on the
+ * way to us - the driver does not always tell */
+static void tap_check(struct dpath *dp, const u8 *b, size_t n)
+{
+	size_t k;
+	int i;
+
+	for (k = 0; k + TS_LEN <= n; k += TS_LEN) {
+		const u8 *p = b + k;
+		int pid = ((p[1] & 0x1f) << 8) | p[2], cc = p[3] & 0x0f;
+
+		if (p[0] != 0x47 || !(p[3] & 0x10))
+			continue;
+		for (i = 0; i < dp->tap_n && dp->tap_pid[i] != pid; i++)
+			;
+		if (i == dp->tap_n)
+			continue;
+		/* a discontinuity the stream announces itself */
+		if ((p[3] & 0x20) && p[4] && (p[5] & 0x80))
+			dp->tap_cc[i] = TAP_CC_NONE;
+		if (dp->tap_cc[i] != TAP_CC_NONE && cc != dp->tap_cc[i] &&
+		    cc != ((dp->tap_cc[i] + 1) & 0x0f))
+			st_tap_cc++;
+		dp->tap_cc[i] = cc;
+	}
+}
+
+static void tap_cc_reset(struct dpath *dp)
+{
+	memset(dp->tap_cc, TAP_CC_NONE, sizeof(dp->tap_cc));
+}
 
 static void tap_resize(struct dpath *dp, size_t size)
 {
@@ -1711,6 +1746,7 @@ static void tap_resize(struct dpath *dp, size_t size)
 	dmx_call(dp->tap, DMX_START, NULL);
 	say("demux%d: tap takes the stream in pieces of %zu KB", dp->node, size >> 10);
 	dp->tap_size = size;
+	tap_cc_reset(dp);
 }
 
 static void tap_close(struct dpath *dp)
@@ -1784,6 +1820,7 @@ static void tap_sync(struct dpath *dp)
 
 	memcpy(dp->tap_pid, want, sizeof(dp->tap_pid));
 	dp->tap_n = n;
+	tap_cc_reset(dp);
 	relink_node(dp->node);
 }
 
@@ -2524,6 +2561,7 @@ static int worker_fn(void *arg)
 			if (n > 0) {
 				st_reads++;
 				st_bytes += n;
+				tap_check(dp, (u8 *)dp->buf, n);
 				if (live && live->hold.on)
 					hold_scan(&live->hold);
 				if (live && live->delayed) {
@@ -3641,8 +3679,8 @@ static int show(struct seq_file *m, void *v)
 	if (st_hold_ms >= 0)
 		seq_printf(m, "  decoder start: last held %d ms, tap gaps up to %d ms\n",
 			   st_hold_ms, st_hold_gap);
-	seq_printf(m, "  tap: %s%llu overflows\n",
-		   tap_blocky ? "driver hands over in blocks, " : "", st_tap_ovf);
+	seq_printf(m, "  tap: %s%llu overflows, %llu continuity gaps\n",
+		   tap_blocky ? "driver hands over in blocks, " : "", st_tap_ovf, st_tap_cc);
 	if (FEED_STOPS_WITH_OWNER)
 		seq_printf(m, "  held back while the owner stopped its filters: %llu KB\n",
 			   st_unfed >> 10);
