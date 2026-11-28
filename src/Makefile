@@ -85,6 +85,11 @@ ccflags-y += -I$(src) -I$(src)/libdvbcsa/src \
 	     -I$(srctree)/include/media \
 	     -include $(src)/kcompat.h
 
+# Android kernels keep the file calls we make behind a symbol namespace
+ifneq ($(shell grep -qs VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver $(objtree)/Module.symvers && echo y),)
+  ccflags-y += -DDMXCSA_VFS_NS
+endif
+
 # libdvbcsa is userspace C99 and declares variables mid-block. The kernel
 # turns that into an error; the sources stay untouched instead.
 ccflags-y += -Wno-declaration-after-statement
@@ -106,15 +111,22 @@ NEON_OBJS := csa_kernel.o \
 	libdvbcsa/src/dvbcsa_bs_transpose_block.o \
 	libdvbcsa/src/dvbcsa_bs_transpose_stream.o
 
+# per-object flags are keyed by the file name on older kernels, by the path
+# below the module on newer ones (5.15 already); both are set
+neon-var = $(sort $(notdir $(o)) $(o))
+
 ifeq ($(DMXCSA_SIMD),neon)
   ccflags-y += -DDVBCSA_USE_NEON
-  $(foreach o,$(NEON_OBJS),$(eval CFLAGS_REMOVE_$(notdir $(o)) += -mgeneral-regs-only))
+  $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_REMOVE_$(v) += -mgeneral-regs-only)))
   ifeq ($(ARCH),arm)
     # The 32-bit kernel builds soft-float; NEON intrinsics refuse that ABI.
     # softfp keeps the soft-float calling convention (fp values in core regs,
     # ABI-compatible with the kernel) but lets these objects emit NEON inside
     # kernel_neon_begin()/end(). The per-object flag wins over the kernel's.
-    $(foreach o,$(NEON_OBJS),$(eval CFLAGS_$(notdir $(o)) += -mfpu=neon -mfloat-abi=softfp))
+    $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_$(v) += -mfpu=neon -mfloat-abi=softfp)))
+    # From 5.16 on the kernel no longer has the compiler's own headers in the
+    # path; it hands them over for NEON code as CC_FLAGS_FPU (empty before).
+    $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_$(v) += $(CC_FLAGS_FPU))))
   endif
 else ifeq ($(DMXCSA_SIMD),uint32)
   ccflags-y += -DDVBCSA_USE_UINT32

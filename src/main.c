@@ -74,6 +74,41 @@
 #include "dmxdev.h"
 #include "dmxcsa.h"
 
+/* setting a demux node's source left the mainline api; the drivers kept it */
+#ifndef DMX_SET_SOURCE
+#define DMX_SOURCE_FRONT0	0
+#define DMX_SOURCE_DVR0		16
+#define DMX_SET_SOURCE		_IOW('o', 49, int)
+#endif
+
+/*
+ * From 5.7 on kallsyms_lookup_name() is no longer exported. A kprobe placed
+ * on it hands over its address, and it is called through that instead.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0) && defined(CONFIG_KPROBES)
+#include <linux/kprobes.h>
+
+static unsigned long (*ksym_lookup)(const char *name);
+
+static int ksym_init(void)
+{
+	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+	int ret = register_kprobe(&kp);
+
+	if (ret < 0)
+		return ret;
+	ksym_lookup = (unsigned long (*)(const char *))kp.addr;
+	unregister_kprobe(&kp);
+	return ksym_lookup ? 0 : -ENOENT;
+}
+#define kallsyms_lookup_name(name)	(ksym_lookup ? ksym_lookup(name) : 0UL)
+#else
+static int ksym_init(void)
+{
+	return 0;
+}
+#endif
+
 #define BUFSZ		(TS_LEN * 348)
 #define TAP_BUFFER	(2 * 1024 * 1024)
 #define MAX_CA		24
@@ -3862,6 +3897,11 @@ static int __init dmxcsa_init(void)
 	int i, src, ret = -ENOMEM;
 	struct file *f;
 
+	ret = ksym_init();
+	if (ret) {
+		pr_err("dmxcsa: kallsyms_lookup_name not found (%d)\n", ret);
+		return ret;
+	}
 #ifndef HAVE_SET_FS
 	ret = uinit();
 	if (ret)
@@ -4023,6 +4063,9 @@ module_exit(dmxcsa_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("descramble csa-alt in the kernel, invisibly to userspace");
 MODULE_VERSION(DMXCSA_VERSION);
+#ifdef DMXCSA_VFS_NS
+MODULE_INFO(import_ns, "VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+#endif
 #ifdef MODULE_SOFTDEP	/* not yet in 3.4 */
 /* the dvb driver module(s) to load first; the build driver sets the exact
  * names per target, the default is just the core demux */
