@@ -1343,19 +1343,10 @@ static void read_dvr_src_base(void)
 
 /* ------------------------------------------------------------ the paths */
 
-/*
- * Where the decoder takes its clock from the time stamps rather than from a
- * clock reference, its first data sets how far it runs ahead of what has
- * arrived. A tap that hands over in blocks, a good part of a second apart,
- * leaves the sound decoder dry between them when it was started on what had
- * just come in, and the sound breaks off for the first seconds. So the start
- * is held back once by the longest gap the tap leaves, and a margin.
- */
-struct hold {
+/* how the tap hands over in the first seconds of a path, see tap_watch() */
+struct tapwatch {
 	bool on;
 	u64 start_ns;			/* path set up */
-	u64 t0_ns;			/* key and data both there */
-	/* how the tap hands over */
 	u64 last_ns;
 	int handovers, gap_ms;
 };
@@ -1385,7 +1376,7 @@ struct pbpath {
 	bool delayed;
 	int shift_pending;		/* raised, not yet in the timestamps */
 	int shift_ms;			/* what the decoder's timestamps are moved by */
-	struct hold hold;		/* the decoder's start, see hold_on() */
+	struct tapwatch watch;		/* the tap, see tap_watch() */
 	struct pace pace;		/* the decoder's stream, see pace_out() */
 	struct line line;
 	struct engine *eng[MAX_SLOTS];
@@ -1692,17 +1683,14 @@ static struct decf *dec_find(const struct file *f)
 /*
  * Some drivers hand the tap over in blocks of a fixed size, seconds apart on a
  * slow stream. The tap keeps its full size - a smaller one loses packets
- * without telling - and once seen, and pace_ms set, the decoder's stream is
- * paced instead of its start held, see pace_out().
+ * without telling. Once seen, and pace_ms set, the decoder's stream is paced,
+ * see pace_out().
  */
 #define TAP_BLOCKY_MS	200	/* a gap this long between handovers */
+#define TAP_WATCH_MS	3000	/* watched this long after the path came up */
 static bool tap_blocky;		/* the driver's way, seen on any tap */
 static u64 st_tap_ovf, st_tap_cc;
-static int st_hold_ms = -1, st_hold_gap;	/* the last decoder start held */
-
-#define HOLD_MARGIN_MS	100
-#define HOLD_MAX_MS	1500	/* the longest hold, past key and data */
-#define HOLD_GIVE_UP_MS	3000	/* after the path came up, whatever is missing */
+static int st_tap_gap = -1;	/* the longest gap in the last path's first seconds */
 
 /* the first pcr is due this long after it came; 0 (default) = not paced */
 static int pace_ms;
@@ -2145,9 +2133,9 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 	live = dp->live = path_new(node, true);
 	if (live && live->delayed && paced)
 		pace_init(live);
-	if (live && live->delayed && dp->noclock) {
-		live->hold.on = true;
-		live->hold.start_ns = now_ns();
+	if (live) {
+		live->watch.on = true;
+		live->watch.start_ns = now_ns();
 	}
 	decoders_stop(node, fresh);
 
@@ -2441,65 +2429,25 @@ static void event_tell(void)
 	}
 }
 
-static bool hold_keyed(int node)
-{
-	int i;
-
-	for (i = 0; i < MAX_SLOTS; i++)
-		if (slots[i].used && slots[i].node == node &&
-		    slots[i].algo == ALGO_CSA_ALT &&
-		    (slots[i].have_cw[0] || slots[i].have_cw[1]))
-			return true;
-	return false;
-}
-
-/* how the tap hands over while held: the gaps it leaves */
-static void hold_scan(struct hold *h)
+/* how the tap hands over in a path's first seconds: the gaps it leaves */
+static void tap_watch(struct tapwatch *w)
 {
 	u64 now = now_ns();
 
-	if (h->last_ns) {
-		h->gap_ms = max_t(int, h->gap_ms, div_u64(now - h->last_ns, NSEC_PER_MSEC));
+	if (w->last_ns) {
+		w->gap_ms = max_t(int, w->gap_ms, div_u64(now - w->last_ns, NSEC_PER_MSEC));
 		/* a pause, not the next read of the same handover */
-		if (now - h->last_ns > 20 * NSEC_PER_MSEC)
-			h->handovers++;
+		if (now - w->last_ns > 20 * NSEC_PER_MSEC)
+			w->handovers++;
 	}
-	h->last_ns = now;
-}
-
-/* a tap seen handing over in blocks: the paths set up later are paced */
-static void hold_tap(struct hold *h)
-{
-	if (h->handovers && h->gap_ms >= TAP_BLOCKY_MS)
+	w->last_ns = now;
+	if (now - w->start_ns < (u64)TAP_WATCH_MS * NSEC_PER_MSEC)
+		return;
+	w->on = false;
+	st_tap_gap = w->gap_ms;
+	/* the paths set up after this are paced, where pace_ms asks for it */
+	if (w->handovers && w->gap_ms >= TAP_BLOCKY_MS)
 		tap_blocky = true;
-}
-
-/* true while the decoder's start is still held back */
-static bool hold_on(struct dpath *dp)
-{
-	struct pbpath *p = dp->live;
-	struct hold *h = &p->hold;
-	u64 now = now_ns(), gap;
-	int need;
-
-	if (!h->on)
-		return false;
-	if (!h->t0_ns && !line_empty(&p->line) && hold_keyed(p->node))
-		h->t0_ns = now;
-	/* the longest gap so far, the one still open included */
-	gap = h->last_ns ? div_u64(now - h->last_ns, NSEC_PER_MSEC) : 0;
-	need = min_t(int, max_t(u64, h->gap_ms, gap) + HOLD_MARGIN_MS, HOLD_MAX_MS);
-	if (now - h->start_ns < (u64)HOLD_GIVE_UP_MS * NSEC_PER_MSEC &&
-	    (!h->t0_ns || now - h->t0_ns < (u64)need * NSEC_PER_MSEC))
-		return true;
-
-	h->on = false;
-	st_hold_ms = div_u64(now - h->start_ns, NSEC_PER_MSEC);
-	st_hold_gap = h->gap_ms;
-	say("demux%d: decoder start held %d ms, tap gaps up to %d ms",
-	    p->node, st_hold_ms, h->gap_ms);
-	hold_tap(h);
-	return false;
 }
 
 /*
@@ -2650,11 +2598,10 @@ static int worker_fn(void *arg)
 				st_reads++;
 				st_bytes += n;
 				tap_check(dp, (u8 *)dp->buf, n);
-				if (live && live->hold.on)
-					hold_scan(&live->hold);
+				if (live && live->watch.on)
+					tap_watch(&live->watch);
 				if (live && live->delayed) {
-					line_push(&live->line, dp->buf, n, now_ns(), nd[dp->node].ms +
-						  (live->hold.on ? HOLD_GIVE_UP_MS : 0));
+					line_push(&live->line, dp->buf, n, now_ns(), nd[dp->node].ms);
 					gathered += n;
 				} else {
 					if (live)
@@ -2671,7 +2618,7 @@ static int worker_fn(void *arg)
 		if (n > 0 && gathered < GATHER_MAX)
 			goto unlock;
 		gathered = 0;
-		while (live && live->delayed && dp->dvr && !hold_on(dp)) {
+		while (live && live->delayed && dp->dvr) {
 			size_t m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
 					     nd[live->node].ms);
 
@@ -3769,9 +3716,9 @@ static int show(struct seq_file *m, void *v)
 			   FEED_STOPS_WITH_OWNER && READ_ONCE(dp->feed_held) ?
 			   ", held back while the owner stopped its filters" : "");
 	}
-	if (st_hold_ms >= 0)
-		seq_printf(m, "  decoder start: last held %d ms, tap gaps up to %d ms\n",
-			   st_hold_ms, st_hold_gap);
+	if (st_tap_gap >= 0)
+		seq_printf(m, "  decoder start: tap gaps up to %d ms in the first %d s\n",
+			   st_tap_gap, TAP_WATCH_MS / 1000);
 	if (tap_blocky && READ_ONCE(pace_ms) > 0)
 		seq_printf(m, "  paced: %llu late, moved back %d ms, %llu rebased, %llu dropped\n",
 			   st_pace_late, st_pace_shift, st_pace_rebase, st_pace_drop);
