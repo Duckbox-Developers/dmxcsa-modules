@@ -288,14 +288,24 @@ MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken ba
 /* Where stopping the clock filter stops the system time until userspace
  * starts the picture again, the path is not set up anew after a dark period. */
 #define REBIND_KEEPPATH	64
+/* With the clock filter held off the shadow, a further decoder - a picture in
+ * picture, a window of a mosaic - still gets its own there. Where it has
+ * nothing else to run by, the windows beside the one with the sound stuttered
+ * without it; on another driver it mixed the windows of a mosaic up. */
+#define REBIND_XCLOCK	128
 #define REBIND_HOOKED	(~REBIND_KEEPPATH)	/* the bits that need the decoder hooks */
-/* -1: the build target's value, and the full start sequence on drivers with
- * fast channel change devices - once a player has paused a decoder there,
- * it plays on only when let go explicitly */
+/* -1: the build target's value, the full start sequence on drivers with fast
+ * channel change devices - once a player has paused a decoder there, it plays
+ * on only when let go explicitly - and the further decoders' clock where the
+ * driver needs it */
 static int rebind = -1;
 #define FCC_IOCTL_SYM	"video_primer_ioctl"	/* the driver's fast channel change */
+#define XCLOCK_DRIVER	"dvb_base"	/* the driver whose further decoders need their clock */
 module_param(rebind, int, 0644);
-MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence, 64 the path stays after a dark period; -1 = set per build target, with 32 where the driver has fast channel change devices");
+MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence, 64 the path stays after a dark period, 128 further decoders keep their pcr on the shadow; -1 = set per build target, with 32 where the driver has fast channel change devices and 128 where it needs it");
+
+/* the module that registered the DVB adapter we serve, see hook_dmx() */
+static char dvb_driver[MODULE_NAME_LEN];
 
 /* ---------------------------------------------------------------- state */
 
@@ -2147,8 +2157,10 @@ static bool shadow_on(struct dpath *dp, struct decf *d)
 	if (!sh)
 		return false;
 	d->shn = n;
-	/* held on the shadow, but not started there */
-	if (dp->noclock && p.pes_type < 20 && p.pes_type % 5 == 4) {
+	/* held on the shadow, but not started there - a further decoder's too,
+	 * unless the driver needs it, see REBIND_XCLOCK */
+	if (dp->noclock && p.pes_type < 20 && p.pes_type % 5 == 4 &&
+	    (!k || !(READ_ONCE(rebind) & REBIND_XCLOCK))) {
 		d->sh = sh;
 		st_moved++;
 		return true;
@@ -4153,6 +4165,8 @@ static int hook_dmx(void)
 
 		if (adap->num != adapter)
 			continue;
+		if (adap->module)
+			strlcpy(dvb_driver, module_name(adap->module), sizeof(dvb_driver));
 		list_for_each_entry(d, &adap->device_list, list_head) {
 			struct file_operations *fo = (struct file_operations *)d->fops;
 
@@ -4774,6 +4788,9 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, "decoders started again: %llu (rebind=%d)\n", st_restarts, rebind);
 	else
 		seq_printf(m, "decoders started again: never (rebind=%d)\n", rebind);
+	seq_printf(m, "dvb driver: %s, further decoders %s their clock on the shadow\n",
+		   dvb_driver[0] ? dvb_driver : "built in",
+		   (rebind & REBIND_XCLOCK) ? "keep" : "do not keep");
 	if (n_fcc_fops) {
 		seq_printf(m, "fast channel change: %d devices, pictures taken over: %llu\n",
 			   n_fcc_fops, st_fcc_taken);
@@ -5118,6 +5135,7 @@ static void unhook_ca_nodes(void)
 static int __init dmxcsa_init(void)
 {
 	int i, j, src, ret = -ENOMEM;
+	bool rebind_auto = rebind < 0;
 	struct file *f;
 
 	ret = ksym_init();
@@ -5178,6 +5196,9 @@ static int __init dmxcsa_init(void)
 		pr_err("dmxcsa: demux nodes not found or without shared fops (%d)\n", ret);
 		goto fail;
 	}
+	if (rebind_auto && !strcmp(dvb_driver, XCLOCK_DRIVER))
+		rebind |= REBIND_XCLOCK;
+	pr_info("dmxcsa: dvb driver %s, rebind %d\n", dvb_driver[0] ? dvb_driver : "built in", rebind);
 
 	/* the shadow reads from its own dvr, for good. Set once, here, while
 	 * nothing is open on it - the only clean moment to set a source. */

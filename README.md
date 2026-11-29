@@ -159,6 +159,13 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   full, and the driver called into the freed decoder. A further decoder's dvr
   now goes with its last filter, and no dvr is fed while its video decoder is
   closed.
+- **A further decoder keeps its clock where the driver needs it.** Where the
+  clock filter is held off the shadow, the path's own decoder runs by its
+  sound; on one driver the windows of a mosaic have none and stuttered without
+  their clock, on another they got mixed up with it. A further decoder's clock
+  filter is started on its shadow only where the DVB adapter belongs to the
+  driver that needs it (`rebind` 128, see there); `/proc/dmxcsa` names the
+  driver.
 - **Only the path's own decoder is waited for.** One thread feeds all decoders
   of a node: a window of a mosaic whose decoder took nothing filled its dvr,
   and waiting for it froze the window beside it as well. A further decoder's
@@ -321,7 +328,7 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `debug` | 1 logs table probes, bad pes starts and delay details, 2 also every pes filter, 3 also every ca call (writable) |
 | `shadow` | the demux node the decoder runs on; -1 (default) takes one nobody else has set a source on, near the middle, and gets its dvr as source each time (load time only) |
 | `adapter` | the dvb adapter, 0 (load time only) |
-| `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence, 64 the path is not set up anew after a dark period (for drivers where stopping the clock filter stops the system time until userspace starts the picture again); -1 (default) takes the build target's value and adds 32 where the driver has fast channel change devices, whose decoders stay paused after a player paused them. The decoder hooks are put in at load only when a bit other than 64 is set (writable) |
+| `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence, 64 the path is not set up anew after a dark period (for drivers where stopping the clock filter stops the system time until userspace starts the picture again), 128 with 16 a further decoder (picture in picture, window of a mosaic) still gets its clock reference on its shadow, from the next channel change on; -1 (default) takes the build target's value, adds 32 where the driver has fast channel change devices, whose decoders stay paused after a player paused them, and 128 where the DVB adapter belongs to the `dvb_base` driver. The decoder hooks are put in at load only when a bit other than 64 is set (writable) |
 | `relink` | 1 links csa-alt pids to their slot and takes them back after every filter start, for drivers that leave a freed pid channel on old keys (writable) |
 | `test_cw` | for testing, the next new csa-alt word: a number of ms (100-5000) holds it back that long, `bad` makes it wrong; reading shows what is still waiting (writable) |
 
