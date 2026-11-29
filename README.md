@@ -144,6 +144,16 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   read only, a 1 MB buffer, the filter set on the pat and started apart, the
   service's pids added to it. Where the usual tap is refused, taps are set up
   that way from then on.
+- **A further decoder of a node gets a shadow of its own** (a picture in
+  picture of the same service, the windows of a mosaic), fed the same packets
+  through a dvr of its own. All shadows read the playback source userspace
+  plays back from too, as a software descrambler in userspace has it.
+- **Every decoder's dvr gets its pids renumbered.** Some drivers sort what is
+  written to a dvr out by pid alone, whatever source the shadow reads: two
+  services with the same picture pid in a mosaic showed the same one, broken,
+  in both windows, and a picture in picture of the same service got every
+  packet twice. Each decoder's dvr gets the pids in a range of its own, and
+  its filters on the shadow ask for those.
 - **A pid alone does not name a service.** A pid is unique only on its
   transponder, and a service kept ready for the fast change keeps its slot. A
   plain csa service that shares a pid with it must stay on the hardware: a

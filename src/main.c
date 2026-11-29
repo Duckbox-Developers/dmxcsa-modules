@@ -119,6 +119,7 @@ static int ksym_init(void)
 #define MAX_RDR		16
 #define RBUFSZ		(TS_LEN * 1024)
 #define MAX_PATHS	4	/* decoders fed at once: a picture in picture, four windows */
+#define MAX_XOUT	4	/* decoders of one node fed apart, see struct dpath */
 
 static struct task_struct *worker[MAX_PATHS];	/* one per path */
 
@@ -619,6 +620,7 @@ struct decf {
 	bool running;
 	bool back;		/* on its way back to its own node */
 	struct file *sh;	/* our stand-in on the shadow node, or NULL */
+	int shn;		/* that shadow node */
 };
 
 static struct decf dec[MAX_DEC];
@@ -665,9 +667,81 @@ struct dpath {
 	unsigned long retry_jif;
 	char *buf;		/* what the tap brought */
 	char *obuf;		/* what the delay line releases */
+	/* the further decoders of the node by their index - a picture in
+	 * picture of the same service, the windows of a mosaic: each its own
+	 * shadow and dvr, fed the same packets, as two decoders cannot share
+	 * one stream. -1 / NULL = none */
+	int xsh[MAX_XOUT];
+	struct file *xdvr[MAX_XOUT];
+	/* the pids as they go into the dvrs, see path_pid() */
+	u16 pmap_from[MAX_TAP];
+	int pmap_n;
+	u8 *xbuf;		/* a further decoder's renumbered copy */
 };
 
 static struct dpath paths[MAX_PATHS];
+
+/*
+ * Some drivers sort what is written to a dvr out by pid alone, whatever source
+ * the shadow reads: two services with the same picture pid ended up mixed in
+ * both windows, and a picture in picture of the same service got every packet
+ * twice. So every decoder's dvr gets its pids renumbered into a range of its
+ * own - the path's and the decoder's - and its filters on the shadow ask for
+ * those.
+ */
+#define REMAP_BASE	0x1e00
+
+static u16 remapped(const struct dpath *dp, int out, int i)
+{
+	return REMAP_BASE + (dp->idx * MAX_XOUT + out) * MAX_TAP + i;
+}
+
+/* the pid decoder out (0 the path's own) of a path gets for one of its
+ * service's pids */
+static u16 path_pid(struct dpath *dp, int out, u16 pid)
+{
+	int i;
+
+	if (pid >= 0x1fff)
+		return pid;
+	for (i = 0; i < dp->pmap_n; i++)
+		if (dp->pmap_from[i] == pid)
+			return remapped(dp, out, i);
+	if (dp->pmap_n == MAX_TAP)
+		return pid;
+	dp->pmap_from[dp->pmap_n++] = pid;
+	return remapped(dp, out, i);
+}
+
+/* renumber the packets as decoder out gets them, from b to t */
+static void path_renumber(const struct dpath *dp, int out, const u8 *b, u8 *t, size_t n)
+{
+	size_t k;
+	int i;
+
+	if (b != t)
+		memcpy(t, b, n);
+	if (!dp->pmap_n)
+		return;
+	for (k = 0; k + TS_LEN <= n; k += TS_LEN) {
+		u8 *q = t + k;
+		u16 pid = ((q[1] & 0x1f) << 8) | q[2], to;
+
+		for (i = 0; i < dp->pmap_n; i++)
+			if (dp->pmap_from[i] == pid) {
+				to = remapped(dp, out, i);
+				q[1] = (q[1] & 0xe0) | (to >> 8);
+				q[2] = to & 0xff;
+				break;
+			}
+	}
+}
+
+/* which of the node's decoders a filter is for: 0 the first, 1 the next ... */
+static int dec_index(const struct dmx_pes_filter_params *p)
+{
+	return p->pes_type < 20 && p->pes_type / 5 < MAX_XOUT ? p->pes_type / 5 : 0;
+}
 
 static int n_nodes;			/* demux nodes on our adapter */
 static int foreign_src[MAX_NODES];	/* source others set last, -1 = never */
@@ -689,9 +763,15 @@ static bool is_shadow(int node)
 {
 	int i;
 
-	for (i = 0; i < MAX_PATHS; i++)
+	int k;
+
+	for (i = 0; i < MAX_PATHS; i++) {
 		if (paths[i].sh == node && (paths[i].node >= 0 || !i))
 			return true;
+		for (k = 1; k < MAX_XOUT; k++)
+			if (paths[i].xsh[k] == node)
+				return true;
+	}
 	return false;
 }
 
@@ -724,6 +804,9 @@ void dmxcsa_buf_free(struct dvbcsa_bs_pkt_buf *b);
 
 static struct file *open_dev(const char *kind, int nr, int flags);
 static struct file *open_dvr(int nr, long *err);
+struct dpath;
+static bool xout_up(struct dpath *dp, int k);
+static void xout_down(struct dpath *dp);
 static int node_minor(struct dvb_device *d, const char *kind);
 
 void say(const char *fmt, ...)
@@ -1881,13 +1964,17 @@ static void tap_sync(struct dpath *dp)
 static bool shadow_on(struct dpath *dp, struct decf *d)
 {
 	struct dmx_pes_filter_params p = d->par;
+	int k = dec_index(&p), n = dp->sh;
 	struct file *sh;
 
 	if (d->sh)
 		return true;
-	sh = open_dev("demux", dp->sh, O_RDWR | O_NONBLOCK);
+	if (k && xout_up(dp, k))
+		n = dp->xsh[k];
+	sh = open_dev("demux", n, O_RDWR | O_NONBLOCK);
 	if (!sh)
 		return false;
+	d->shn = n;
 	/* held on the shadow, but not started there */
 	if (dp->noclock && p.pes_type < 20 && p.pes_type % 5 == 4) {
 		d->sh = sh;
@@ -1899,8 +1986,9 @@ static bool shadow_on(struct dpath *dp, struct decf *d)
 		p.flags |= DMX_IMMEDIATE_START;
 	else
 		p.flags &= ~DMX_IMMEDIATE_START;
+	p.pid = path_pid(dp, n == dp->sh ? 0 : k, p.pid);
 	if (dmx_call(sh, DMX_SET_PES_FILTER, &p)) {
-		say("pid %04x cannot be started on demux%d", p.pid, dp->sh);
+		say("pid %04x cannot be started on demux%d", p.pid, n);
 		filp_close(sh, NULL);
 		return false;
 	}
@@ -2087,6 +2175,8 @@ static void path_down(struct dpath *dp)
 		filp_close(dp->dvr, NULL);
 		dp->dvr = NULL;
 	}
+	xout_down(dp);
+	dp->pmap_n = 0;
 	path_free(dp->live);
 	dp->live = NULL;
 	WRITE_ONCE(dp->stc_shift_ms, 0);
@@ -2125,10 +2215,64 @@ static bool shadow_free(const struct dpath *dp, int n)
 		return false;
 	if (n > n_nodes - 2 && !(n == n_nodes - 1 && dvr_only_last()))
 		return false;
-	for (i = 0; i < MAX_PATHS; i++)
+	for (i = 0; i < MAX_PATHS; i++) {
+		int k;
+
 		if (&paths[i] != dp && paths[i].sh == n && (paths[i].node >= 0 || !i))
 			return false;
+		for (k = 1; k < MAX_XOUT; k++)
+			if (paths[i].xsh[k] == n)
+				return false;
+	}
 	return true;
+}
+
+/*
+ * A further decoder of the node gets a shadow of its own: a free node near the
+ * middle besides the path's, its dvr as source, its dvr opened. Without one
+ * free it shares the path's shadow.
+ */
+static bool xout_up(struct dpath *dp, int k)
+{
+	int kk, n, src = dvr_src_base;
+	struct file *f;
+	long ret;
+
+	if (dp->xdvr[k])
+		return true;
+	for (kk = 0; kk < n_nodes; kk++) {
+		n = n_nodes / 2 + ((kk & 1) ? (kk + 1) / 2 : -(kk / 2));
+		if (n == dp->sh || !shadow_free(dp, n))
+			continue;
+		f = open_dev("demux", n, O_RDWR | O_NONBLOCK);
+		if (!f)
+			continue;
+		ret = dmx_call(f, DMX_SET_SOURCE, &src);
+		filp_close(f, NULL);
+		if (ret && ret != -EBUSY)
+			continue;
+		dp->xdvr[k] = open_dvr(n, &ret);
+		if (dp->xdvr[k]) {
+			dp->xsh[k] = n;
+			say("demux%d: decoder %d runs via demux%d", dp->node, k, n);
+			return true;
+		}
+		if (ret == -EINVAL && n < 64)
+			dvr_refused |= 1ULL << n;
+	}
+	return false;
+}
+
+static void xout_down(struct dpath *dp)
+{
+	int k;
+
+	for (k = 1; k < MAX_XOUT; k++) {
+		if (dp->xdvr[k])
+			filp_close(dp->xdvr[k], NULL);
+		dp->xdvr[k] = NULL;
+		dp->xsh[k] = -1;
+	}
 }
 
 /*
@@ -2315,19 +2459,14 @@ static void feed_resume(int node)
  * hooks, the readers and the other paths need meanwhile. Called with the lock
  * held, from the path's own worker.
  */
-static void feed(struct dpath *dp, const char *b, size_t n)
+static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b, size_t n)
 {
 	size_t done = 0;
 	ssize_t w = 0;
 	int tries = 0;
 
-	if (!decoder_taking(dp)) {
-		st_unfed += n;
-		return;
-	}
-
-	while (done < n && dp->dvr && !kthread_should_stop()) {
-		struct file *out = dp->dvr;
+	while (done < n && *dvr && !kthread_should_stop()) {
+		struct file *out = *dvr;
 
 		/* the Amlogic driver may wait inside the write until the decoder
 		 * makes room - the hooks and readers its owner needs to get there
@@ -2360,14 +2499,38 @@ static void feed(struct dpath *dp, const char *b, size_t n)
 		st_writes++;
 	} else {
 		st_werrs++;
-		st_werr_last = dp->dvr ? (long)w : -EBADF;
+		st_werr_last = *dvr ? (long)w : -EBADF;
 		/* the node was set to a tuner behind our back */
 		if (w == -EOPNOTSUPP) {
-			if (dp->sh >= 0 && foreign_src[dp->sh] < 0)
-				foreign_src[dp->sh] = DMX_SOURCE_FRONT0;
+			if (sh >= 0 && foreign_src[sh] < 0)
+				foreign_src[sh] = DMX_SOURCE_FRONT0;
 			dp->shadow_lost = true;
 		}
 	}
+}
+
+/* the same packets to every decoder of the node */
+static void feed(struct dpath *dp, const char *b, size_t n)
+{
+	int k;
+
+	if (!decoder_taking(dp)) {
+		st_unfed += n;
+		return;
+	}
+	for (k = 1; k < MAX_XOUT; k++) {
+		size_t done, m;
+
+		if (!dp->xdvr[k] || !dp->xbuf)
+			continue;
+		for (done = 0; done < n; done += m) {
+			m = min_t(size_t, n - done, BUFSZ);
+			path_renumber(dp, k, (const u8 *)b + done, dp->xbuf, m);
+			feed_one(dp, &dp->xdvr[k], dp->xsh[k], (const char *)dp->xbuf, m);
+		}
+	}
+	path_renumber(dp, 0, (const u8 *)b, (u8 *)b, n);
+	feed_one(dp, &dp->dvr, dp->sh, b, n);
 }
 
 /*
@@ -3074,6 +3237,10 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 		d->running = !!(p.flags & DMX_IMMEDIATE_START);
 
 		if (d->sh) {
+			struct dpath *pd = path_of(d->node);
+
+			if (pd)
+				p.pid = path_pid(pd, d->shn == pd->sh ? 0 : dec_index(&p), p.pid);
 			*ret = dmx_call(d->sh, DMX_SET_PES_FILTER, &p);
 			st_carried++;
 			if (d->running)
@@ -3927,7 +4094,7 @@ static int show(struct seq_file *m, void *v)
 			   dec[i].running ? "running" : "stopped");
 		dp = path_of(dec[i].node);
 		if (dec[i].sh && dp)
-			seq_printf(m, "  -> shadowed on demux%d", dp->sh);
+			seq_printf(m, "  -> shadowed on demux%d", dec[i].shn);
 		seq_putc(m, '\n');
 	}
 	mutex_unlock(&lock);
@@ -4189,7 +4356,7 @@ static void unhook_ca_nodes(void)
 
 static int __init dmxcsa_init(void)
 {
-	int i, src, ret = -ENOMEM;
+	int i, j, src, ret = -ENOMEM;
 	struct file *f;
 
 	ret = ksym_init();
@@ -4217,12 +4384,15 @@ static int __init dmxcsa_init(void)
 
 		dp->idx = i;
 		dp->node = dp->sh = -1;
+		for (j = 1; j < MAX_XOUT; j++)
+			dp->xsh[j] = -1;
 		dp->tap_size = TAP_BUFFER;
 		/* jiffies start five minutes short of wrapping, which a 32-bit
 		 * long sees as before 0 */
 		dp->retry_jif = jiffies;
 		dp->buf = kmalloc(BUFSZ, GFP_KERNEL);
 		dp->obuf = kmalloc(BUFSZ, GFP_KERNEL);
+		dp->xbuf = kmalloc(BUFSZ, GFP_KERNEL);
 		if (!dp->buf || !dp->obuf)
 			goto fail;
 	}
@@ -4308,6 +4478,7 @@ fail:
 		dmxcsa_buf_free(pbuf);
 	for (i = 0; i < MAX_PATHS; i++) {
 		kfree(paths[i].obuf);
+		kfree(paths[i].xbuf);
 		kfree(paths[i].buf);
 	}
 	vfree(rbuf);
@@ -4343,6 +4514,7 @@ static void __exit dmxcsa_exit(void)
 	dmxcsa_buf_free(pbuf);
 	for (i = 0; i < MAX_PATHS; i++) {
 		kfree(paths[i].obuf);
+		kfree(paths[i].xbuf);
 		kfree(paths[i].buf);
 	}
 	vfree(rbuf);
