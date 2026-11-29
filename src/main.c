@@ -2659,7 +2659,17 @@ static void feed_resume(int node)
  * hooks, the readers and the other paths need meanwhile. Called with the lock
  * held, from the path's own worker.
  */
-static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b, size_t n)
+/*
+ * One thread feeds all decoders of a node, and a dvr whose decoder takes
+ * nothing fills up: waited for, it held the other windows of a mosaic up as
+ * well - a window whose sound decoder took nothing froze, and the window
+ * beside it went black. Only the path's own decoder is waited for; a further
+ * one's dvr that is full loses what does not fit.
+ */
+static u64 st_xdrop;
+
+static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b, size_t n,
+		     bool patient)
 {
 	size_t done = 0;
 	ssize_t w = 0;
@@ -2687,7 +2697,7 @@ static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b,
 			tries = 0;
 			continue;
 		}
-		if ((w == -EAGAIN || w == 0) && ++tries < 500) {
+		if ((w == -EAGAIN || w == 0) && patient && ++tries < 500) {
 			mutex_unlock(&lock);
 			usleep_range(1000, 2000);
 			mutex_lock(&lock);
@@ -2697,6 +2707,8 @@ static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b,
 	}
 	if (done == n) {
 		st_writes++;
+	} else if (!patient && (w == -EAGAIN || w == 0)) {
+		st_xdrop += n - done;
 	} else {
 		st_werrs++;
 		st_werr_last = *dvr ? (long)w : -EBADF;
@@ -2750,7 +2762,7 @@ static void feed(struct dpath *dp, const char *b, size_t n)
 		for (done = 0; done < n; done += m) {
 			m = min_t(size_t, n - done, BUFSZ);
 			path_renumber(dp, k, (const u8 *)b + done, dp->xbuf, m);
-			feed_one(dp, &dp->xdvr[k], dp->xsh[k], (const char *)dp->xbuf, m);
+			feed_one(dp, &dp->xdvr[k], dp->xsh[k], (const char *)dp->xbuf, m, false);
 		}
 	}
 	if (!video_open(0)) {
@@ -2758,7 +2770,7 @@ static void feed(struct dpath *dp, const char *b, size_t n)
 		return;
 	}
 	path_renumber(dp, 0, (const u8 *)b, (u8 *)b, n);
-	feed_one(dp, &dp->dvr, dp->sh, b, n);
+	feed_one(dp, &dp->dvr, dp->sh, b, n, true);
 }
 
 /*
@@ -4722,6 +4734,8 @@ static int show(struct seq_file *m, void *v)
 	if (st_werrs)
 		seq_printf(m, " (last %ld)", st_werr_last);
 	seq_putc(m, '\n');
+	if (st_xdrop)
+		seq_printf(m, "further decoders: %llu KB dropped, their dvr full\n", st_xdrop >> 10);
 	seq_printf(m, "scrambled=%llu descrambled=%llu no_key=%llu table_probes=%llu\n",
 		   st_scrambled, st_descrambled, st_nokey, st_probes);
 	seq_printf(m, "pes starts after descrambling: ok=%llu bad=%llu\n",

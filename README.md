@@ -159,6 +159,10 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   full, and the driver called into the freed decoder. A further decoder's dvr
   now goes with its last filter, and no dvr is fed while its video decoder is
   closed.
+- **Only the path's own decoder is waited for.** One thread feeds all decoders
+  of a node: a window of a mosaic whose decoder took nothing filled its dvr,
+  and waiting for it froze the window beside it as well. A further decoder's
+  dvr that is full loses what does not fit.
 - **Every decoder's dvr gets its pids renumbered.** Some drivers sort what is
   written to a dvr out by pid alone, whatever source the shadow reads: two
   services with the same picture pid in a mosaic showed the same one, broken,
