@@ -5,7 +5,7 @@
 #ifndef DMXCSA_H
 #define DMXCSA_H
 
-#define DMXCSA_VERSION	"2.0-preview2"
+#define DMXCSA_VERSION	"2.0-preview3"
 
 #include <linux/types.h>
 #include <linux/compiler.h>

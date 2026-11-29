@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.0-preview3
+
+- Much lower CPU load: CSA-ALT now takes a fraction of a core, on a HiSilicon
+  box about a fifth of before. On DreamOne/DreamTwo the work runs on the fast
+  cores.
+- PiP and QuadPiP (mosaic): all windows start reliably, also with several
+  CSA-ALT channels from different tuners, a window that does not start no
+  longer leaves the others black, and closing a window no longer crashes the
+  receiver on Vu+.
+- DreamOne/DreamTwo under DreamOS: the picture in picture window is no longer
+  black on CSA-ALT channels.
+- Recording a CSA-ALT channel while watching another no longer makes the sound
+  stutter.
+- Receivers that hand the stream over in blocks (several Broadcom models):
+  smoother start and fewer sound dropouts, also with MPEG audio.
+- Restarting enigma2 or switching between players no longer leaves a CSA-ALT
+  channel without picture on Vu+.
+- More receivers: HiSilicon models on both the old 4.4.35 and the new 4.4.176
+  kernel, GTMedia GT/GTX Combo, kernels up to 7.x.
+
 ## 2.0-preview2
 
 - Late control words cause fewer dropouts: the playback delay adapts at once and
