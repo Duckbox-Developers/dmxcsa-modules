@@ -186,6 +186,10 @@ byte-identical to upstream and can be refreshed without carrying a patch.
 - **A full slot makes room.** A player that never takes its pids back off a
   slot fills it up, and the pids of the service now playing no longer got in:
   its packets went on scrambled. The oldest pid goes instead.
+- **A softcam may bend csa-alt words.** One that checks the csa checksum
+  rewrites bytes 3 and 7 where it does not match; csa-alt words carry none, so
+  they no longer open anything. The status shows when most words pass the
+  check, which by chance only one in 256 does.
 - **A pid alone does not name a service.** A pid is unique only on its
   transponder, and a service kept ready for the fast change keeps its slot. A
   plain csa service that shares a pid with it must stay on the hardware: a

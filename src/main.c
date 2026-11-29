@@ -906,6 +906,25 @@ static long st_werr_last;	/* what the last failed write got back */
 u64 st_scrambled, st_descrambled, st_nokey, st_probes;
 static u64 st_ioctl, st_ioctl_known;
 static u64 st_cw[2], st_cw_zero, st_cw_same;
+static u64 st_cw_halves, st_cw_sum;
+
+/*
+ * A softcam that checks the csa checksum of a word rewrites byte 3 and 7 to
+ * it when they differ. Csa-alt words carry none, so a word bent that way no
+ * longer opens anything - and most halves passing the check shows it.
+ */
+static void cw_sum_count(const u8 *cw)
+{
+	int h;
+
+	for (h = 0; h < 8; h += 4) {
+		if (!(cw[h] | cw[h + 1] | cw[h + 2] | cw[h + 3]))
+			continue;
+		st_cw_halves++;
+		if (((cw[h] + cw[h + 1] + cw[h + 2]) & 0xff) == cw[h + 3])
+			st_cw_sum++;
+	}
+}
 u64 st_pes_ok, st_pes_bad;
 static u64 st_moved, st_back, st_carried, st_stc;
 static u64 st_relinks;
@@ -1248,6 +1267,8 @@ static void ca_seen(int node, unsigned int cmd, unsigned long arg)
 			st_cw_same++;
 			return;
 		}
+		if (ours(s))
+			cw_sum_count(d.cw);
 		fake_word(s, p, d.cw);
 		if (!hold_word(s, p, d.cw))
 			cw_store(s, p, d.cw);
@@ -4631,6 +4652,14 @@ static int show(struct seq_file *m, void *v)
 		   st_pes_ok, st_pes_bad);
 	seq_printf(m, "ca ioctls seen=%llu used=%llu, last on ca%d; cw even=%llu odd=%llu\n",
 		   st_ioctl, st_ioctl_known, last_ca_id, st_cw[0], st_cw[1]);
+	/* by chance about one half in 256 passes; a quarter is the softcam */
+	if (st_cw_halves >= 8) {
+		if (st_cw_sum * 4 >= st_cw_halves)
+			seq_printf(m, "control words: crccws ENABLED - softcam rewrites them (%llu/%llu halves), csa-alt stays scrambled\n",
+				   st_cw_sum, st_cw_halves);
+		else
+			seq_puts(m, "control words: crccws disabled (ok)\n");
+	}
 	seq_printf(m, "decoder filters: moved=%llu back=%llu passed=%llu clock_queries=%llu\n",
 		   st_moved, st_back, st_carried, st_stc);
 	if (relink)
