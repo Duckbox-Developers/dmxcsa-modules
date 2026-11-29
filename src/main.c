@@ -82,6 +82,29 @@
 #define DMX_SET_SOURCE		_IOW('o', 49, int)
 #endif
 
+/* strlcpy() is gone from 6.8 on */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+#define strlcpy(dst, src, n)	strscpy(dst, src, n)
+#endif
+
+/* module attributes are const from 6.14 on */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+#define MODATTR_CONST	const
+#else
+#define MODATTR_CONST
+#endif
+
+/* a reference on a file that may be on its way out: from 6.13 on the count is
+ * a file_ref_t */
+static inline bool file_get_live(struct file *f)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+	return file_ref_get(&f->f_ref);
+#else
+	return atomic_long_inc_not_zero(&f->f_count);
+#endif
+}
+
 /*
  * From 5.7 on kallsyms_lookup_name() is no longer exported. A kprobe placed
  * on it hands over its address, and it is called through that instead.
@@ -472,7 +495,7 @@ static void av_hold(bool video, int id)
 	spin_lock_irqsave(&avlock, flags);
 	/* a file whose last reference is gone is on its way out */
 	if (a->owner && a->playing && !a->frozen &&
-	    atomic_long_inc_not_zero(&a->owner->f_count))
+	    file_get_live(a->owner))
 		f = a->owner;
 	spin_unlock_irqrestore(&avlock, flags);
 	if (!f)
@@ -573,7 +596,7 @@ static void pts_sample(void)
 	if (!a)
 		return;
 	spin_lock_irqsave(&avlock, flags);
-	if (a->owner && a->playing && atomic_long_inc_not_zero(&a->owner->f_count))
+	if (a->owner && a->playing && file_get_live(a->owner))
 		f = a->owner;
 	spin_unlock_irqrestore(&avlock, flags);
 	if (f) {
@@ -2818,7 +2841,7 @@ static u32 active_nodes(void)
 	return m;
 }
 
-static ssize_t active_show(struct module_attribute *a, struct module_kobject *k,
+static ssize_t active_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
 			   char *buf)
 {
 	u32 m = active_nodes();
@@ -4223,7 +4246,7 @@ static struct file *video_user_get(void)
 		if (!av[i].video || av[i].id)
 			continue;
 		spin_lock_irqsave(&avlock, flags);
-		if (av[i].user && atomic_long_inc_not_zero(&av[i].user->f_count))
+		if (av[i].user && file_get_live(av[i].user))
 			f = av[i].user;
 		spin_unlock_irqrestore(&avlock, flags);
 		break;
