@@ -2745,6 +2745,22 @@ static bool video_open(int id)
 	return open;
 }
 
+/*
+ * Where all decoders of a node run on further shadows - the windows of a
+ * mosaic beside one shown from another node - nothing takes from the path's
+ * own dvr. Fed all the same, it filled up, and waiting for it froze every
+ * window of the node. Under the lock.
+ */
+static bool own_dvr_used(const struct dpath *dp)
+{
+	int i;
+
+	for (i = 0; i < MAX_DEC; i++)
+		if (dec[i].f && dec[i].sh && dec[i].node == dp->node && dec[i].shn == dp->sh)
+			return true;
+	return false;
+}
+
 /* the same packets to every decoder of the node */
 static void feed(struct dpath *dp, const char *b, size_t n)
 {
@@ -2765,7 +2781,7 @@ static void feed(struct dpath *dp, const char *b, size_t n)
 			feed_one(dp, &dp->xdvr[k], dp->xsh[k], (const char *)dp->xbuf, m, false);
 		}
 	}
-	if (!video_open(0)) {
+	if (!video_open(0) || !own_dvr_used(dp)) {
 		st_unfed += n;
 		return;
 	}
