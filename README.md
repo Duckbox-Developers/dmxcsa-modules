@@ -183,6 +183,9 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   decoder filter of an ending process is released, all its filters count as
   gone and their paths are taken down before its other files close and the
   driver tears down what it set up.
+- **A full slot makes room.** A player that never takes its pids back off a
+  slot fills it up, and the pids of the service now playing no longer got in:
+  its packets went on scrambled. The oldest pid goes instead.
 - **A pid alone does not name a service.** A pid is unique only on its
   transponder, and a service kept ready for the fast change keeps its slot. A
   plain csa service that shares a pid with it must stay on the hardware: a

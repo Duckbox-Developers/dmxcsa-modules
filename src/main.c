@@ -1179,8 +1179,16 @@ static void ca_seen(int node, unsigned int cmd, unsigned long arg)
 		for (i = 0; i < s->npid; i++)
 			if (s->pid[i] == p.pid)
 				break;
-		if (i == s->npid && s->npid < MAX_PIDS)
+		if (i == s->npid) {
+			/* a player that never takes its pids back fills the
+			 * slot up; the oldest goes so the service now playing
+			 * gets in */
+			if (s->npid == MAX_PIDS) {
+				memmove(s->pid, s->pid + 1, (MAX_PIDS - 1) * sizeof(s->pid[0]));
+				s->npid--;
+			}
 			s->pid[s->npid++] = (u16)p.pid;
+		}
 		spin_unlock_irqrestore(&slotlock, flags);
 		st_ioctl_known++;
 		break;
