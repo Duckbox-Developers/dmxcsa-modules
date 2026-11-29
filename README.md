@@ -136,6 +136,10 @@ byte-identical to upstream and can be refreshed without carrying a patch.
 - **Some drivers take dvr writes only on the last node** (EINVAL on the
   others), the one userspace plays back on first. A node that refuses is
   left; the last one becomes the shadow only where all between refuse.
+- **Some drivers take a tap only as a recording sets its own up**: opened
+  read only, a 1 MB buffer, the filter set on the pat and started apart, the
+  service's pids added to it. Where the usual tap is refused, taps are set up
+  that way from then on.
 - **A pid alone does not name a service.** A pid is unique only on its
   transponder, and a service kept ready for the fast change keeps its slot. A
   plain csa service that shares a pid with it must stay on the hardware: a

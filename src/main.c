@@ -111,6 +111,7 @@ static int ksym_init(void)
 
 #define BUFSZ		(TS_LEN * 348)
 #define TAP_BUFFER	(2 * 1024 * 1024)
+#define TAP_RECORDING	(1024 * 1024)	/* what a recording asks for */
 #define MAX_CA		24
 #define MAX_NODES	32
 #define MAX_DEC		16
@@ -1765,11 +1766,43 @@ static void tap_close(struct dpath *dp)
  * for, and is set up the way a recording sets its own up: one filter, further
  * pids added to it.
  */
+/* the driver takes a tap only the way a recording sets its own up: opened
+ * for reading, its buffer, the filter set on the pat and started on its own,
+ * the service's pids added to it */
+static bool tap_as_recording;
+
+static struct file *tap_open(struct dpath *dp)
+{
+	struct file *f = open_dev("demux", dp->node, tap_as_recording ?
+				  O_RDONLY | O_NONBLOCK : O_RDWR | O_NONBLOCK);
+
+	if (f) {
+		if (tap_as_recording)
+			dp->tap_size = TAP_RECORDING;
+		dmx_call(f, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)dp->tap_size);
+	}
+	return f;
+}
+
+static long tap_filter(struct dpath *dp, struct dmx_pes_filter_params *p)
+{
+	long ret;
+
+	p->flags = tap_as_recording ? 0 : DMX_IMMEDIATE_START;
+	if (tap_as_recording)
+		p->pid = 0;
+	ret = dmx_call(dp->tap, DMX_SET_PES_FILTER, p);
+	if (!ret && tap_as_recording)
+		ret = dmx_call(dp->tap, DMX_START, NULL);
+	return ret;
+}
+
 static void tap_sync(struct dpath *dp)
 {
 	struct dmx_pes_filter_params p;
 	u16 want[MAX_TAP];
 	int n = 0, i, j;
+	long ret;
 	bool same;
 
 	if (!dp || dp->node < 0)
@@ -1799,10 +1832,9 @@ static void tap_sync(struct dpath *dp)
 		return;
 	}
 	if (!dp->tap) {
-		dp->tap = open_dev("demux", dp->node, O_RDWR | O_NONBLOCK);
+		dp->tap = tap_open(dp);
 		if (!dp->tap)
 			return;
-		dmx_call(dp->tap, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)dp->tap_size);
 	}
 
 	memset(&p, 0, sizeof(p));
@@ -1810,14 +1842,33 @@ static void tap_sync(struct dpath *dp)
 	p.input = DMX_IN_FRONTEND;
 	p.output = DMX_OUT_TSDEMUX_TAP;
 	p.pes_type = DMX_PES_OTHER;
-	p.flags = DMX_IMMEDIATE_START;
-	if (dmx_call(dp->tap, DMX_SET_PES_FILTER, &p)) {
-		say("tap on demux%d refused", dp->node);
+	ret = tap_filter(dp, &p);
+	if (ret && !tap_as_recording) {
+		long first = ret;
+
+		tap_as_recording = true;
+		filp_close(dp->tap, NULL);
+		dp->tap = tap_open(dp);
+		ret = dp->tap ? tap_filter(dp, &p) : -ENODEV;
+		if (ret) {
+			tap_as_recording = false;
+			say("tap on demux%d refused (%ld), also as a recording takes it (%ld)",
+			    dp->node, first, ret);
+			tap_close(dp);
+			return;
+		}
+		say("tap on demux%d refused (%ld), taken as a recording takes it", dp->node, first);
+	}
+	if (ret) {
+		say("tap on demux%d refused (%ld)", dp->node, ret);
 		tap_close(dp);
 		return;
 	}
-	for (i = 1; i < n; i++)
-		dmx_call(dp->tap, DMX_ADD_PID, &want[i]);
+	for (i = tap_as_recording ? 0 : 1; i < n; i++) {
+		ret = dmx_call(dp->tap, DMX_ADD_PID, &want[i]);
+		if (ret)
+			say("tap on demux%d: pid %04x refused (%ld)", dp->node, want[i], ret);
+	}
 
 	memcpy(dp->tap_pid, want, sizeof(dp->tap_pid));
 	dp->tap_n = n;
