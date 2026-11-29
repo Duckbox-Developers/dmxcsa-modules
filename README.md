@@ -164,6 +164,11 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   than by a worker of the kernel later. Drivers tie what a file sets up to the
   process it was set up in: on a Vu+, a restart of enigma2 took the pids off a
   tap of ours that was still open.
+- **The pace lead starts at what the first block spans.** Learned only from
+  blocks that came late, the lead started too small after every zap and shrank
+  again on a clean service: the decoder ran dry before the next block, a short
+  stop of picture and sound, a few times after a zap and now and then later on.
+  It now never starts below the stream time the service's first block covers.
 - **A pid let go elsewhere sets the tap up again.** Some drivers keep one pid
   channel per pid and hand it to every filter on it: when somebody else's pes
   filter on a pid of our tap was closed, the pid left the tap too, while the

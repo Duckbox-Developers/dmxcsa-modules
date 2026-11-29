@@ -1889,7 +1889,8 @@ static int st_tap_gap = -1;	/* the longest gap in the last path's first seconds 
 #define PACE_GROW_MS	30	/* by its lateness and this */
 #define PACE_MAX	(TS_LEN * 32768)
 static u64 st_pace_late, st_pace_rebase, st_pace_drop;
-static int st_pace_shift;
+static int st_pace_shift, st_pace_span = -1;
+#define PACE_SPAN_MARGIN_MS	50	/* over what the first block spans */
 
 static void pace_init(struct pbpath *p)
 {
@@ -2881,6 +2882,12 @@ static void tap_watch(struct pbpath *live)
  * pcrs evenly in between. The first pcr is due the learned lead after it came;
  * a block that comes later than due moves the schedule back by its lateness
  * plus PACE_GROW_MS, and the lead learns that.
+ *
+ * The lead never starts below what the first block spans of the stream: the
+ * next block comes about that much later, and with less in hand the decoder ran
+ * dry before it, with a short stop of picture and sound - after every zap, and
+ * again whenever the learned lead had shrunk below it. The span is the
+ * service's own: a slow service fills a block more slowly.
  */
 static bool ts_pcr(const u8 *p, u64 *pcr)
 {
@@ -2888,6 +2895,29 @@ static bool ts_pcr(const u8 *p, u64 *pcr)
 		return false;
 	*pcr = ((u64)p[6] << 25) | (p[7] << 17) | (p[8] << 9) | (p[9] << 1) | (p[10] >> 7);
 	return true;
+}
+
+/* how much of the stream the packets in hand span by their pcrs, in ms */
+static int pace_span_ms(const struct pace *pc)
+{
+	u64 first = 0, last = 0, pcr;
+	bool any = false;
+	size_t n;
+
+	for (n = 0; n + TS_LEN <= pc->len; n += TS_LEN) {
+		const u8 *p = pc->buf + (pc->head + n) % PACE_MAX;
+		int pid = ((p[1] & 0x1f) << 8) | p[2];
+
+		if ((pc->pcrpid >= 0 && pid != pc->pcrpid) || !ts_pcr(p, &pcr))
+			continue;
+		if (!any)
+			first = pcr;
+		last = pcr;
+		any = true;
+	}
+	if (!any)
+		return 0;
+	return min_t(u64, div_u64((last - first) & TS_MASK, 90), PACE_LEAD_MAX);
 }
 
 static void pace_push(struct pace *pc, const u8 *b, size_t m)
@@ -2931,8 +2961,13 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 			if (!pc->based || d < 0 || d > 90 * 1000) {
 				if (pc->based)
 					st_pace_rebase++;
-				if (!pc->based)
-					pc->lead_ms = READ_ONCE(pace_lead_ms);
+				if (!pc->based) {
+					int span = pace_span_ms(pc);
+
+					st_pace_span = span;
+					pc->lead_ms = max(READ_ONCE(pace_lead_ms),
+							  min(span + PACE_SPAN_MARGIN_MS, PACE_LEAD_MAX));
+				}
 				pc->base_pcr = pcr;
 				pc->base_ns = now + (pc->based ? 0 :
 					(u64)pc->lead_ms * NSEC_PER_MSEC);
@@ -4459,9 +4494,9 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, "  decoder start: tap gaps up to %d ms in the first %d s\n",
 			   st_tap_gap, TAP_WATCH_MS / 1000);
 	if (tap_blocky)
-		seq_printf(m, "  paced: lead %d ms, %llu late, moved back %d ms, %llu rebased, %llu dropped\n",
-			   READ_ONCE(pace_lead_ms), st_pace_late, st_pace_shift, st_pace_rebase,
-			   st_pace_drop);
+		seq_printf(m, "  paced: lead %d ms, first block %d ms, %llu late, moved back %d ms, %llu rebased, %llu dropped\n",
+			   READ_ONCE(pace_lead_ms), st_pace_span, st_pace_late, st_pace_shift,
+			   st_pace_rebase, st_pace_drop);
 	seq_printf(m, "  tap: %s%llu overflows, %llu continuity gaps, set up again %llu times\n",
 		   tap_blocky ? "driver hands over in blocks, " : "", st_tap_ovf, st_tap_cc,
 		   st_tap_again);
