@@ -2293,6 +2293,54 @@ static void feed(struct dpath *dp, const char *b, size_t n)
  * a mosaic, or the sound of the selected window where the pictures are fed
  * through taps of their own.
  */
+/* any slot, of ours or the hardware's, that a pid on a node is set in */
+static struct slot *slot_any_pid(int node, u16 pid)
+{
+	int i, j;
+
+	for (i = 0; i < MAX_SLOTS; i++) {
+		if (!slots[i].used || slots[i].node != node)
+			continue;
+		for (j = 0; j < slots[i].npid; j++)
+			if (slots[i].pid[j] == pid)
+				return &slots[i];
+	}
+	return NULL;
+}
+
+/*
+ * Whether a decoder filter carries a service of ours. Its pid in one of our
+ * slots is not enough: a pid is unique only on its transponder, and a slot
+ * stays while its service runs on elsewhere (fast channel change). Where
+ * another filter of the same decoder - the sound beside the picture - sits in
+ * a different slot, that one is the decoder's service and ours belongs to
+ * another.
+ */
+static bool pid_ours(int node, u16 pid, int pes_type)
+{
+	struct slot *s = slot_for_pid(node, pid);
+	int i;
+
+	if (!s || pes_type >= 20)
+		return s != NULL;
+	for (i = 0; i < MAX_DEC; i++) {
+		struct slot *t;
+
+		if (!dec[i].f || dec[i].node != node || dec[i].par.pid == pid ||
+		    dec[i].par.pes_type >= 20 || dec[i].par.pes_type / 5 != pes_type / 5)
+			continue;
+		t = slot_any_pid(node, dec[i].par.pid);
+		if (t && t != s)
+			return false;
+	}
+	return true;
+}
+
+static bool dec_ours(const struct decf *d)
+{
+	return pid_ours(d->node, d->par.pid, d->par.pes_type);
+}
+
 static bool node_wanted(int node)
 {
 	int i;
@@ -2300,8 +2348,7 @@ static bool node_wanted(int node)
 	if (!enabled || node < 0)
 		return false;
 	for (i = 0; i < MAX_DEC; i++)
-		if (dec[i].f && dec[i].node == node &&
-		    slot_for_pid(node, dec[i].par.pid))
+		if (dec[i].f && dec[i].node == node && dec_ours(&dec[i]))
 			return true;
 	return false;
 }
@@ -2613,6 +2660,7 @@ static int worker_fn(void *arg)
 			dp->shadow_lost = false;
 			dp->stale = false;
 			path_down(dp);
+			fcc_kick();
 			if (want >= 0)
 				path_up(dp, want, NULL);
 		}
@@ -2945,7 +2993,7 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 				feed_resume(d->node);
 		} else if (enabled && d->node >= 0 &&
 			   ((dp = path_of(d->node)) ||
-			    (slot_for_pid(d->node, p.pid) && (dp = path_spare())))) {
+			    (dec_ours(d) && (dp = path_spare())))) {
 			if (dp->node < 0)
 				path_up(dp, d->node, d);
 			else
@@ -3303,7 +3351,7 @@ static int fcc_node(const struct fccdev *c)
 		if (is_shadow(n) || foreign_src[n] != c->fe)
 			continue;
 		spin_lock_irqsave(&slotlock, flags);
-		alt = slot_for_pid(n, c->vpid) != NULL;
+		alt = pid_ours(n, c->vpid, DMX_PES_VIDEO0);
 		spin_unlock_irqrestore(&slotlock, flags);
 		if (alt)
 			return n;
@@ -3556,8 +3604,19 @@ static void fcc_work_fn(struct work_struct *w)
 	mutex_lock(&fcc_mtx);
 	for (i = 0; i < MAX_FCC; i++) {
 		c = &fcc[i];
-		if (!c->f || c->taken)
+		if (!c->f)
 			continue;
+		if (c->taken) {
+			if (fcc_node(c) == c->node)
+				continue;
+			fcc_give(c);
+			c->given_up = true;
+			if (!fcc_orig(c->f, FCC_DECODER_START, 0))
+				c->driving = true;
+			say("tuner %d pid %04x: not ours, picture given back to the fast channel change",
+			    c->fe, c->vpid);
+			continue;
+		}
 		vf = NULL;
 		if (c->pending) {
 			vf = fcc_take(c, false);

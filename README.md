@@ -130,6 +130,11 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   service the module does not pass the hand-over on and starts the picture
   through a filter on the service's node instead; free and plain csa services
   keep the fast change.
+- **A pid alone does not name a service.** A pid is unique only on its
+  transponder, and a service kept ready for the fast change keeps its slot. A
+  plain csa service that shares a pid with it must stay on the hardware: a
+  decoder counts as ours only where its other filters, the sound beside the
+  picture, are in the same slot.
 - **Some drivers hand the tap over in blocks.** A second of the stream at once
   and then nothing starves the small buffers of the sound decoder. Behind such
   a tap the decoder's stream goes on paced by its pcr, the packets between two
