@@ -2604,13 +2604,27 @@ static bool node_wanted(int node)
 }
 
 /* a node that wants a path and has none yet, -1 if there is none */
+/*
+ * A decoder's path is set up only once its service has a word, as a software
+ * descrambler in userspace hands a decoder over only then: until then the
+ * decoder has nothing to show anyway, and the windows of a mosaic, all started
+ * at once, come up one after another - set up back to back, the Broadcom
+ * driver of a four-window mosaic hung.
+ */
+static bool dec_keyed(const struct decf *d)
+{
+	struct slot *s = slot_for_pid(d->node, d->par.pid);
+
+	return s && (s->have_cw[0] || s->have_cw[1]);
+}
+
 static int node_unserved(void)
 {
 	int i;
 
 	for (i = 0; i < MAX_DEC; i++)
 		if (dec[i].f && dec[i].node >= 0 && !path_of(dec[i].node) &&
-		    node_wanted(dec[i].node))
+		    dec_keyed(&dec[i]) && node_wanted(dec[i].node))
 			return dec[i].node;
 	return -1;
 }
@@ -3247,7 +3261,7 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 				feed_resume(d->node);
 		} else if (enabled && d->node >= 0 &&
 			   ((dp = path_of(d->node)) ||
-			    (dec_ours(d) && (dp = path_spare())))) {
+			    (dec_ours(d) && dec_keyed(d) && (dp = path_spare())))) {
 			if (dp->node < 0)
 				path_up(dp, d->node, d);
 			else

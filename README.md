@@ -154,6 +154,10 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   in both windows, and a picture in picture of the same service got every
   packet twice. Each decoder's dvr gets the pids in a range of its own, and
   its filters on the shadow ask for those.
+- **A path is set up once its service has a word.** A software descrambler in
+  userspace hands a decoder over only then. Set up at once, the four windows of
+  a mosaic came up back to back, and the Broadcom driver hung; waiting for each
+  window's word staggers them on its own.
 - **A pid alone does not name a service.** A pid is unique only on its
   transponder, and a service kept ready for the fast change keeps its slot. A
   plain csa service that shares a pid with it must stay on the hardware: a
