@@ -130,6 +130,12 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   service the module does not pass the hand-over on and starts the picture
   through a filter on the service's node instead; free and plain csa services
   keep the fast change.
+- **Some drivers refuse O_NONBLOCK when the dvr is opened** (EINVAL);
+  userspace opens it without. There it is set after the open, as fcntl()
+  does, so the worker still never waits inside the decoder.
+- **Some drivers take dvr writes only on the last node** (EINVAL on the
+  others), the one userspace plays back on first. A node that refuses is
+  left; the last one becomes the shadow only where all between refuse.
 - **A pid alone does not name a service.** A pid is unique only on its
   transponder, and a service kept ready for the fast change keeps its slot. A
   plain csa service that shares a pid with it must stay on the hardware: a

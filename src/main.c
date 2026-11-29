@@ -722,6 +722,7 @@ struct dvbcsa_bs_pkt_buf *dmxcsa_buf_alloc(void);
 void dmxcsa_buf_free(struct dvbcsa_bs_pkt_buf *b);
 
 static struct file *open_dev(const char *kind, int nr, int flags);
+static struct file *open_dvr(int nr, long *err);
 static int node_minor(struct dvb_device *d, const char *kind);
 
 void say(const char *fmt, ...)
@@ -2043,12 +2044,35 @@ static void path_down(struct dpath *dp)
 }
 
 /* a node this path may take as its shadow */
+/*
+ * Nodes whose dvr the driver takes no writes on (EINVAL on open): some take
+ * them only on the last node, the one userspace plays back on first. That one
+ * is a shadow only where every node between refuses.
+ */
+static u64 dvr_refused;
+
+static bool dvr_ok(int n)
+{
+	return n >= 64 || !(dvr_refused & (1ULL << n));
+}
+
+static bool dvr_only_last(void)
+{
+	int n;
+
+	for (n = 1; n < n_nodes - 1; n++)
+		if (dvr_ok(n))
+			return false;
+	return true;
+}
+
 static bool shadow_free(const struct dpath *dp, int n)
 {
 	int i;
 
-	if (n < 1 || n > n_nodes - 2 || n >= MAX_NODES || dmx_minor[n] < 0 ||
-	    node_in_use(n))
+	if (n < 1 || n >= MAX_NODES || dmx_minor[n] < 0 || node_in_use(n) || !dvr_ok(n))
+		return false;
+	if (n > n_nodes - 2 && !(n == n_nodes - 1 && dvr_only_last()))
 		return false;
 	for (i = 0; i < MAX_PATHS; i++)
 		if (&paths[i] != dp && paths[i].sh == n && (paths[i].node >= 0 || !i))
@@ -2115,16 +2139,23 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 	struct pbpath *live;
 	struct file *stc;
 	bool paced;
+	long err;
 	int i, r;
 
 	if (time_before(jiffies, dp->retry_jif))
 		return;
-	shadow_pick(dp);
-	if (!shadow_source(dp)) {
-		dp->retry_jif = jiffies + HZ;
-		return;
+	for (;;) {
+		shadow_pick(dp);
+		if (!shadow_source(dp)) {
+			dp->retry_jif = jiffies + HZ;
+			return;
+		}
+		dp->dvr = open_dvr(dp->sh, &err);
+		if (dp->dvr || err != -EINVAL || dp->sh >= 64 || (shadow_fixed && !dp->idx))
+			break;
+		dvr_refused |= 1ULL << dp->sh;
+		say("demux%d: the driver takes no writes on its dvr, the shadow moves", dp->sh);
 	}
-	dp->dvr = open_dev("dvr", dp->sh, O_WRONLY | O_NONBLOCK);
 	if (!dp->dvr) {
 		dp->retry_jif = jiffies + HZ;
 		return;
@@ -3935,6 +3966,38 @@ static struct file *open_dev(const char *kind, int nr, int flags)
 		say("open %s failed (%ld)", name, PTR_ERR(f));
 		return NULL;
 	}
+	return f;
+}
+
+/*
+ * The dvr is written without waiting: the worker must never sit in a decoder
+ * that takes nothing. Some drivers refuse O_NONBLOCK when the dvr is opened
+ * (EINVAL), as userspace opens it without; there it is set afterwards, the
+ * way fcntl() sets it, and the driver sees it on each write.
+ */
+static struct file *open_dvr(int nr, long *err)
+{
+	char name[64];
+	struct file *f;
+
+	snprintf(name, sizeof(name), "/dev/dvb/adapter%d/dvr%d", adapter, nr);
+	f = filp_open(name, O_WRONLY | O_NONBLOCK, 0);
+	if (IS_ERR(f) && PTR_ERR(f) == -EINVAL) {
+		f = filp_open(name, O_WRONLY, 0);
+		if (!IS_ERR(f)) {
+			spin_lock(&f->f_lock);
+			f->f_flags |= O_NONBLOCK;
+			spin_unlock(&f->f_lock);
+			say("%s opened without O_NONBLOCK, which the driver refuses; set afterwards",
+			    name);
+		}
+	}
+	if (IS_ERR(f)) {
+		*err = PTR_ERR(f);
+		say("open %s failed (%ld)", name, *err);
+		return NULL;
+	}
+	*err = 0;
 	return f;
 }
 
