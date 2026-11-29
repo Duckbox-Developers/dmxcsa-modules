@@ -158,6 +158,16 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   userspace hands a decoder over only then. Set up at once, the four windows of
   a mosaic came up back to back, and the Broadcom driver hung; waiting for each
   window's word staggers them on its own.
+- **Our own files only ever in kernel threads.** The tap, the shadows and
+  their dvrs are opened, set up and closed by threads of the module, never in
+  the call of the process that brought them about, and closed at once rather
+  than by a worker of the kernel later. Drivers tie what a file sets up to the
+  process it was set up in: on a Vu+, a restart of enigma2 took the pids off a
+  tap of ours that was still open.
+- **A process that ends takes its paths with it first.** When the first
+  decoder filter of an ending process is released, all its filters count as
+  gone and their paths are taken down before its other files close and the
+  driver tears down what it set up.
 - **A pid alone does not name a service.** A pid is unique only on its
   transponder, and a service kept ready for the fast change keeps its slot. A
   plain csa service that shares a pid with it must stay on the hardware: a

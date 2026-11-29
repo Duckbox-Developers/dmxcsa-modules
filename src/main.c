@@ -42,6 +42,7 @@
 #include <linux/spinlock.h>
 #include <linux/kthread.h>
 #include <linux/workqueue.h>
+#include <linux/completion.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/sysfs.h>
@@ -611,6 +612,101 @@ static void pts_sample(void)
 
 /* ------------------------------------------------------------ data path */
 
+/*
+ * Our own files - the tap, the shadows, their dvrs - are opened, set up and
+ * closed in kernel threads only, never in the call of whoever brought them
+ * about. Drivers tie what is set up through a file to the process it was set
+ * up in and tear it down when that process ends: a restart of userspace took
+ * the pids off a tap of ours that was still open. A call from userspace that
+ * has to touch them hands the work to own_task and waits for it; the caller
+ * may hold the lock, so nothing handed over ever takes it.
+ */
+struct own_job {
+	void (*fn)(void *);
+	void *arg;
+	struct completion done;
+	struct list_head l;
+};
+
+static LIST_HEAD(own_jobs);
+static DEFINE_SPINLOCK(own_qlock);
+static DECLARE_WAIT_QUEUE_HEAD(own_wq);
+static struct task_struct *own_task;
+
+static void own_run(void (*fn)(void *), void *arg)
+{
+	struct own_job j;
+
+	if ((current->flags & PF_KTHREAD) || !own_task) {
+		fn(arg);
+		return;
+	}
+	j.fn = fn;
+	j.arg = arg;
+	init_completion(&j.done);
+	spin_lock(&own_qlock);
+	list_add_tail(&j.l, &own_jobs);
+	spin_unlock(&own_qlock);
+	wake_up(&own_wq);
+	wait_for_completion(&j.done);
+}
+
+static struct own_job *own_next(void)
+{
+	struct own_job *j = NULL;
+
+	spin_lock(&own_qlock);
+	if (!list_empty(&own_jobs)) {
+		j = list_first_entry(&own_jobs, struct own_job, l);
+		list_del(&j->l);
+	}
+	spin_unlock(&own_qlock);
+	return j;
+}
+
+static int own_fn(void *unused)
+{
+	struct own_job *j;
+
+#ifndef HAVE_SET_FS
+	kthread_use_mm(umm);
+#endif
+	while (!kthread_should_stop()) {
+		wait_event_interruptible(own_wq, !list_empty(&own_jobs) || kthread_should_stop());
+		while ((j = own_next())) {
+			j->fn(j->arg);
+			complete(&j->done);
+		}
+	}
+	while ((j = own_next())) {
+		j->fn(j->arg);
+		complete(&j->done);
+	}
+#ifndef HAVE_SET_FS
+	kthread_unuse_mm(umm);
+#endif
+	return 0;
+}
+
+/*
+ * A file a kernel thread closes is released later, by a worker of the kernel:
+ * a tap of ours lingered on, a dvr let its demux go back to the tuner after
+ * the next one was open. Ours are released at once. None of them is a decoder
+ * filter, so the release never waits for the lock.
+ */
+static void (*fput_sync)(struct file *);
+
+static void own_close(struct file *f)
+{
+	if (fput_sync && (current->flags & PF_KTHREAD)) {
+		get_file(f);
+		filp_close(f, NULL);
+		fput_sync(f);
+	} else {
+		filp_close(f, NULL);
+	}
+}
+
 /* a decoder filter somebody set up on a demux node */
 struct decf {
 	struct file *f;		/* theirs - listed only between its first
@@ -621,6 +717,8 @@ struct decf {
 	bool back;		/* on its way back to its own node */
 	struct file *sh;	/* our stand-in on the shadow node, or NULL */
 	int shn;		/* that shadow node */
+	pid_t tgid;		/* the process that set it up */
+	bool gone;		/* that process is ending, see owner_leaving() */
 };
 
 static struct decf dec[MAX_DEC];
@@ -1209,7 +1307,7 @@ static void relink_node(int node)
 		korig(h, f, CA_SET_PID_, &on[i]);
 		korig(h, f, CA_SET_PID_, &off);
 	}
-	filp_close(f, NULL);
+	own_close(f);
 	st_relinks += n;
 	if (debug >= 3)
 		say("ca%d: %d pids relinked", node, n);
@@ -1839,7 +1937,7 @@ static void tap_close(struct dpath *dp)
 	if (!dp->tap)
 		return;
 	dmx_call(dp->tap, DMX_STOP, NULL);
-	filp_close(dp->tap, NULL);
+	own_close(dp->tap);
 	dp->tap = NULL;
 	dp->tap_n = 0;
 }
@@ -1930,7 +2028,7 @@ static void tap_sync(struct dpath *dp)
 		long first = ret;
 
 		tap_as_recording = true;
-		filp_close(dp->tap, NULL);
+		own_close(dp->tap);
 		dp->tap = tap_open(dp);
 		ret = dp->tap ? tap_filter(dp, &p) : -ENODEV;
 		if (ret) {
@@ -1989,7 +2087,7 @@ static bool shadow_on(struct dpath *dp, struct decf *d)
 	p.pid = path_pid(dp, n == dp->sh ? 0 : k, p.pid);
 	if (dmx_call(sh, DMX_SET_PES_FILTER, &p)) {
 		say("pid %04x cannot be started on demux%d", p.pid, n);
-		filp_close(sh, NULL);
+		own_close(sh);
 		return false;
 	}
 	d->sh = sh;
@@ -2003,7 +2101,7 @@ static void shadow_off(struct decf *d)
 	if (!d->sh)
 		return;
 	dmx_call(d->sh, DMX_STOP, NULL);
-	filp_close(d->sh, NULL);
+	own_close(d->sh);
 	d->sh = NULL;
 }
 
@@ -2109,7 +2207,7 @@ static void decoders_stop(int node, struct decf *fresh)
 		int type = dec[i].par.pes_type, kind = type % 5, id = type / 5;
 
 		if (dec[i].f && dec[i].node == node && &dec[i] != fresh &&
-		    kind <= 1 && id <= 3)
+		    !dec[i].gone && kind <= 1 && id <= 3)
 			av_hold(kind == 1, id);
 	}
 }
@@ -2129,6 +2227,8 @@ static bool node_has_pids(int node)
 	return has;
 }
 
+static DECLARE_WAIT_QUEUE_HEAD(paths_wq);	/* a path went down */
+
 static void path_down(struct dpath *dp)
 {
 	struct file *stc;
@@ -2143,7 +2243,7 @@ static void path_down(struct dpath *dp)
 	dp->stc = NULL;
 	spin_unlock(&stclock);
 	if (stc)
-		filp_close(stc, NULL);
+		own_close(stc);
 
 	/* its pids are gone: the service is being left and its owner stops the
 	 * decoders itself. Started again here they would only take that stop
@@ -2165,14 +2265,15 @@ static void path_down(struct dpath *dp)
 			if (dec[i].f && dec[i].back && dec[i].node == node &&
 			    rank(&dec[i].par) == r) {
 				dec[i].back = false;
-				restore(&dec[i]);
+				if (!dec[i].gone)
+					restore(&dec[i]);
 			}
 	if (staying)
 		av_release_held();
 
 	tap_close(dp);
 	if (dp->dvr) {
-		filp_close(dp->dvr, NULL);
+		own_close(dp->dvr);
 		dp->dvr = NULL;
 	}
 	xout_down(dp);
@@ -2182,6 +2283,7 @@ static void path_down(struct dpath *dp)
 	WRITE_ONCE(dp->stc_shift_ms, 0);
 	say("demux%d: decoder back on its own node", node);
 	WRITE_ONCE(dp->node, -1);
+	wake_up(&paths_wq);
 }
 
 /* a node this path may take as its shadow */
@@ -2248,7 +2350,7 @@ static bool xout_up(struct dpath *dp, int k)
 		if (!f)
 			continue;
 		ret = dmx_call(f, DMX_SET_SOURCE, &src);
-		filp_close(f, NULL);
+		own_close(f);
 		if (ret && ret != -EBUSY)
 			continue;
 		dp->xdvr[k] = open_dvr(n, &ret);
@@ -2269,7 +2371,7 @@ static void xout_down(struct dpath *dp)
 
 	for (k = 1; k < MAX_XOUT; k++) {
 		if (dp->xdvr[k])
-			filp_close(dp->xdvr[k], NULL);
+			own_close(dp->xdvr[k]);
 		dp->xdvr[k] = NULL;
 		dp->xsh[k] = -1;
 	}
@@ -2309,7 +2411,7 @@ static bool shadow_source(struct dpath *dp)
 
 	if (f) {
 		ret = dmx_call(f, DMX_SET_SOURCE, &src);
-		filp_close(f, NULL);
+		own_close(f);
 	}
 	/* EBUSY: it is the dvr already */
 	return !ret || ret == -EBUSY;
@@ -2374,12 +2476,12 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 	for (r = 0; r < N_RANKS; r++)
 		for (i = 0; i < MAX_DEC; i++)
 			if (dec[i].f && dec[i].node == node && dec[i].running &&
-			    &dec[i] != fresh &&
+			    &dec[i] != fresh && !dec[i].gone &&
 			    rank(&dec[i].par) == r)
 				dmx_call(dec[i].f, DMX_STOP, NULL);
 	for (r = 0; r < N_RANKS; r++)
 		for (i = 0; i < MAX_DEC; i++)
-			if (dec[i].f && dec[i].node == node &&
+			if (dec[i].f && dec[i].node == node && !dec[i].gone &&
 			    rank(&dec[i].par) == r && !shadow_on(dp, &dec[i]) &&
 			    &dec[i] != fresh)
 				restore(&dec[i]);
@@ -2588,7 +2690,7 @@ static bool pid_ours(int node, u16 pid, int pes_type)
 
 static bool dec_ours(const struct decf *d)
 {
-	return pid_ours(d->node, d->par.pid, d->par.pes_type);
+	return !d->gone && pid_ours(d->node, d->par.pid, d->par.pes_type);
 }
 
 static bool node_wanted(int node)
@@ -2915,10 +3017,11 @@ static int worker_fn(void *arg)
 			} else if (dp->stale) {
 				say("demux%d: a word opens again after a dark period, the decoder starts over",
 				    node);
-				/* files this thread closes go later, through the
-				 * delayed fput: the old dvr's release would hang its
-				 * demux back on the tuner after the new one is open,
-				 * and some drivers then refuse every write */
+				/* where the kernel has no __fput_sync, files this
+				 * thread closes go later, through the delayed fput: the
+				 * old dvr's release would hang its demux back on the
+				 * tuner after the new one is open, and some drivers then
+				 * refuse every write */
 				dp->retry_jif = jiffies + HZ / 5;
 			}
 			dp->shadow_lost = false;
@@ -3188,6 +3291,90 @@ static ssize_t dmx_read_hook(struct file *f, char __user *ubuf, size_t len,
 /* ----------------------------------------------------------- demux hook */
 
 /*
+ * A process that ends closes its files one after the other, and some drivers
+ * tear down what it set up as it goes - also what our files of its service
+ * still use. So when the first decoder filter of an ending process goes, all
+ * of its filters count as gone, and every path that served them is taken down
+ * by its own thread before the call returns. Returns the paths that are to
+ * go. Under the lock.
+ */
+static unsigned int owner_leaving(pid_t tgid)
+{
+	unsigned int going = 0;
+	int i;
+
+	for (i = 0; i < MAX_DEC; i++)
+		if (dec[i].f && dec[i].tgid == tgid)
+			dec[i].gone = true;
+	for (i = 0; i < MAX_PATHS; i++)
+		if (paths[i].node >= 0 && !node_wanted(paths[i].node)) {
+			going |= 1U << i;
+			if (worker[i])
+				wake_up_process(worker[i]);
+		}
+	return going;
+}
+
+static bool paths_down(unsigned int going)
+{
+	int i;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		if ((going & (1U << i)) && READ_ONCE(paths[i].node) >= 0)
+			return false;
+	return true;
+}
+
+/* what a userspace call does to our files, in own_task, see own_run() */
+enum { JOB_OFF, JOB_SET, JOB_MOVE, JOB_CMD, JOB_RELINK };
+
+struct dec_job {
+	int kind;
+	struct decf *d;
+	struct dpath *dp;
+	struct dmx_pes_filter_params p;
+	unsigned int cmd;
+	int node;
+	long ret;
+};
+
+static void dec_job_fn(void *arg)
+{
+	struct dec_job *j = arg;
+	struct decf *d = j->d;
+	struct dpath *pd;
+
+	switch (j->kind) {
+	case JOB_OFF:		/* off the shadow, the file put to another use or released */
+		shadow_off(d);
+		memset(d, 0, sizeof(*d));
+		tap_sync(path_of(j->node));
+		break;
+	case JOB_SET:		/* the owner sets a moved filter anew */
+		pd = path_of(d->node);
+		if (pd)
+			j->p.pid = path_pid(pd, d->shn == pd->sh ? 0 : dec_index(&j->p), j->p.pid);
+		j->ret = dmx_call(d->sh, DMX_SET_PES_FILTER, &j->p);
+		tap_sync(path_of(d->node));
+		break;
+	case JOB_MOVE:		/* a filter of ours, moved now */
+		if (j->dp->node < 0)
+			path_up(j->dp, d->node, d);
+		else
+			shadow_on(j->dp, d);
+		tap_sync(path_of(d->node));
+		break;
+	case JOB_CMD:
+		j->ret = dmx_call(d->sh, j->cmd, NULL);
+		break;
+	case JOB_RELINK:
+		relink_node(j->node);
+		break;
+	}
+}
+
+
+/*
  * All demux nodes share one file_operations, so there is one hook for all of
  * them and the node is told by its minor.
  *
@@ -3199,9 +3386,10 @@ static ssize_t dmx_read_hook(struct file *f, char __user *ubuf, size_t len,
 static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long *ret)
 {
 	struct dmx_pes_filter_params p;
+	struct dec_job job;
 	struct dpath *dp;
 	struct decf *d;
-	int i, node;
+	int i;
 
 	if (cmd == DMX_SET_PES_FILTER) {
 		if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
@@ -3227,10 +3415,10 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 		if (p.output != DMX_OUT_DECODER) {
 			/* the file is put to another use */
 			if (d) {
-				node = d->node;
-				shadow_off(d);
-				memset(d, 0, sizeof(*d));
-				tap_sync(path_of(node));
+				job.kind = JOB_OFF;
+				job.d = d;
+				job.node = d->node;
+				own_run(dec_job_fn, &job);
 			}
 			*ret = dmx_orig(f, cmd, arg);
 			break;
@@ -3246,26 +3434,27 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 			memset(d, 0, sizeof(*d));
 			d->f = f;
 			d->node = node_of(f);
+			d->tgid = task_tgid_nr(current);
 		}
 		d->par = p;
 		d->running = !!(p.flags & DMX_IMMEDIATE_START);
 
 		if (d->sh) {
-			struct dpath *pd = path_of(d->node);
-
-			if (pd)
-				p.pid = path_pid(pd, d->shn == pd->sh ? 0 : dec_index(&p), p.pid);
-			*ret = dmx_call(d->sh, DMX_SET_PES_FILTER, &p);
+			job.kind = JOB_SET;
+			job.d = d;
+			job.p = p;
+			own_run(dec_job_fn, &job);
+			*ret = job.ret;
 			st_carried++;
 			if (d->running)
 				feed_resume(d->node);
 		} else if (enabled && d->node >= 0 &&
 			   ((dp = path_of(d->node)) ||
 			    (dec_ours(d) && dec_keyed(d) && (dp = path_spare())))) {
-			if (dp->node < 0)
-				path_up(dp, d->node, d);
-			else
-				shadow_on(dp, d);
+			job.kind = JOB_MOVE;
+			job.d = d;
+			job.dp = dp;
+			own_run(dec_job_fn, &job);
 			if (d->sh)
 				*ret = 0;	/* never started on its own node at all */
 			else
@@ -3273,7 +3462,6 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 		} else {
 			*ret = dmx_orig(f, cmd, arg);
 		}
-		tap_sync(path_of(d->node));
 		break;
 
 	case DMX_START:
@@ -3284,7 +3472,11 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 		}
 		d->running = cmd == DMX_START;
 		if (d->sh) {
-			*ret = dmx_call(d->sh, cmd, NULL);
+			job.kind = JOB_CMD;
+			job.d = d;
+			job.cmd = cmd;
+			own_run(dec_job_fn, &job);
+			*ret = job.ret;
 			st_carried++;
 		} else {
 			*ret = dmx_orig(f, cmd, arg);
@@ -3359,8 +3551,11 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 	if (!done)
 		ret = dmx_orig(f, cmd, arg);
 	if (relink && !ret && (cmd == DMX_SET_PES_FILTER || cmd == DMX_START ||
-			       cmd == DMX_ADD_PID))
-		relink_node(node_of(f));
+			       cmd == DMX_ADD_PID)) {
+		struct dec_job job = { .kind = JOB_RELINK, .node = node_of(f) };
+
+		own_run(dec_job_fn, &job);
+	}
 	atomic_dec(&dmx_inflight);
 	return ret;
 }
@@ -3376,17 +3571,21 @@ static int dmx_release_hook(struct inode *ino, struct file *f)
 	user_drop(f);
 	rdr_track(f, false);
 	if (dec_find(f)) {
+		unsigned int going = 0;
+
 		feed_hold(dec_find(f));
 		mutex_lock(&lock);
 		d = dec_find(f);
 		if (d) {
-			int node = d->node;
+			struct dec_job job = { .kind = JOB_OFF, .d = d, .node = d->node };
 
-			shadow_off(d);
-			memset(d, 0, sizeof(*d));
-			tap_sync(path_of(node));
+			if ((current->flags & PF_EXITING) && !d->gone)
+				going = owner_leaving(d->tgid);
+			own_run(dec_job_fn, &job);
 		}
 		mutex_unlock(&lock);
+		if (going && !wait_event_timeout(paths_wq, paths_down(going), HZ))
+			say("the paths of an ending process were not down within a second");
 	}
 	ret = dmx_release_orig(ino, f);
 	atomic_dec(&dmx_inflight);
@@ -3683,7 +3882,7 @@ static struct file *fcc_take(struct fccdev *c, bool driving)
 	if (kcall(dmx_ioctl_hook, flt, DMX_SET_PES_FILTER, &p) ||
 	    kcall(dmx_ioctl_hook, flt, DMX_START, NULL)) {
 		say("demux%d: picture pid %04x cannot be started", node, c->vpid);
-		filp_close(flt, NULL);
+		own_close(flt);
 		if (driving)
 			fcc_orig(c->f, FCC_DECODER_START, 0);
 		fput(vf);
@@ -3722,6 +3921,51 @@ static void fcc_play(struct fccdev *c, struct file *vf)
 	fput(vf);
 }
 
+/*
+ * The picture filter is ours, closed in a kernel thread like our other files.
+ * It is listed as a decoder filter, so its release takes the lock, which a
+ * caller waiting in own_run() may hold: where userspace drops it, a worker of
+ * the kernel closes it instead.
+ */
+struct flt_close {
+	struct work_struct w;
+	struct file *flt;
+};
+
+static void flt_close_now(struct file *flt)
+{
+	kcall(dmx_ioctl_hook, flt, DMX_STOP, NULL);
+	own_close(flt);
+}
+
+static void flt_close_fn(struct work_struct *w)
+{
+	struct flt_close *fc = container_of(w, struct flt_close, w);
+
+#ifndef HAVE_SET_FS
+	kthread_use_mm(umm);
+#endif
+	flt_close_now(fc->flt);
+#ifndef HAVE_SET_FS
+	kthread_unuse_mm(umm);
+#endif
+}
+
+static void flt_close(struct file *flt)
+{
+	struct flt_close fc;
+
+	if (current->flags & PF_KTHREAD) {
+		flt_close_now(flt);
+		return;
+	}
+	fc.flt = flt;
+	INIT_WORK_ONSTACK(&fc.w, flt_close_fn);
+	queue_work(system_long_wq, &fc.w);
+	flush_work(&fc.w);
+	destroy_work_on_stack(&fc.w);
+}
+
 /* stop what fcc_take started; the device keeps its own picture ready */
 static void fcc_give(struct fccdev *c)
 {
@@ -3734,8 +3978,7 @@ static void fcc_give(struct fccdev *c)
 		av_ioctl_hook(vf, VIDEO_STOP, 1);
 		fput(vf);
 	}
-	kcall(dmx_ioctl_hook, c->flt, DMX_STOP, NULL);
-	filp_close(c->flt, NULL);
+	flt_close(c->flt);
 	c->flt = NULL;
 	c->taken = false;
 }
@@ -4389,6 +4632,10 @@ static int __init dmxcsa_init(void)
 		if (kallsyms_lookup_name(FCC_IOCTL_SYM))
 			rebind |= REBIND_STARTSEQ;
 	}
+	fput_sync = (void *)kallsyms_lookup_name("__fput_sync");
+	own_task = kthread_run(own_fn, NULL, "dmxcsa-own");
+	if (IS_ERR(own_task))
+		own_task = NULL;
 	read_dvr_src_base();
 	src = dvr_src_base;
 	if (dvr_src_base != DMX_SOURCE_DVR0)
@@ -4488,6 +4735,8 @@ static int __init dmxcsa_init(void)
 	return 0;
 
 fail:
+	if (own_task)
+		kthread_stop(own_task);
 	if (pbuf)
 		dmxcsa_buf_free(pbuf);
 	for (i = 0; i < MAX_PATHS; i++) {
@@ -4518,6 +4767,8 @@ static void __exit dmxcsa_exit(void)
 			kthread_stop(worker[i]);	/* takes its path down */
 	unhook_av_nodes();
 	unhook_dmx();
+	if (own_task)
+		kthread_stop(own_task);
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 	remove_proc_entry("dmxcsa", NULL);
 
