@@ -153,6 +153,12 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   picture of the same service, the windows of a mosaic), fed the same packets
   through a dvr of its own. All shadows read the playback source userspace
   plays back from too, as a software descrambler in userspace has it.
+- **A dvr is fed only while its decoder is open.** The Vu+ driver asks the
+  video decoder it last saw on a node whenever a dvr write finds no room, also
+  after userspace closed it: a window of a mosaic closed, its dvr fed on until
+  full, and the driver called into the freed decoder. A further decoder's dvr
+  now goes with its last filter, and no dvr is fed while its video decoder is
+  closed.
 - **Every decoder's dvr gets its pids renumbered.** Some drivers sort what is
   written to a dvr out by pid alone, whatever source the shadow reads: two
   services with the same picture pid in a mosaic showed the same one, broken,

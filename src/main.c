@@ -2439,6 +2439,30 @@ static bool xout_up(struct dpath *dp, int k)
 	return false;
 }
 
+/* a further decoder whose last filter left: its dvr goes now, not with the
+ * path, see video_open() */
+static void xout_prune(struct dpath *dp)
+{
+	int i, k;
+
+	if (!dp || dp->node < 0)
+		return;
+	for (k = 1; k < MAX_XOUT; k++) {
+		if (!dp->xdvr[k])
+			continue;
+		for (i = 0; i < MAX_DEC; i++)
+			if (dec[i].f && dec[i].sh && dec[i].node == dp->node &&
+			    dec[i].shn == dp->xsh[k])
+				break;
+		if (i < MAX_DEC)
+			continue;
+		own_close(dp->xdvr[k]);
+		dp->xdvr[k] = NULL;
+		dp->xsh[k] = -1;
+		say("demux%d: decoder %d left, its dvr closed", dp->node, k);
+	}
+}
+
 static void xout_down(struct dpath *dp)
 {
 	int k;
@@ -2685,6 +2709,30 @@ static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b,
 	}
 }
 
+/*
+ * The Vu+ driver asks the video decoder it last saw on a node whenever a dvr
+ * write finds no room - also after userspace closed that decoder: a window of
+ * a mosaic closed, its dvr fed on until it was full, and the driver called
+ * into the freed decoder. Userspace closes a dvr with its decoder and never
+ * meets this. So a dvr is fed only while its video decoder is open, as far as
+ * the decoder hooks tell; where they tell nothing, always.
+ */
+static bool video_open(int id)
+{
+	unsigned long flags;
+	bool open = true;
+	int i;
+
+	spin_lock_irqsave(&avlock, flags);
+	for (i = 0; i < nav; i++)
+		if (av[i].video && av[i].id == id) {
+			open = av[i].user || av[i].owner;
+			break;
+		}
+	spin_unlock_irqrestore(&avlock, flags);
+	return open;
+}
+
 /* the same packets to every decoder of the node */
 static void feed(struct dpath *dp, const char *b, size_t n)
 {
@@ -2697,13 +2745,17 @@ static void feed(struct dpath *dp, const char *b, size_t n)
 	for (k = 1; k < MAX_XOUT; k++) {
 		size_t done, m;
 
-		if (!dp->xdvr[k] || !dp->xbuf)
+		if (!dp->xdvr[k] || !dp->xbuf || !video_open(k))
 			continue;
 		for (done = 0; done < n; done += m) {
 			m = min_t(size_t, n - done, BUFSZ);
 			path_renumber(dp, k, (const u8 *)b + done, dp->xbuf, m);
 			feed_one(dp, &dp->xdvr[k], dp->xsh[k], (const char *)dp->xbuf, m);
 		}
+	}
+	if (!video_open(0)) {
+		st_unfed += n;
+		return;
 	}
 	path_renumber(dp, 0, (const u8 *)b, (u8 *)b, n);
 	feed_one(dp, &dp->dvr, dp->sh, b, n);
@@ -3624,6 +3676,7 @@ static void dec_job_fn(void *arg)
 		shadow_off(d);
 		memset(d, 0, sizeof(*d));
 		tap_sync(path_of(j->node));
+		xout_prune(path_of(j->node));
 		break;
 	case JOB_SET:		/* the owner sets a moved filter anew */
 		pd = path_of(d->node);
