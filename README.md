@@ -144,6 +144,11 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   read only, a 1 MB buffer, the filter set on the pat and started apart, the
   service's pids added to it. Where the usual tap is refused, taps are set up
   that way from then on.
+- **Where the tap is a recording's, a recording reads along.** Such a driver
+  takes a pid into one recording of a node only, and refused the recording of
+  the service on the screen its picture and sound. While a recording, a
+  timeshift or a stream reads pids the decoder shows, the tap leaves them to
+  it, and what it reads goes on into the decoder's line as well.
 - **A further decoder of a node gets a shadow of its own** (a picture in
   picture of the same service, the windows of a mosaic), fed the same packets
   through a dvr of its own. All shadows read the playback source userspace

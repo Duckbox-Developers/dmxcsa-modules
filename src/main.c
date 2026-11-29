@@ -729,11 +729,28 @@ struct rdrf {
 	struct file *f;		/* listed only until its release, like decf */
 	int node;
 	struct pbpath *p;		/* its delay and descramblers, under the lock */
+	u16 pid[MAX_TAP];	/* the pids it reads, see rdr_pids(); under both locks */
+	int npid;
 };
 
 static struct rdrf rdr[MAX_RDR];
 static DEFINE_SPINLOCK(rdrlock);
 static u8 *rbuf;		/* their data while we work on it; under lock */
+static u8 *cbuf;		/* what of it goes on to our decoder; under lock */
+
+/* the first reader on the node that reads a pid, -1 for none. Under the lock
+ * or rdrlock. */
+static int rdr_reading(int node, u16 pid)
+{
+	int i, j;
+
+	for (i = 0; i < MAX_RDR; i++)
+		if (rdr[i].f && rdr[i].node == node)
+			for (j = 0; j < rdr[i].npid; j++)
+				if (rdr[i].pid[j] == pid)
+					return i;
+	return -1;
+}
 static DEFINE_MUTEX(lock);	/* dec[] and all paths */
 struct dvbcsa_bs_pkt_buf *pbuf;	/* under the lock */
 static DEFINE_SPINLOCK(stclock);
@@ -1993,6 +2010,9 @@ static void tap_sync(struct dpath *dp)
 	for (i = 0; i < MAX_DEC; i++) {
 		if (!dec[i].f || !dec[i].sh || dec[i].node != dp->node)
 			continue;
+		/* read along, see rdr_pids() */
+		if (tap_as_recording && rdr_reading(dp->node, dec[i].par.pid) >= 0)
+			continue;
 		for (j = 0; j < n; j++)
 			if (want[j] == dec[i].par.pid)
 				break;
@@ -3046,7 +3066,8 @@ static int worker_fn(void *arg)
 		node = dp->node;
 		if (READ_ONCE(dp->tap_again)) {
 			WRITE_ONCE(dp->tap_again, false);
-			if (node >= 0 && dp->tap) {
+			/* also a tap closed while a reader had all its pids */
+			if (node >= 0) {
 				dp->tap_n = 0;
 				tap_sync(dp);
 				st_tap_again++;
@@ -3206,6 +3227,7 @@ static void rdr_track(struct file *f, bool is_tap)
 	} else if (is_tap && free >= 0) {
 		rdr[free].node = node_of(f);
 		rdr[free].p = NULL;
+		rdr[free].npid = 0;
 		rdr[free].f = f;
 	}
 	spin_unlock_irqrestore(&rdrlock, flags);
@@ -3221,6 +3243,47 @@ static int rdr_index(const struct file *f)
 		if (rdr[i].f == f)
 			return i;
 	return -1;
+}
+
+/*
+ * Where the tap had to be set up the way a recording sets its own up, the
+ * driver takes a pid into one such tap of a node only: a recording of the
+ * service the decoder shows was refused its picture and sound. So while a
+ * recording, a timeshift or a stream reads pids our decoder shows, the tap
+ * leaves them to it, and what that reader is handed - still scrambled, before
+ * its own delay - goes on into the decoder's line as well, as if the tap had
+ * brought it. Under the lock.
+ */
+static u64 st_rd_fed;
+
+static void rdr_feed(int r, int node, const u8 *b, size_t n)
+{
+	struct dpath *dp = tap_as_recording ? path_of(node) : NULL;
+	struct pbpath *live = dp ? dp->live : NULL;
+	size_t k, m = 0;
+
+	if (!live || !live->delayed || !cbuf)
+		return;
+	for (k = 0; k + TS_LEN <= n; k += TS_LEN) {
+		const u8 *q = b + k;
+		u16 pid = ((q[1] & 0x1f) << 8) | q[2];
+		int i;
+
+		if (q[0] != 0x47 || rdr_reading(node, pid) != r)
+			continue;
+		for (i = 0; i < MAX_DEC; i++)
+			if (dec[i].f && dec[i].sh && dec[i].node == node &&
+			    dec[i].par.pid == pid)
+				break;
+		if (i == MAX_DEC)
+			continue;
+		memcpy(cbuf + m, q, TS_LEN);
+		m += TS_LEN;
+	}
+	if (m) {
+		line_push(&live->line, cbuf, m, now_ns(), nd[node].ms);
+		st_rd_fed += m;
+	}
 }
 
 /*
@@ -3265,6 +3328,7 @@ static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
 			chunk -= chunk % TS_LEN;
 			if (copy_from_user(rbuf, ubuf + off, chunk))
 				break;
+			rdr_feed(i, node, rbuf, chunk);
 			path_run(p, rbuf, chunk);
 			if (copy_to_user(ubuf + off, rbuf, chunk))
 				break;
@@ -3281,6 +3345,7 @@ static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
 
 		if (copy_from_user(rbuf, ubuf + off, chunk))
 			break;
+		rdr_feed(i, node, rbuf, chunk);
 		line_push(&p->line, rbuf, chunk, now_ns(), nd[node].ms);
 		off += chunk;
 	}
@@ -3484,7 +3549,7 @@ static bool paths_down(unsigned int going)
 }
 
 /* what a userspace call does to our files, in own_task, see own_run() */
-enum { JOB_OFF, JOB_SET, JOB_MOVE, JOB_CMD, JOB_RELINK };
+enum { JOB_OFF, JOB_SET, JOB_MOVE, JOB_CMD, JOB_RELINK, JOB_TAP };
 
 struct dec_job {
 	int kind;
@@ -3528,7 +3593,122 @@ static void dec_job_fn(void *arg)
 	case JOB_RELINK:
 		relink_node(j->node);
 		break;
+	case JOB_TAP:
+		tap_sync(j->dp);
+		break;
 	}
+}
+
+/*
+ * A reader's pids as it sets them, see rdr_feed(). One it adds that our tap
+ * carries is taken off the tap before the driver sees the call; one it drops
+ * goes back to the tap after.
+ */
+static bool rdr_pid_set(struct file *f, u16 pid, bool on)
+{
+	unsigned long flags;
+	int i, j;
+	bool changed = false;
+
+	spin_lock_irqsave(&rdrlock, flags);
+	i = rdr_index(f);
+	if (i >= 0) {
+		for (j = 0; j < rdr[i].npid && rdr[i].pid[j] != pid; j++)
+			;
+		if (on && j == rdr[i].npid && j < MAX_TAP) {
+			rdr[i].pid[rdr[i].npid++] = pid;
+			changed = true;
+		} else if (!on && j < rdr[i].npid) {
+			rdr[i].pid[j] = rdr[i].pid[--rdr[i].npid];
+			changed = true;
+		}
+	}
+	spin_unlock_irqrestore(&rdrlock, flags);
+	return changed;
+}
+
+static void rdr_pids_clear(struct file *f)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&rdrlock, flags);
+	i = rdr_index(f);
+	if (i >= 0)
+		rdr[i].npid = 0;
+	spin_unlock_irqrestore(&rdrlock, flags);
+}
+
+/* the tap of the node takes its pids back, by its own thread */
+static void rdr_tap_again(int node)
+{
+	struct dpath *dp = path_of(node);
+
+	if (dp) {
+		WRITE_ONCE(dp->tap_again, true);
+		if (worker[dp->idx])
+			wake_up_process(worker[dp->idx]);
+	}
+}
+
+/* before the call: a pid added is the reader's from now on */
+static void rdr_pids_before(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	struct dmx_pes_filter_params p;
+	struct dec_job job = { .kind = JOB_TAP };
+	u16 pid;
+	int node = node_of(f);
+
+	if (!tap_as_recording || node < 0)
+		return;
+	if (cmd == DMX_SET_PES_FILTER) {
+		if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
+			return;
+		if (p.output != DMX_OUT_TSDEMUX_TAP && p.output != DMX_OUT_TS_TAP)
+			return;
+		rdr_track(f, true);
+		pid = p.pid;
+	} else if (cmd == DMX_ADD_PID) {
+		if (rdr_node(f) < 0 || copy_from_user(&pid, (void __user *)arg, sizeof(pid)))
+			return;
+	} else {
+		return;
+	}
+	mutex_lock(&lock);
+	if (cmd == DMX_SET_PES_FILTER)
+		rdr_pids_clear(f);
+	rdr_pid_set(f, pid, true);
+	job.dp = path_of(node);
+	if (job.dp)
+		own_run(dec_job_fn, &job);
+	mutex_unlock(&lock);
+}
+
+/* after the call: a pid refused or dropped goes back to the tap */
+static void rdr_pids_after(struct file *f, unsigned int cmd, unsigned long arg, long ret)
+{
+	u16 pid;
+	int node = node_of(f);
+
+	if (!tap_as_recording || node < 0 || rdr_node(f) < 0)
+		return;
+	mutex_lock(&lock);
+	if (cmd == DMX_SET_PES_FILTER) {
+		/* the pids it had before */
+		rdr_tap_again(node);
+	} else if (cmd == DMX_ADD_PID && ret) {
+		if (!copy_from_user(&pid, (void __user *)arg, sizeof(pid)) &&
+		    rdr_pid_set(f, pid, false))
+			rdr_tap_again(node);
+	} else if (cmd == DMX_REMOVE_PID) {
+		if (!copy_from_user(&pid, (void __user *)arg, sizeof(pid)) &&
+		    rdr_pid_set(f, pid, false))
+			rdr_tap_again(node);
+	} else if (cmd == DMX_SET_FILTER) {
+		rdr_pids_clear(f);
+		rdr_tap_again(node);
+	}
+	mutex_unlock(&lock);
 }
 
 
@@ -3700,6 +3880,8 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 	user_note(f);
 	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_SET_FILTER)
 		old = pes_pid(f);
+	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_ADD_PID)
+		rdr_pids_before(f, cmd, arg);
 	if (debug > 1 && (cmd == DMX_START || cmd == DMX_STOP || cmd == DMX_SET_SOURCE))
 		pr_info("dmxcsa: demux%d %s %lx\n", node_of(f),
 			cmd == DMX_START ? "start" : cmd == DMX_STOP ? "stop" : "source", arg);
@@ -3713,6 +3895,9 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 		ret = dmx_orig(f, cmd, arg);
 	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_SET_FILTER)
 		pes_note(f, cmd, arg, old);
+	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_ADD_PID || cmd == DMX_REMOVE_PID ||
+	    cmd == DMX_SET_FILTER)
+		rdr_pids_after(f, cmd, arg, ret);
 	if (relink && !ret && (cmd == DMX_SET_PES_FILTER || cmd == DMX_START ||
 			       cmd == DMX_ADD_PID)) {
 		struct dec_job job = { .kind = JOB_RELINK, .node = node_of(f) };
@@ -3728,10 +3913,11 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 static int dmx_release_hook(struct inode *ino, struct file *f)
 {
 	struct decf *d;
-	int ret, pid;
+	int ret, pid, rnode;
 
 	atomic_inc(&dmx_inflight);
 	pid = pes_pid(f);
+	rnode = tap_as_recording ? rdr_node(f) : -1;
 	user_drop(f);
 	rdr_track(f, false);
 	if (dec_find(f)) {
@@ -3757,6 +3943,8 @@ static int dmx_release_hook(struct inode *ino, struct file *f)
 	/* also a decoder filter of ours: it still holds its channel on its
 	 * own node, stopped, and lets go of it now */
 	pes_gone(node_of(f), pid, "closed");
+	if (rnode >= 0)
+		rdr_tap_again(rnode);
 	atomic_dec(&dmx_inflight);
 	return ret;
 }
@@ -4528,6 +4716,9 @@ static int show(struct seq_file *m, void *v)
 
 	seq_printf(m, "\nreaders (recording, timeshift, stream): %llu reads, %llu bytes processed\n",
 		   st_rd_reads, st_rd_bytes);
+	if (st_rd_fed)
+		seq_printf(m, "  read along for the decoder, as the tap is a recording's: %llu KB\n",
+			   st_rd_fed >> 10);
 	for (i = 0; i < MAX_RDR; i++)
 		if (rdr[i].f) {
 			struct pbpath *p = rdr[i].p;
@@ -4829,7 +5020,8 @@ static int __init dmxcsa_init(void)
 	}
 	pbuf = dmxcsa_buf_alloc();
 	rbuf = vmalloc(RBUFSZ);
-	if (!pbuf || !rbuf)
+	cbuf = vmalloc(RBUFSZ);
+	if (!pbuf || !rbuf || !cbuf)
 		goto fail;
 	for (i = 0; i < MAX_SLOTS; i++) {
 		slots[i].ecm_mode = ecm_modes[0];
@@ -4915,6 +5107,7 @@ fail:
 		kfree(paths[i].buf);
 	}
 	vfree(rbuf);
+	vfree(cbuf);
 #ifndef HAVE_SET_FS
 	uexit();
 #endif
@@ -4953,6 +5146,7 @@ static void __exit dmxcsa_exit(void)
 		kfree(paths[i].buf);
 	}
 	vfree(rbuf);
+	vfree(cbuf);
 #ifndef HAVE_SET_FS
 	uexit();
 #endif
