@@ -164,6 +164,11 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   than by a worker of the kernel later. Drivers tie what a file sets up to the
   process it was set up in: on a Vu+, a restart of enigma2 took the pids off a
   tap of ours that was still open.
+- **A pid let go elsewhere sets the tap up again.** Some drivers keep one pid
+  channel per pid and hand it to every filter on it: when somebody else's pes
+  filter on a pid of our tap was closed, the pid left the tap too, while the
+  tap still counted it as running. The tap is set up again then - not for a
+  filter only stopped, which takes nothing with it.
 - **A process that ends takes its paths with it first.** When the first
   decoder filter of an ending process is released, all its filters count as
   gone and their paths are taken down before its other files close and the

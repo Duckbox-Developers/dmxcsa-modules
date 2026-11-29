@@ -761,6 +761,7 @@ struct dpath {
 	bool feed_held;		/* the owner stopped its decoder filters, see feed() */
 	bool noclock;		/* its pcr held back on the shadow, see shadow_on() */
 	bool shadow_lost;	/* its dvr went away under us */
+	bool tap_again;		/* a pid of its tap was let go, see pes_note() */
 	bool stale;		/* a dark period ended; set up anew */
 	unsigned long retry_jif;
 	char *buf;		/* what the tap brought */
@@ -1881,7 +1882,7 @@ static struct decf *dec_find(const struct file *f)
 #define TAP_BLOCKY_MS	200	/* a gap this long between handovers */
 #define TAP_WATCH_MS	3000	/* watched this long after the path came up */
 static bool tap_blocky;		/* the driver's way, seen on any tap */
-static u64 st_tap_ovf, st_tap_cc;
+static u64 st_tap_ovf, st_tap_cc, st_tap_again;
 static int st_tap_gap = -1;	/* the longest gap in the last path's first seconds */
 
 #define PACE_LATE_MS	70	/* a block later than this moves the schedule back */
@@ -3008,6 +3009,14 @@ static int worker_fn(void *arg)
 
 		mutex_lock(&lock);
 		node = dp->node;
+		if (READ_ONCE(dp->tap_again)) {
+			WRITE_ONCE(dp->tap_again, false);
+			if (node >= 0 && dp->tap) {
+				dp->tap_n = 0;
+				tap_sync(dp);
+				st_tap_again++;
+			}
+		}
 		if (node >= 0 && (!node_wanted(node) || dp->shadow_lost || dp->stale)) {
 			want = node_wanted(node) ? node : -1;
 			/* not again at once, should no free node be left */
@@ -3291,6 +3300,120 @@ static ssize_t dmx_read_hook(struct file *f, char __user *ubuf, size_t len,
 /* ----------------------------------------------------------- demux hook */
 
 /*
+ * Some drivers keep one pid channel per pid on a node and hand it to every
+ * filter on that pid. When somebody else's filter lets go of it - stopped, set
+ * to another pid, closed - the channel goes, and the pid leaves our tap with
+ * it while the tap still counts it as running: on a Vu+ a restart of enigma2
+ * left the tap's first pid gone and the record channel running on for the
+ * others, which is how its driver comes to read a feed that is no more. So the
+ * pes filters of others are noted, and when one on a pid our tap carries is
+ * closed, the tap's thread sets the tap up again. A filter only stopped takes
+ * nothing with it - the radiotext reader stops its own on the sound pid seconds
+ * into every service - and setting the tap up again costs the decoder a gap.
+ */
+#define MAX_PESF	64
+
+struct pesf {
+	struct file *f;
+	int node;
+	u16 pid;
+};
+
+static struct pesf pesf[MAX_PESF];
+static DEFINE_SPINLOCK(pesflock);
+
+/* the pid somebody else's pes filter is on, -1 for none */
+static int pes_pid(struct file *f)
+{
+	unsigned long flags;
+	int i, pid = -1;
+
+	spin_lock_irqsave(&pesflock, flags);
+	for (i = 0; i < MAX_PESF; i++)
+		if (pesf[i].f == f) {
+			pid = pesf[i].pid;
+			break;
+		}
+	spin_unlock_irqrestore(&pesflock, flags);
+	return pid;
+}
+
+static void pes_set(struct file *f, int pid)
+{
+	unsigned long flags;
+	int i, free = -1;
+
+	spin_lock_irqsave(&pesflock, flags);
+	for (i = 0; i < MAX_PESF; i++) {
+		if (pesf[i].f == f)
+			break;
+		if (!pesf[i].f && free < 0)
+			free = i;
+	}
+	if (i == MAX_PESF)
+		i = pid >= 0 ? free : -1;
+	if (i >= 0) {
+		if (pid < 0) {
+			pesf[i].f = NULL;
+		} else {
+			pesf[i].f = f;
+			pesf[i].node = node_of(f);
+			pesf[i].pid = pid;
+		}
+	}
+	spin_unlock_irqrestore(&pesflock, flags);
+}
+
+/* a pid left on a node: if our tap carries it, it is set up again */
+static void pes_gone(int node, int pid, const char *how)
+{
+	struct dpath *dp;
+	int i;
+
+	if (pid < 0 || node < 0)
+		return;
+	dp = path_of(node);
+	if (!dp || !READ_ONCE(dp->tap))
+		return;
+	for (i = 0; i < READ_ONCE(dp->tap_n) && i < MAX_TAP; i++)
+		if (dp->tap_pid[i] == pid) {
+			say("demux%d: pid %04x %s by %s, the tap is set up again", node, pid,
+			    how, current->comm);
+			WRITE_ONCE(dp->tap_again, true);
+			if (worker[dp->idx])
+				wake_up_process(worker[dp->idx]);
+			return;
+		}
+}
+
+/* somebody else's call on a demux file, before (old) and after it is made */
+static void pes_note(struct file *f, unsigned int cmd, unsigned long arg, int old)
+{
+	struct dmx_pes_filter_params p;
+	struct decf *d = dec_find(f);
+	int pid = -1;
+
+	/* a decoder filter of ours runs on the shadow: what is asked of it
+	 * is carried out there, its own node is not touched */
+	if (d && d->sh)
+		old = -1;
+	switch (cmd) {
+	case DMX_SET_PES_FILTER:
+		if (!copy_from_user(&p, (void __user *)arg, sizeof(p)))
+			pid = p.pid;
+		pes_set(f, pid);
+		if (old != pid)
+			pes_gone(node_of(f), old, "set to another pid");
+		break;
+	case DMX_SET_FILTER:
+		pes_set(f, -1);
+		pes_gone(node_of(f), old, "set to sections");
+		break;
+	}
+}
+
+
+/*
  * A process that ends closes its files one after the other, and some drivers
  * tear down what it set up as it goes - also what our files of its service
  * still use. So when the first decoder filter of an ending process goes, all
@@ -3536,9 +3659,12 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	long ret = 0;
 	bool done = false;
+	int old = -1;
 
 	atomic_inc(&dmx_inflight);
 	user_note(f);
+	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_SET_FILTER)
+		old = pes_pid(f);
 	if (debug > 1 && (cmd == DMX_START || cmd == DMX_STOP || cmd == DMX_SET_SOURCE))
 		pr_info("dmxcsa: demux%d %s %lx\n", node_of(f),
 			cmd == DMX_START ? "start" : cmd == DMX_STOP ? "stop" : "source", arg);
@@ -3550,6 +3676,8 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 		done = stc_ioctl(f, arg, &ret);
 	if (!done)
 		ret = dmx_orig(f, cmd, arg);
+	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_SET_FILTER)
+		pes_note(f, cmd, arg, old);
 	if (relink && !ret && (cmd == DMX_SET_PES_FILTER || cmd == DMX_START ||
 			       cmd == DMX_ADD_PID)) {
 		struct dec_job job = { .kind = JOB_RELINK, .node = node_of(f) };
@@ -3565,9 +3693,10 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 static int dmx_release_hook(struct inode *ino, struct file *f)
 {
 	struct decf *d;
-	int ret;
+	int ret, pid;
 
 	atomic_inc(&dmx_inflight);
+	pid = pes_pid(f);
 	user_drop(f);
 	rdr_track(f, false);
 	if (dec_find(f)) {
@@ -3587,7 +3716,12 @@ static int dmx_release_hook(struct inode *ino, struct file *f)
 		if (going && !wait_event_timeout(paths_wq, paths_down(going), HZ))
 			say("the paths of an ending process were not down within a second");
 	}
+	if (pid >= 0)
+		pes_set(f, -1);
 	ret = dmx_release_orig(ino, f);
+	/* also a decoder filter of ours: it still holds its channel on its
+	 * own node, stopped, and lets go of it now */
+	pes_gone(node_of(f), pid, "closed");
 	atomic_dec(&dmx_inflight);
 	return ret;
 }
@@ -4328,8 +4462,9 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, "  paced: lead %d ms, %llu late, moved back %d ms, %llu rebased, %llu dropped\n",
 			   READ_ONCE(pace_lead_ms), st_pace_late, st_pace_shift, st_pace_rebase,
 			   st_pace_drop);
-	seq_printf(m, "  tap: %s%llu overflows, %llu continuity gaps\n",
-		   tap_blocky ? "driver hands over in blocks, " : "", st_tap_ovf, st_tap_cc);
+	seq_printf(m, "  tap: %s%llu overflows, %llu continuity gaps, set up again %llu times\n",
+		   tap_blocky ? "driver hands over in blocks, " : "", st_tap_ovf, st_tap_cc,
+		   st_tap_again);
 	if (FEED_STOPS_WITH_OWNER)
 		seq_printf(m, "  held back while the owner stopped its filters: %llu KB\n",
 			   st_unfed >> 10);
