@@ -102,6 +102,10 @@ byte-identical to upstream and can be refreshed without carrying a patch.
 - **Never drop data to be polite.** The feed to the decoder must wait for
   it without holding the lock; giving way by abandoning the rest of a buffer
   froze the picture as soon as a recording read alongside.
+- **Keep the lock across a dvr write that returns at once.** Let go there, a
+  recording descrambled alongside on another core and the sound decoder
+  stalled for 150 ms, again and again. Only the Amlogic driver, which waits
+  inside the write, gets it let go.
 - **The descrambler index is counted per ca node.** Two services on two
   tuners both arrive as index 0. A slot is a node and an index.
 - **Do not replace the hardware descrambler.** A whole-stream tap bypasses

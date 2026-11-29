@@ -2329,13 +2329,18 @@ static void feed(struct dpath *dp, const char *b, size_t n)
 	while (done < n && dp->dvr && !kthread_should_stop()) {
 		struct file *out = dp->dvr;
 
-		/* a driver may wait inside the write until the decoder makes
-		 * room - the hooks and readers its owner needs to get there must
-		 * not wait behind it. Only this thread closes the dvr. */
+		/* the Amlogic driver may wait inside the write until the decoder
+		 * makes room - the hooks and readers its owner needs to get there
+		 * must not wait behind it. Elsewhere the write returns at once and
+		 * the lock is kept: a recording that descrambles alongside it on
+		 * another core leaves the sound decoder stalling for 150 ms. Only
+		 * this thread closes the dvr. */
 		get_file(out);
-		mutex_unlock(&lock);
+		if (FEED_STOPS_WITH_OWNER)
+			mutex_unlock(&lock);
 		w = kwrite(out, b + done, n - done);
-		mutex_lock(&lock);
+		if (FEED_STOPS_WITH_OWNER)
+			mutex_lock(&lock);
 		fput(out);
 
 		if (w > 0) {
