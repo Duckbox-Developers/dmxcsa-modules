@@ -372,6 +372,7 @@ static DEFINE_SPINLOCK(avlock);
 static DECLARE_RWSEM(av_sem);
 static atomic_t av_inflight = ATOMIC_INIT(0);
 static u64 st_restarts;
+static u64 st_mosaic_held;
 
 static struct avdev *av_by_minor(int minor)
 {
@@ -3184,6 +3185,62 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 	}
 }
 
+/* the video decoders are in a mosaic, as the driver tells; asked at most
+ * every 20 ms */
+static bool decodermode_mosaic(void)
+{
+	static unsigned long next;
+	static bool mosaic;
+	struct file *f;
+	char b[16] = "";
+	ssize_t n;
+
+	if (next && time_before(jiffies, next))
+		return mosaic;
+	next = jiffies + max(1UL, msecs_to_jiffies(20));
+	f = filp_open("/proc/stb/video/decodermode", O_RDONLY, 0);
+	if (IS_ERR(f))
+		return mosaic = false;
+	n = kread(f, b, sizeof(b) - 1);
+	filp_close(f, NULL);
+	mosaic = n >= 6 && !strncmp(b, "mosaic", 6);
+	return mosaic;
+}
+
+/*
+ * A window of a mosaic started on its tuner while the playpump fed others
+ * took the Broadcom driver down - also with the writes held, as the pump plays
+ * out what it has. While a mosaic is being started, no dvr is written: until
+ * all four windows play and none runs on the scrambled packets of its tuner
+ * any more. A mosaic whose pictures take no decoder filter of ours - the
+ * windows fed by userspace from the readers, only the sound on a decoder - has
+ * nothing to wait for: held, its sound got nothing. Under the lock.
+ */
+#define MOSAIC_WINDOWS	4
+
+static bool mosaic_starting(void)
+{
+	unsigned long flags;
+	int i, t, playing = 0;
+	bool live = false, pictures = false;
+
+	for (i = 0; i < MAX_DEC && !live; i++) {
+		if (!dec[i].f || dec[i].gone || dec[i].par.pes_type >= 20 || !dec_ours(&dec[i]))
+			continue;
+		t = dec[i].par.pes_type;
+		pictures |= t % 5 == 1;
+		live = dec[i].running && !dec[i].sh && (t % 5 == 1 || t % 5 == 4);
+	}
+	if (!pictures && !live)
+		return false;
+	spin_lock_irqsave(&avlock, flags);
+	for (i = 0; i < nav; i++)
+		if (av[i].video && av[i].playing)
+			playing++;
+	spin_unlock_irqrestore(&avlock, flags);
+	return (live || playing < MOSAIC_WINDOWS) && decodermode_mosaic();
+}
+
 /* as much as goes on to the decoder in one piece at most */
 #define GATHER_MAX	(64 * TS_LEN)
 
@@ -3197,6 +3254,7 @@ static int worker_fn(void *arg)
 {
 	struct dpath *dp = arg, *spare;
 	size_t gathered = 0;
+	bool held = false, hold;
 
 #ifndef HAVE_SET_FS
 	kthread_use_mm(umm);
@@ -3248,6 +3306,15 @@ static int worker_fn(void *arg)
 				path_up(spare, want, NULL);
 		}
 
+		/* the pace starts anew after the wait, as after a zap */
+		hold = mosaic_starting();
+		if (held && !hold) {
+			st_mosaic_held++;
+			if (dp->live)
+				dp->live->pace.based = false;
+		}
+		held = hold;
+
 		live = dp->live;
 		if (dp->tap) {
 			n = kread(dp->tap, dp->buf, BUFSZ);
@@ -3265,7 +3332,7 @@ static int worker_fn(void *arg)
 				} else {
 					if (live)
 						path_run(live, (u8 *)dp->buf, n);
-					if (dp->dvr)
+					if (dp->dvr && !hold)
 						feed(dp, dp->buf, n);
 				}
 			}
@@ -3277,7 +3344,7 @@ static int worker_fn(void *arg)
 		if (n > 0 && gathered < GATHER_MAX)
 			goto unlock;
 		gathered = 0;
-		while (live && live->delayed && dp->dvr) {
+		while (live && live->delayed && dp->dvr && !hold) {
 			size_t m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
 					     nd[live->node].ms);
 
@@ -3304,7 +3371,7 @@ static int worker_fn(void *arg)
 		if (!dp->idx)
 			pts_sample();
 unlock:
-		if (dp->live && dp->live->pace.buf && dp->dvr)
+		if (dp->live && dp->live->pace.buf && dp->dvr && !hold)
 			pace_out(dp, dp->live);
 		node = dp->node;
 		mutex_unlock(&lock);
@@ -4791,6 +4858,8 @@ static int show(struct seq_file *m, void *v)
 	seq_printf(m, "dvb driver: %s, further decoders %s their clock on the shadow\n",
 		   dvb_driver[0] ? dvb_driver : "built in",
 		   (rebind & REBIND_XCLOCK) ? "keep" : "do not keep");
+	if (st_mosaic_held)
+		seq_printf(m, "mosaic starts waited for: %llu\n", st_mosaic_held);
 	if (n_fcc_fops) {
 		seq_printf(m, "fast channel change: %d devices, pictures taken over: %llu\n",
 			   n_fcc_fops, st_fcc_taken);

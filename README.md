@@ -159,6 +159,12 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   full, and the driver called into the freed decoder. A further decoder's dvr
   now goes with its last filter, and no dvr is fed while its video decoder is
   closed.
+- **A mosaic is fed once all its windows run.** On a Broadcom driver a window
+  of a mosaic started on its tuner while the playpump fed the others took the
+  box down. While the decoders are in a mosaic, no dvr is written until four
+  of them play and none runs on the scrambled packets of its tuner; the pace
+  then starts anew. A mosaic whose pictures userspace feeds from the readers,
+  with only the sound on a decoder, is not held.
 - **A further decoder keeps its clock where the driver needs it.** Where the
   clock filter is held off the shadow, the path's own decoder runs by its
   sound; on one driver the windows of a mosaic have none and stuttered without
