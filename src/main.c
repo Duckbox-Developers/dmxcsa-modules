@@ -373,7 +373,9 @@ static DEFINE_SPINLOCK(avlock);
 static DECLARE_RWSEM(av_sem);
 static atomic_t av_inflight = ATOMIC_INIT(0);
 static u64 st_restarts;
-static u64 st_mosaic_held;
+static u64 st_mosaic_held, st_mosaic_quiet;
+/* the last time a window of a mosaic was started, see mosaic_starting() */
+static unsigned long mosaic_jif;
 
 static struct avdev *av_by_minor(int minor)
 {
@@ -436,6 +438,7 @@ static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 			a->have_type = true;
 			break;
 		case VIDEO_PLAY:
+			WRITE_ONCE(mosaic_jif, jiffies);
 		case AUDIO_PLAY:
 			a->owner = f;
 			a->playing = true;
@@ -3218,6 +3221,8 @@ static bool decodermode_mosaic(void)
  * nothing to wait for: held, its sound got nothing. Under the lock.
  */
 #define MOSAIC_WINDOWS	4
+/* no window started for this long: the ones missing do not come */
+#define MOSAIC_QUIET_MS	4000
 
 static bool mosaic_starting(void)
 {
@@ -3239,7 +3244,12 @@ static bool mosaic_starting(void)
 		if (av[i].video && av[i].playing)
 			playing++;
 	spin_unlock_irqrestore(&avlock, flags);
-	return (live || playing < MOSAIC_WINDOWS) && decodermode_mosaic();
+	if (!((live || playing < MOSAIC_WINDOWS) && decodermode_mosaic()))
+		return false;
+	if (time_before(jiffies, READ_ONCE(mosaic_jif) + msecs_to_jiffies(MOSAIC_QUIET_MS)))
+		return true;
+	st_mosaic_quiet++;
+	return false;
 }
 
 /* as much as goes on to the decoder in one piece at most */
@@ -4054,6 +4064,8 @@ static bool dec_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long 
 
 	mutex_lock(&lock);
 	d = dec_find(f);
+	if (cmd != DMX_STOP)
+		WRITE_ONCE(mosaic_jif, jiffies);
 
 	switch (cmd) {
 	case DMX_SET_PES_FILTER:
@@ -4950,6 +4962,8 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, "decoders started again: never (rebind=%d)\n", rebind);
 	if (st_mosaic_held)
 		seq_printf(m, "mosaic starts waited for: %llu\n", st_mosaic_held);
+	if (st_mosaic_quiet)
+		seq_printf(m, "mosaic waits ended with windows missing: %llu checks\n", st_mosaic_quiet);
 	if (n_fcc_fops) {
 		seq_printf(m, "fast channel change: %d devices, pictures taken over: %llu\n",
 			   n_fcc_fops, st_fcc_taken);
