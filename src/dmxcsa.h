@@ -35,7 +35,9 @@ static inline struct inode *file_inode(const struct file *f)
 #include "dvbcsa/dvbcsa.h"
 
 #define TS_LEN		188
-#define BATCH_MAX	64
+/* the widest bitslice word a kernel build has (NEON); a narrower one takes
+ * its own batch size, see dvbcsa_bs_batch_size() */
+#define BATCH_MAX	128
 #define MAX_SLOTS	16
 #define MAX_PIDS	8
 #define ALGO_CSA	0

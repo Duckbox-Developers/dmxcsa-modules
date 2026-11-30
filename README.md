@@ -126,6 +126,9 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   but the half it did not renew is zeroed, so it is dropped.
 - **Flush a batch when it is full.** One read holds more packets than one
   batch; what does not fit must not be left scrambled.
+- **A batch is as wide as the bitslice word.** The NEON word takes 128
+  packets and costs about the same for a few as for all of them; capped at 64,
+  every batch ran half empty.
 - **The CA client needs no patch and is not the problem.** When it stops
   delivering, the module is doing something to its demux.
 - **Fast channel change bypasses the demux for the picture.** Where a driver
