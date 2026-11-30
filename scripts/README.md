@@ -173,6 +173,13 @@ deletes an existing release of the version first - with all its files.
 name per line: the build environment knows more boxes than the images are
 built for.
 
+`--add` fills up a release that is out already - a new box, a box with a new
+kernel. It uploads only the modules the release lacks; one it has is left as it
+is. `--overwrite` replaces those as well - a box that installed the package of
+this version does not get the new module, as the version stays the same.
+Then it starts the package workflow again, since a box's installer carries all
+its modules. With `--boxes=<file>` it stays with the boxes in question.
+
 Publishing starts the package workflow in the modules repo. It works from the
 module files alone: box name from the file name (box names have no `-`),
 kernel path from the vermagic, a deb in addition for `dm*`, `dreamone` and
