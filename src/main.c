@@ -3381,9 +3381,9 @@ unlock:
 		if (node < 0 && dp->idx)
 			schedule_timeout_interruptible(HZ / 10);
 		else if (n == -EAGAIN || n == -EWOULDBLOCK || n == 0)
-			msleep(5);
+			msleep_interruptible(5);
 		else if (n < 0)
-			msleep(50);
+			msleep_interruptible(50);
 	}
 
 	mutex_lock(&lock);
