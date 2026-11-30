@@ -18,6 +18,40 @@ here=$(cd "$(dirname "$0")" && pwd)
 EXTRA_KERNELS="
 dreamone dms922x aarch64 4.9.113
 dreamtwo dms922x aarch64 4.9.113
+pulse4k abmv200 arm 4.4.35
+pulse4kmini abmv200 arm 4.4.35
+zgemmah102h h10 arm 4.4.35
+zgemmah102s h10 arm 4.4.35
+zgemmah10combo h10 arm 4.4.35
+zgemmah8se h8se arm 4.4.35
+zgemmah92h h9 arm 4.4.35
+zgemmah92s h9 arm 4.4.35
+zgemmah9s h9 arm 4.4.35
+zgemmah9splus h9 arm 4.4.35
+zgemmah9t h9 arm 4.4.35
+zgemmah9combo h9combo arm 4.4.35
+zgemmah9twin h9combo arm 4.4.35
+zgemmah9combose h9combose arm 4.4.35
+zgemmah9twinse h9combose arm 4.4.35
+zgemmah92hse h9se arm 4.4.35
+zgemmah9sse h9se arm 4.4.35
+zgemmai55plus i55plus arm 4.4.35
+zgemmai55se i55se arm 4.4.35
+ax60 hd60 arm 4.4.35
+mutant60 hd60 arm 4.4.35
+ax61 hd61 arm 4.4.35
+mutant66se hd66se arm 4.4.35
+anadolmulti multibox arm 4.4.35
+anadolmultitwin multibox arm 4.4.35
+axmulticombo multibox arm 4.4.35
+axmultitwin multibox arm 4.4.35
+maxytecmulti multibox arm 4.4.35
+novaler4k multibox arm 4.4.35
+novaler4kpro multiboxpro arm 4.4.35
+anadolmultiboxse multiboxse arm 4.4.35
+axmultiboxse multiboxse arm 4.4.35
+maxytecmultise multiboxse arm 4.4.35
+novaler4kse multiboxse arm 4.4.35
 "
 
 mkdir -p "$O/log"

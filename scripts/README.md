@@ -96,6 +96,33 @@ next to the 4.9.269 module. Without `-R` the same command builds against
 `EXTRA_KERNELS` list names the boxes and the kernel. In `results.tsv` these
 builds appear as `<box>@4.9.113`.
 
+## HiSilicon boxes with the 4.4.35 kernel
+
+The mv200 boxes of abcom, airdigital, gfutures and maxytec moved from 4.4.35
+to 4.4.176 (oe-alliance-core `fc9eaa0317`). Images with both kernels are in
+use, and the build environment only has recipes for 4.4.176 since. The old
+recipes are kept in `recipes/kernel-4.4.35/` under names of their own,
+`linux-<brand>-4.4.35.bb`, with `PV` set in the file as the name no longer
+carries it:
+
+| file | goes to |
+|---|---|
+| `linux-<brand>-4.4.35.bb` | `meta-oe-alliance/meta-brands/meta-<brand>/recipes-linux/` |
+| `linux-<brand>-4.4.35/` | the same folder - defconfigs, patches and the files the recipe fetches |
+| `kernel-4.4.35.conf` | `meta-local/recipes-local/dmxcsa/` |
+
+The conf appends `-4.4.35` to the kernel provider of the machine, which is
+`linux-<brand>` for all four brands, and gives the kernel trees of their own
+as for 4.9.113. Build the 4.4.176 module of a box first, then the 4.4.35 one:
+
+```sh
+bitbake dmxcsa-ko
+bitbake -R <buildenv>/meta-local/recipes-local/dmxcsa/kernel-4.4.35.conf dmxcsa-ko
+```
+
+`build-all.sh` builds all boxes first and the `EXTRA_KERNELS` after, which
+keeps that order.
+
 ## dm900 and dm920 without NEON
 
 The kernel of these two boxes has kernel mode NEON in the build environment,
