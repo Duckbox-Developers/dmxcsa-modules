@@ -217,6 +217,33 @@ bool line_push(struct line *l, const u8 *data, size_t len, u64 now_ns, int delay
 	return true;
 }
 
+bool line_ready(const struct line *l, u64 now_ns, int delay_ms, size_t min, int wait_ms)
+{
+	u64 delay_ns = (u64)delay_ms * NSEC_PER_MSEC;
+	size_t pos = l->rd, due = 0;
+	struct chunk_hdr h;
+
+	if (!l->buf || l->rd == l->wr)
+		return false;
+	pos = chunk_at(l, pos, &h);
+	if (now_ns > h.stamp_ns &&
+	    now_ns - h.stamp_ns >= delay_ns + (u64)wait_ms * NSEC_PER_MSEC)
+		return true;
+	for (;;) {
+		if (now_ns < h.stamp_ns + delay_ns)
+			return false;
+		due += h.len - (pos == l->rd ? l->head_off : 0);
+		if (due >= min)
+			return true;
+		pos += HDR + h.len;
+		if (pos == l->wr)
+			return false;
+		pos = chunk_at(l, pos, &h);
+		if (pos == l->wr)
+			return false;
+	}
+}
+
 size_t line_take(struct line *l, u8 *out, size_t max, u64 now_ns, int delay_ms)
 {
 	u64 delay_ns = (u64)delay_ms * NSEC_PER_MSEC;

@@ -128,6 +128,9 @@ bool line_push(struct line *l, const u8 *data, size_t len, u64 now_ns, int delay
 /* Whole packets that are due, at most max bytes, into out. */
 size_t line_take(struct line *l, u8 *out, size_t max, u64 now_ns, int delay_ms);
 bool line_empty(const struct line *l);
+/* Whether at least min bytes have come due, or the oldest packet has waited
+ * wait_ms past its delay. */
+bool line_ready(const struct line *l, u64 now_ns, int delay_ms, size_t min, int wait_ms);
 size_t line_used(const struct line *l);
 
 /* ----------------------------------------------------------- engine.c */

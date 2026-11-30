@@ -129,6 +129,12 @@ byte-identical to upstream and can be refreshed without carrying a patch.
 - **A batch is as wide as the bitslice word.** The NEON word takes 128
   packets and costs about the same for a few as for all of them; capped at 64,
   every batch ran half empty.
+- **What has come due is gathered before it is descrambled.** A tap that hands
+  over a few packets per read filled a batch to a fraction each time, and every
+  piece went through the dvr on its own. It waits until there is enough for
+  full batches, or until it has waited 100 ms past the delay: 64 KB on
+  HiSilicon and Amlogic, elsewhere enigma2's SoftCSA sizes, 32 KB and 4 KB
+  while the sound is MPEG, whose Broadcom decoders run dry on large writes.
 - **The CA client needs no patch and is not the problem.** When it stops
   delivering, the module is doing something to its demux.
 - **Fast channel change bypasses the demux for the picture.** Where a driver

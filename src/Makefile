@@ -32,12 +32,14 @@ endif
 ifneq ($(CONFIG_AMLOGIC_DRIVER),)
   family-rebind := 64
   family-relink := 0
+  family-feed-big := y
 else ifneq ($(filter CONFIG_DREAMBOX%,$(.VARIABLES)),)
   family-rebind := 17
   family-relink := 1
 else ifneq ($(filter CONFIG_ARCH_HI3% CONFIG_ARCH_S40,$(.VARIABLES)),)
   family-rebind := 55
   family-relink := 0
+  family-feed-big := y
 else ifneq ($(CONFIG_BRCMSTB)$(CONFIG_ARCH_BRCMSTB)$(CONFIG_BMIPS_GENERIC),)
   family-rebind := 23
   family-relink := 0
@@ -52,6 +54,10 @@ ifneq ($(DMXCSA_REBIND),)
 endif
 ifneq ($(DMXCSA_RELINK),)
   ccflags-y += -DDMXCSA_RELINK=$(DMXCSA_RELINK)
+endif
+# decoders that take large writes, see FEED_MIN in main.c
+ifneq ($(family-feed-big),)
+  ccflags-y += -DDMXCSA_FEED_BIG
 endif
 
 # the module is dmxcsa, so the main source must NOT be dmxcsa.c -

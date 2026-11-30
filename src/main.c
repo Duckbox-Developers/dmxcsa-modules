@@ -3241,6 +3241,47 @@ static bool mosaic_starting(void)
 #define GATHER_MAX	(64 * TS_LEN)
 
 /*
+ * The bitslice descrambler works on a batch of packets at a time and costs
+ * about the same for a few as for a full one, and every dvr write goes through
+ * the driver's demux. So what has come due waits until there is enough of it
+ * to fill the batches - or, on a thin stream, until it has waited this long.
+ *
+ * HiSilicon and Amlogic decoders take large pieces. Elsewhere - Broadcom - the
+ * sizes are enigma2's SoftCSA ones: 32 KB, and 4 KB while the sound is MPEG,
+ * whose decoders there have tiny buffers and run dry on large, rare writes.
+ */
+#define FEED_WAIT_MS	100
+#ifndef DMXCSA_FEED_BIG
+#define FEED_MIN	(32 * 1024)
+#define FEED_MIN_MPEG	(4 * 1024)
+#define BYPASS_MPEG	1	/* enigma2's AUDIO_SET_BYPASS_MODE for MPEG audio */
+
+/* the sound decoder of the path's own decoder plays MPEG audio */
+static bool audio_mpeg(void)
+{
+	unsigned long flags;
+	bool mpeg = false;
+	int i;
+
+	spin_lock_irqsave(&avlock, flags);
+	for (i = 0; i < nav; i++)
+		if (!av[i].video && av[i].id == 0 && av[i].have_type)
+			mpeg = av[i].type == BYPASS_MPEG;
+	spin_unlock_irqrestore(&avlock, flags);
+	return mpeg;
+}
+#endif
+
+static size_t feed_min(void)
+{
+#ifdef DMXCSA_FEED_BIG
+	return BUFSZ;
+#else
+	return audio_mpeg() ? FEED_MIN_MPEG : FEED_MIN;
+#endif
+}
+
+/*
  * One worker per path. Each takes its path down when its node no longer
  * wants it, and any of them sets up a spare path for a node that wants one.
  * The first also does what goes on with no path at all: the status file, the
@@ -3340,7 +3381,8 @@ static int worker_fn(void *arg)
 		if (n > 0 && gathered < GATHER_MAX)
 			goto unlock;
 		gathered = 0;
-		while (live && live->delayed && dp->dvr && !hold) {
+		while (live && live->delayed && dp->dvr && !hold &&
+		       line_ready(&live->line, now_ns(), nd[live->node].ms, feed_min(), FEED_WAIT_MS)) {
 			size_t m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
 					     nd[live->node].ms);
 
