@@ -3591,6 +3591,11 @@ static ssize_t dmx_read_hook(struct file *f, char __user *ubuf, size_t len,
 	bool pending;
 	ssize_t ret;
 
+	/* a tap is read in whole packets: what comes out of a path is, and a
+	 * reader asking for 4096 bytes would else put more in than it takes */
+	if (len >= TS_LEN && rdr_node(f) >= 0)
+		len -= len % TS_LEN;
+
 	atomic_inc(&dmx_inflight);
 	for (;;) {
 		ret = dmx_read_orig(f, ubuf, len, pos);
