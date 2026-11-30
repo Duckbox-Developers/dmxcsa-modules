@@ -56,6 +56,11 @@
 #include <linux/dvb/video.h>
 #include <linux/dvb/audio.h>
 #include <linux/version.h>
+#include <linux/cpumask.h>
+#include <linux/smp.h>
+#if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
+#include <asm/cputype.h>
+#endif
 
 /* signal_pending() moved here in 4.11 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
@@ -3282,6 +3287,53 @@ static size_t feed_min(void)
 }
 
 /*
+ * On a chip with big and little cores the bitslice runs much faster on a big
+ * one - on the DreamOne a Cortex-A73 needs half the time of an A53 for a
+ * batch, and left to itself the scheduler puts the workers on the little ones.
+ * The little cores are known by their part numbers; where a chip has both, the
+ * workers keep to the others.
+ */
+static struct cpumask big_cpus;
+
+#if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
+static void midr_fn(void *arg)
+{
+	*(u32 *)arg = read_cpuid_id();
+}
+
+static bool little_core(u32 midr)
+{
+	u32 part = (midr >> 4) & 0xfff;
+
+	/* Arm Ltd: Cortex-A7, A35, A53, A55 */
+	return (midr >> 24) == 0x41 &&
+	       (part == 0xc07 || part == 0xd04 || part == 0xd03 || part == 0xd05);
+}
+
+static void find_big_cpus(void)
+{
+	int cpu;
+	u32 midr;
+
+	cpumask_clear(&big_cpus);
+	for_each_online_cpu(cpu) {
+		if (smp_call_function_single(cpu, midr_fn, &midr, 1))
+			return;
+		if (!little_core(midr))
+			cpumask_set_cpu(cpu, &big_cpus);
+	}
+	/* all of a kind: the scheduler knows best */
+	if (cpumask_equal(&big_cpus, cpu_online_mask))
+		cpumask_clear(&big_cpus);
+}
+#else
+static void find_big_cpus(void)
+{
+	cpumask_clear(&big_cpus);
+}
+#endif
+
+/*
  * One worker per path. Each takes its path down when its node no longer
  * wants it, and any of them sets up a spare path for a node that wants one.
  * The first also does what goes on with no path at all: the status file, the
@@ -5334,6 +5386,7 @@ static int __init dmxcsa_init(void)
 	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr))
 		pr_warn("dmxcsa: /sys/module/dmxcsa/active is missing\n");
 
+	find_big_cpus();
 	for (i = 0; i < MAX_PATHS; i++) {
 		struct task_struct *t = i ? kthread_create(worker_fn, &paths[i], "dmxcsa%d", i) :
 					    kthread_create(worker_fn, &paths[i], "dmxcsa");
@@ -5343,6 +5396,8 @@ static int __init dmxcsa_init(void)
 			break;
 		}
 		worker[i] = t;
+		if (!cpumask_empty(&big_cpus))
+			set_cpus_allowed_ptr(t, &big_cpus);
 		wake_up_process(t);
 	}
 	if (!worker[0] || i < MAX_PATHS) {
@@ -5361,6 +5416,8 @@ static int __init dmxcsa_init(void)
 	}
 
 	say("ready: %d ca nodes, shadow demux%d", ncah, shadow);
+	if (!cpumask_empty(&big_cpus))
+		say("workers on the %u big cores", cpumask_weight(&big_cpus));
 	return 0;
 
 fail:

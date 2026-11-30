@@ -135,6 +135,9 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   full batches, or until it has waited 100 ms past the delay: 64 KB on
   HiSilicon and Amlogic, elsewhere enigma2's SoftCSA sizes, 32 KB and 4 KB
   while the sound is MPEG, whose Broadcom decoders run dry on large writes.
+- **On big and little cores the workers keep to the big ones.** Left to
+  itself, the scheduler put them on the little cores, where a batch took twice
+  as long. The little cores are known by their part numbers.
 - **The CA client needs no patch and is not the problem.** When it stops
   delivering, the module is doing something to its demux.
 - **Fast channel change bypasses the demux for the picture.** Where a driver
