@@ -1852,6 +1852,25 @@ static long dmx_call(struct file *f, unsigned int cmd, void *karg)
 }
 
 /*
+ * Some drivers know tuner sources only and refuse a dvr as source (EINVAL).
+ * There dvb-core hands the node to its dvr when the dvr is opened for
+ * writing, as it does for userspace playback.
+ */
+static bool dvr_by_open;
+
+/* set a node to read from its dvr */
+static long dvr_source(struct file *f)
+{
+	int src = dvr_src_base;
+	long ret = dmx_call(f, DMX_SET_SOURCE, &src);
+
+	/* EBUSY: it is the dvr already */
+	if (ret == -EBUSY || (ret == -EINVAL && dvr_by_open))
+		return 0;
+	return ret;
+}
+
+/*
  * The order a service's decoder filters are stopped and started in: clock
  * first, then picture, then sound. The vendor driver looks for the clock on
  * the node the picture filter is started on, so the clock has to be there
@@ -2427,7 +2446,7 @@ static bool shadow_free(const struct dpath *dp, int n)
  */
 static bool xout_up(struct dpath *dp, int k)
 {
-	int kk, n, src = dvr_src_base;
+	int kk, n;
 	struct file *f;
 	long ret;
 
@@ -2440,9 +2459,9 @@ static bool xout_up(struct dpath *dp, int k)
 		f = open_dev("demux", n, O_RDWR | O_NONBLOCK);
 		if (!f)
 			continue;
-		ret = dmx_call(f, DMX_SET_SOURCE, &src);
+		ret = dvr_source(f);
 		own_close(f);
-		if (ret && ret != -EBUSY)
+		if (ret)
 			continue;
 		dp->xdvr[k] = open_dvr(n, &ret);
 		if (dp->xdvr[k]) {
@@ -2521,15 +2540,14 @@ static void shadow_pick(struct dpath *dp)
  * it is taken; a tuner set on it meanwhile closed what the dvr feeds */
 static bool shadow_source(struct dpath *dp)
 {
-	int src = dvr_src_base, ret = -ENODEV;
 	struct file *f = dp->sh >= 0 ? open_dev("demux", dp->sh, O_RDWR | O_NONBLOCK) : NULL;
+	long ret = -ENODEV;
 
 	if (f) {
-		ret = dmx_call(f, DMX_SET_SOURCE, &src);
+		ret = dvr_source(f);
 		own_close(f);
 	}
-	/* EBUSY: it is the dvr already */
-	return !ret || ret == -EBUSY;
+	return !ret;
 }
 
 /* someone else set a source on a node */
@@ -4930,6 +4948,8 @@ static int show(struct seq_file *m, void *v)
 
 	seq_printf(m, "bitslice: %s, %u packets per batch\n",
 		   dmxcsa_bitslice(), dvbcsa_bs_batch_size());
+	if (dvr_by_open)
+		seq_puts(m, "dvr source: taken by opening the dvr\n");
 
 	seq_printf(m, "\nreads=%llu bytes=%llu writes=%llu write_errors=%llu",
 		   st_reads, st_bytes, st_writes, st_werrs);
@@ -5372,10 +5392,16 @@ static int __init dmxcsa_init(void)
 	/* the shadow reads from its own dvr, for good. Set once, here, while
 	 * nothing is open on it - the only clean moment to set a source. */
 	f = open_dev("demux", shadow, O_RDWR | O_NONBLOCK);
+	ret = f ? dmx_call(f, DMX_SET_SOURCE, &src) : -ENODEV;
+	if (ret == -EINVAL) {
+		dvr_by_open = true;
+		pr_info("dmxcsa: the driver takes no dvr as source, a dvr takes its demux when opened\n");
+		ret = 0;
+	}
 	/* some drivers keep the source over an unload and answer EBUSY
 	 * when it is set to the dvr again */
-	if (!f || ((ret = dmx_call(f, DMX_SET_SOURCE, &src)) && ret != -EBUSY)) {
-		pr_err("dmxcsa: demux%d cannot be set to its dvr\n", shadow);
+	if (ret && ret != -EBUSY) {
+		pr_err("dmxcsa: demux%d cannot be set to its dvr (%d)\n", shadow, ret);
 		if (f)
 			filp_close(f, NULL);
 		unhook_dmx();
