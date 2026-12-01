@@ -281,6 +281,16 @@ static int relink = DMXCSA_RELINK;
 module_param(relink, int, 0644);
 MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken back after every filter start, so a channel the driver left on old keys lets them through");
 
+/* Behind a tap that hands over in blocks the decoder's stream is paced by its
+ * pcr, see pace_out(). The decoder of the et9x00 ran dry on it and repeated
+ * frames; fed what has come due at once it plays clean. */
+#ifndef DMXCSA_PACE
+#define DMXCSA_PACE	1
+#endif
+static int pace_on = DMXCSA_PACE;
+module_param_named(pace, pace_on, int, 0644);
+MODULE_PARM_DESC(pace, "1 = pace the decoder's stream by its pcr behind a tap that hands over in blocks, 0 = never; from the next channel change");
+
 #ifndef DMXCSA_REBIND
 #define DMXCSA_REBIND	0
 #endif
@@ -2593,7 +2603,7 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 	WRITE_ONCE(dp->node, node);
 	WRITE_ONCE(dp->feed_held, false);
 	dp->tap_size = TAP_BUFFER;
-	paced = tap_blocky;
+	paced = tap_blocky && pace_on;
 	dp->noclock = (rebind & REBIND_NOCLOCK) != 0;
 	live = dp->live = path_new(node, true);
 	if (live && live->delayed && paced)
@@ -3101,7 +3111,7 @@ static void tap_watch(struct pbpath *live)
 	w->last_ns = now;
 	if (w->handovers && w->gap_ms >= TAP_BLOCKY_MS && !tap_blocky) {
 		tap_blocky = true;
-		if (live->delayed && !live->pace.buf)
+		if (live->delayed && !live->pace.buf && pace_on)
 			pace_init(live);
 	}
 	if (now - w->start_ns < (u64)TAP_WATCH_MS * NSEC_PER_MSEC)
@@ -5311,7 +5321,9 @@ static int show(struct seq_file *m, void *v)
 	if (st_tap_gap >= 0)
 		seq_printf(m, "  decoder start: tap gaps up to %d ms in the first %d s\n",
 			   st_tap_gap, TAP_WATCH_MS / 1000);
-	if (tap_blocky)
+	if (tap_blocky && !pace_on)
+		seq_puts(m, "  not paced (pace=0)\n");
+	else if (tap_blocky)
 		seq_printf(m, "  paced: lead %d ms, first block %d ms, %llu late, moved back %d ms, %llu rebased, %llu dropped\n",
 			   READ_ONCE(pace_lead_ms), st_pace_span, st_pace_late, st_pace_shift,
 			   st_pace_rebase, st_pace_drop);
