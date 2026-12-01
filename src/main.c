@@ -3753,20 +3753,242 @@ static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
 	return ret;
 }
 
+/*
+ * Readers on a shadow - a bitrate counter, an audio channel probe, a scramble
+ * monitor - ask for the service's own pids, while the stream there carries
+ * them renumbered (see path_renumber()). Their filters are set on the stand-in
+ * pids instead, and a ts reader gets its packets back under the pids it asked
+ * for. Only the path's own decoder's pids, not those of further decoders.
+ */
+#define MAX_SHR	32
+#define SHR_CHUNK	(TS_LEN * 21)	/* within a page, never short of memory */
+
+struct shr {
+	struct file *f;
+	bool ts;
+	int n;
+	u16 from[MAX_TAP], to[MAX_TAP];
+};
+
+static struct shr shr[MAX_SHR];
+static DEFINE_SPINLOCK(shrlock);
+
+/* the stand-in of a service pid on the shadow node, -1 for none */
+static int shadow_pid(int node, u16 pid)
+{
+	int i, j, to = -1;
+
+	if (node < 0)
+		return -1;
+	/* filters on any node come here: those not on a shadow pass without
+	 * waiting for the lock, which a worker holds while it descrambles */
+	for (i = 0; i < MAX_PATHS; i++)
+		if (READ_ONCE(paths[i].node) >= 0 && READ_ONCE(paths[i].sh) == node)
+			break;
+	if (i == MAX_PATHS)
+		return -1;
+	mutex_lock(&lock);
+	for (i = 0; i < MAX_PATHS && to < 0; i++) {
+		struct dpath *dp = &paths[i];
+
+		if (dp->node < 0 || dp->sh != node)
+			continue;
+		for (j = 0; j < dp->pmap_n; j++)
+			if (dp->pmap_from[j] == pid) {
+				to = remapped(dp, 0, j);
+				break;
+			}
+	}
+	mutex_unlock(&lock);
+	return to;
+}
+
+static struct shr *shr_find(struct file *f)
+{
+	int i;
+
+	for (i = 0; i < MAX_SHR; i++)
+		if (shr[i].f == f)
+			return &shr[i];
+	return NULL;
+}
+
+/* add = false: from is the only pid the file has now, or none with from < 0 */
+static void shr_note(struct file *f, int from, int to, bool ts, bool add)
+{
+	unsigned long flags;
+	struct shr *s;
+	int i;
+
+	spin_lock_irqsave(&shrlock, flags);
+	s = shr_find(f);
+	if (!s && from >= 0)
+		s = shr_find(NULL);
+	if (s && !add) {
+		s->n = 0;
+		s->f = NULL;
+	}
+	if (s && from >= 0 && s->n < MAX_TAP) {
+		/* pids are added only to a ts filter */
+		if (!add || s->f != f)
+			s->ts = ts || add;
+		s->f = f;
+		s->from[s->n] = from;
+		s->to[s->n++] = to;
+	}
+	if (s && from < 0 && add)
+		for (i = 0; i < s->n; i++)
+			if (s->to[i] == to) {
+				s->from[i] = s->from[--s->n];
+				s->to[i] = s->to[s->n];
+				if (!s->n)
+					s->f = NULL;
+				break;
+			}
+	spin_unlock_irqrestore(&shrlock, flags);
+}
+
+/* the stand-in a file's filter has for one of its pids, -1 for none */
+static int shr_to(struct file *f, u16 from)
+{
+	unsigned long flags;
+	struct shr *s;
+	int i, to = -1;
+
+	spin_lock_irqsave(&shrlock, flags);
+	s = shr_find(f);
+	for (i = 0; s && i < s->n; i++)
+		if (s->from[i] == from)
+			to = s->to[i];
+	spin_unlock_irqrestore(&shrlock, flags);
+	return to;
+}
+
+static bool shr_ts(struct file *f)
+{
+	unsigned long flags;
+	struct shr *s;
+	bool ts;
+
+	spin_lock_irqsave(&shrlock, flags);
+	s = shr_find(f);
+	ts = s && s->ts;
+	spin_unlock_irqrestore(&shrlock, flags);
+	return ts;
+}
+
+/* the packets a ts reader got, back under the pids it asked for */
+static void shr_unmap(struct file *f, char __user *ubuf, ssize_t len)
+{
+	u16 from[MAX_TAP], to[MAX_TAP];
+	unsigned long flags;
+	struct shr *s;
+	size_t chunk;
+	ssize_t at, k;
+	u8 *b;
+	int i, n = 0;
+
+	spin_lock_irqsave(&shrlock, flags);
+	s = shr_find(f);
+	if (s) {
+		n = s->n;
+		memcpy(from, s->from, sizeof(from));
+		memcpy(to, s->to, sizeof(to));
+	}
+	spin_unlock_irqrestore(&shrlock, flags);
+	len -= len % TS_LEN;
+	if (!n || !len)
+		return;
+
+	/* a page at a time, one copy in and one out each */
+	chunk = min_t(size_t, len, SHR_CHUNK);
+	b = kmalloc(chunk, GFP_KERNEL);
+	if (!b)
+		return;
+	for (at = 0; at < len; at += chunk) {
+		size_t m = min_t(size_t, len - at, chunk);
+		bool changed = false;
+
+		if (copy_from_user(b, ubuf + at, m))
+			break;
+		for (k = 0; k + TS_LEN <= m; k += TS_LEN) {
+			u8 *q = b + k;
+			u16 pid = ((q[1] & 0x1f) << 8) | q[2];
+
+			if (q[0] != 0x47)
+				continue;
+			for (i = 0; i < n; i++)
+				if (to[i] == pid) {
+					q[1] = (q[1] & 0xe0) | (from[i] >> 8);
+					q[2] = from[i] & 0xff;
+					changed = true;
+					break;
+				}
+		}
+		if (changed && copy_to_user(ubuf + at, b, m))
+			break;
+	}
+	kfree(b);
+}
+
+/* a filter set on a shadow by somebody else: on the stand-in pid */
+static bool shr_ioctl(struct file *f, unsigned int cmd, unsigned long arg, long *ret)
+{
+	struct dmx_pes_filter_params p;
+	int node = node_of(f), to;
+	u16 pid;
+
+	if (node < 0 || dec_find(f))
+		return false;
+	if (cmd == DMX_SET_PES_FILTER) {
+		if (copy_from_user(&p, (void __user *)arg, sizeof(p)) ||
+		    p.output == DMX_OUT_DECODER)
+			return false;
+		to = shadow_pid(node, p.pid);
+		if (to < 0) {
+			shr_note(f, -1, -1, false, false);
+			return false;
+		}
+		pid = p.pid;
+		p.pid = to;
+		*ret = dmx_call(f, cmd, &p);
+		shr_note(f, *ret ? -1 : pid, to, p.output == DMX_OUT_TS_TAP ||
+			 p.output == DMX_OUT_TSDEMUX_TAP, false);
+		return true;
+	}
+	if (cmd != DMX_ADD_PID && cmd != DMX_REMOVE_PID)
+		return false;
+	if (copy_from_user(&pid, (void __user *)arg, sizeof(pid)))
+		return false;
+	to = cmd == DMX_ADD_PID ? shadow_pid(node, pid) : shr_to(f, pid);
+	if (to < 0)
+		return false;
+	{
+		u16 t = to;
+
+		*ret = dmx_call(f, cmd, &t);
+	}
+	if (!*ret)
+		shr_note(f, cmd == DMX_ADD_PID ? pid : -1, to, false, true);
+	return true;
+}
+
 static ssize_t dmx_read_hook(struct file *f, char __user *ubuf, size_t len,
 			     loff_t *pos)
 {
-	bool pending;
+	bool pending, ts = shr_ts(f);
 	ssize_t ret;
 
 	/* a tap is read in whole packets: what comes out of a path is, and a
 	 * reader asking for 4096 bytes would else put more in than it takes */
-	if (len >= TS_LEN && rdr_node(f) >= 0)
+	if (len >= TS_LEN && (ts || rdr_node(f) >= 0))
 		len -= len % TS_LEN;
 
 	atomic_inc(&dmx_inflight);
 	for (;;) {
 		ret = dmx_read_orig(f, ubuf, len, pos);
+		if (ts && ret > 0)
+			shr_unmap(f, ubuf, ret);
 		ret = rdr_through(f, ubuf, len, ret, &pending);
 		/* a blocking reader waits until something is due */
 		if (ret != -EAGAIN || (f->f_flags & O_NONBLOCK) || !pending)
@@ -4274,9 +4496,13 @@ static long dmx_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 			cmd == DMX_START ? "start" : cmd == DMX_STOP ? "stop" : "source", arg);
 	if (cmd == DMX_SET_SOURCE)
 		note_source(f, arg);
-	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_START || cmd == DMX_STOP)
+	if (cmd == DMX_SET_PES_FILTER || cmd == DMX_ADD_PID || cmd == DMX_REMOVE_PID)
+		done = shr_ioctl(f, cmd, arg, &ret);
+	else if (cmd == DMX_SET_FILTER)
+		shr_note(f, -1, -1, false, false);
+	if (!done && (cmd == DMX_SET_PES_FILTER || cmd == DMX_START || cmd == DMX_STOP))
 		done = dec_ioctl(f, cmd, arg, &ret);
-	else if (cmd == DMX_GET_STC)
+	else if (!done && cmd == DMX_GET_STC)
 		done = stc_ioctl(f, arg, &ret);
 	if (!done)
 		ret = dmx_orig(f, cmd, arg);
@@ -4307,6 +4533,7 @@ static int dmx_release_hook(struct inode *ino, struct file *f)
 	rnode = tap_as_recording ? rdr_node(f) : -1;
 	user_drop(f);
 	rdr_track(f, false);
+	shr_note(f, -1, -1, false, false);
 	if (dec_find(f)) {
 		unsigned int going = 0;
 

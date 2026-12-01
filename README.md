@@ -354,6 +354,11 @@ Both wake whoever waits on them (`POLLPRI`) when they change; read them again
 from the start then. The `shadow` parameter is not the shadow in use: it is a
 load time setting.
 
+On the shadow the decoder's pids are renumbered. A filter set there on one of
+the service's own pids is moved to its stand-in, and a ts reader gets its
+packets back under the pid it asked for, so readers use the pids of the
+service as on the live demux.
+
 Parameters, under `/sys/module/dmxcsa/parameters/`:
 
 | | |
