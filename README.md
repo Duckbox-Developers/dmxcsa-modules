@@ -343,6 +343,17 @@ they leave.
 `/proc/dmxcsa` shows the state: whether a decoder runs over the shadow, the
 counters (`bad` pes starts should stay 0), the decoder filters and the slots.
 
+For userspace, under `/sys/module/dmxcsa/`:
+
+| | |
+|---|---|
+| `active` | the demux nodes that carry a csa-alt service, one number each |
+| `shadows` | for each node whose decoder runs on a shadow `<node>:<shadow>`, e.g. `0:10`; there the stream is clear, for readers such as bitrate or audio channel detection. Only the node's own decoder, not further ones |
+
+Both wake whoever waits on them (`POLLPRI`) when they change; read them again
+from the start then. The `shadow` parameter is not the shadow in use: it is a
+load time setting.
+
 Parameters, under `/sys/module/dmxcsa/parameters/`:
 
 | | |

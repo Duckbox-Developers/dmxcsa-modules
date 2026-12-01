@@ -2983,6 +2983,55 @@ static void active_tell(void)
 }
 
 /*
+ * /sys/module/dmxcsa/shadows: for each node whose decoder runs on a shadow,
+ * "<node>:<shadow>", so that readers of the clear stream find it. Only the
+ * path's own decoder; further decoders' shadows are not listed. A change
+ * wakes those waiting on the file.
+ */
+static int shadows_told[MAX_PATHS][2];
+
+static void shadows_now(int s[MAX_PATHS][2])
+{
+	int i;
+
+	for (i = 0; i < MAX_PATHS; i++) {
+		s[i][0] = READ_ONCE(paths[i].node);
+		s[i][1] = s[i][0] >= 0 ? READ_ONCE(paths[i].sh) : -1;
+		if (s[i][1] < 0)
+			s[i][0] = -1;
+	}
+}
+
+static ssize_t shadows_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+			    char *buf)
+{
+	int s[MAX_PATHS][2];
+	int i, n = 0;
+
+	shadows_now(s);
+	for (i = 0; i < MAX_PATHS; i++)
+		if (s[i][0] >= 0)
+			n += scnprintf(buf + n, PAGE_SIZE - n, "%s%d:%d", n ? " " : "",
+				       s[i][0], s[i][1]);
+	n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
+	return n;
+}
+
+static struct module_attribute shadows_attr = __ATTR_RO(shadows);
+
+/* from the worker, with no lock held */
+static void shadows_tell(void)
+{
+	int s[MAX_PATHS][2];
+
+	shadows_now(s);
+	if (!memcmp(s, shadows_told, sizeof(s)))
+		return;
+	memcpy(shadows_told, s, sizeof(s));
+	sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "shadows");
+}
+
+/*
  * What happened to a service that its viewer should hear of goes out as a
  * change uevent of the module, DMXCSA_EVENT naming it and DMXCSA_DEMUX the
  * node. Noted wherever it happens, sent from the worker with no lock held.
@@ -3495,6 +3544,7 @@ unlock:
 		mutex_unlock(&lock);
 		if (!dp->idx) {
 			active_tell();
+			shadows_tell();
 			event_tell();
 			hold_tell();
 		}
@@ -5425,6 +5475,9 @@ static int __init dmxcsa_init(void)
 	proc_create("dmxcsa", 0444, NULL, &pops);
 	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr))
 		pr_warn("dmxcsa: /sys/module/dmxcsa/active is missing\n");
+	memset(shadows_told, 0xff, sizeof(shadows_told));
+	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &shadows_attr.attr))
+		pr_warn("dmxcsa: /sys/module/dmxcsa/shadows is missing\n");
 
 	find_big_cpus();
 	for (i = 0; i < MAX_PATHS; i++) {
@@ -5446,6 +5499,7 @@ static int __init dmxcsa_init(void)
 				kthread_stop(worker[i]);
 				worker[i] = NULL;
 			}
+		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &shadows_attr.attr);
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 		remove_proc_entry("dmxcsa", NULL);
 		unhook_fcc();
@@ -5496,6 +5550,7 @@ static void __exit dmxcsa_exit(void)
 	unhook_dmx();
 	if (own_task)
 		kthread_stop(own_task);
+	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &shadows_attr.attr);
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 	remove_proc_entry("dmxcsa", NULL);
 
