@@ -984,6 +984,8 @@ static u64 lastmsg_ns;		/* when it was said */
 /* the service the status page counts for, see stats_zap() */
 static int zap_node = -1;
 static unsigned long zap_keep_until;
+/* a path set up anew for the service still playing keeps the node's delay */
+static bool delay_keep;
 static u64 load_ns;
 
 /* from csa_kernel.c */
@@ -1703,7 +1705,7 @@ static struct pbpath *path_new(int node, bool decoder)
 	p->node = node;
 	p->decoder = decoder;
 
-	if (!n->paths++) {
+	if (!n->paths++ && !delay_keep) {
 		int want = READ_ONCE(delay);
 
 		n->automatic = want < 0;
@@ -2587,7 +2589,7 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 {
 	struct pbpath *live;
 	struct file *stc;
-	bool paced;
+	bool paced, same;
 	long err;
 	int i, r, others = 0;
 
@@ -2609,17 +2611,23 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 		dp->retry_jif = jiffies + HZ;
 		return;
 	}
+	/* set up anew for the service still playing - after a dark period, or
+	 * as the shadow moved: its numbers and its learned delay stay */
+	same = node == zap_node && time_before(jiffies, zap_keep_until);
+	zap_keep_until = jiffies;
 	for (i = 0; i < MAX_PATHS; i++)
 		if (&paths[i] != dp && paths[i].node >= 0)
 			others++;
-	if (!others)
+	if (!others && !same)
 		stats_zap(node);
 	WRITE_ONCE(dp->node, node);
 	WRITE_ONCE(dp->feed_held, false);
 	dp->tap_size = TAP_BUFFER;
 	paced = tap_blocky && pace_on;
 	dp->noclock = (rebind & REBIND_NOCLOCK) != 0;
+	delay_keep = same;
 	live = dp->live = path_new(node, true);
+	delay_keep = false;
 	if (live && live->delayed && paced)
 		pace_init(live);
 	if (live) {
@@ -3483,7 +3491,7 @@ static int worker_fn(void *arg)
 			}
 			dp->shadow_lost = false;
 			dp->stale = false;
-			/* the same service goes on: its numbers stay */
+			/* the same service goes on: its numbers and delay stay */
 			zap_keep_until = jiffies + 2 * HZ;
 			path_down(dp);
 			fcc_kick();
@@ -5289,8 +5297,6 @@ static u64 zap_ns, st_services;
  */
 static void stats_zap(int node)
 {
-	if (node == zap_node && time_before(jiffies, zap_keep_until))
-		return;
 	stats_take(&zap_base);
 	zap_ns = now_ns();
 	zap_node = node;
