@@ -20,5 +20,7 @@ MODULES_INSTALL_TARGET = "modules_install"
 MODULE_NAME = "dmxcsa"
 
 EXTRA_OEMAKE += "KERNELDIR=${STAGING_KERNEL_DIR}"
+# the box name, for the per-box exceptions in src/Makefile
+EXTRA_OEMAKE += "DMXCSA_BOX=${MACHINEBUILD}"
 
 export KCFLAGS = "-std=gnu17"

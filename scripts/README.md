@@ -32,8 +32,9 @@ it from the kernel configuration:
 
 - bitslice backend: NEON with `CONFIG_KERNEL_MODE_NEON`, the 32-bit word otherwise
 - `rebind`/`relink` defaults by driver family (Amlogic, Dreambox, HiSilicon,
-  other Broadcom); a single box can be set apart with `rebind-<box>` /
-  `relink-<box>` in `src/Makefile` once the recipe passes `DMXCSA_BOX`
+  other Broadcom); a single box is set apart with `rebind-<box>` /
+  `relink-<box>` / `pace-<box>` in `src/Makefile`, by the box name the recipe
+  passes as `DMXCSA_BOX`
 
 ## One box
 
