@@ -360,9 +360,11 @@ For userspace, under `/sys/module/dmxcsa/`:
 |---|---|
 | `active` | the demux nodes that carry a csa-alt service, one number each |
 | `shadows` | for each node whose decoder runs on a shadow `<node>:<shadow>`, e.g. `0:10`; there the stream is clear, for readers such as bitrate or audio channel detection. Only the node's own decoder, not further ones |
+| `latecw` | the last 16 control words that came late, a line each, oldest first: the local time the softcam's log has, the date as ISO (`2026-12-01 21:55:49`, the zone of `/etc/localtime`), the word as `cw=` in upper case hex as in that log, `late=<ms>ms`, `delay=<ms>ms` or `<before>><after>ms`, `result=raised\|limit\|max\|fixed` (raised; more than the delay can take; at its ceiling; set by hand), `buffer=<used>/<size>KB` of the delay line then, and the service's `video=` and `audio=` pids |
+| `badcw` | the last 16 control words that came but did not open their period, as in `latecw`: the time, `cw=` and the service's `video=` and `audio=` pids. A word that only came late is in `latecw` |
 
-Both wake whoever waits on them (`POLLPRI`) when they change; read them again
-from the start then. The `shadow` parameter is not the shadow in use: it is a
+All four wake whoever waits on them (`POLLPRI`) when they change; read them
+again from the start then. The `shadow` parameter is not the shadow in use: it is a
 load time setting.
 
 On the shadow the decoder's pids are renumbered. A filter set there on one of

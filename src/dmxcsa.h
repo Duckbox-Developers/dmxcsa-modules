@@ -92,6 +92,9 @@ enum {
 	DMXCSA_EV_N
 };
 void dmxcsa_event(int what, int node);
+/* for /sys/module/dmxcsa/badcw: a new word that does not open its period */
+struct engine;
+void dmxcsa_badcw(const struct engine *e, const u8 *cw);
 /* the decoder of a node starts over, as on a channel change */
 void dmxcsa_resync(int node);
 
@@ -153,5 +156,9 @@ int engine_take_late(struct engine *e);
  * measured so far is covered by it. */
 void engine_credit(struct engine *e, int ms);
 int engine_slot(const struct engine *e);
+/* the parity of the word the last shortfall was measured on */
+int engine_late_parity(const struct engine *e);
+/* the word in force for a parity */
+void engine_cw(const struct engine *e, int parity, u8 *cw);
 
 #endif

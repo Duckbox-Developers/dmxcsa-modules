@@ -1764,7 +1764,12 @@ static void node_credit(int node, int ms)
  * missing rather than late, and it leaves the delay as it is. A value the
  * user set is theirs, so there only the gap is taken.
  */
-static void node_late(int node, int late)
+/* what came of a late word, for /sys/module/dmxcsa/latecw */
+enum { LATE_RAISED, LATE_LIMIT, LATE_MAX, LATE_FIXED };
+static void late_note(int node, int parity, const u8 *cw, int late, int from, int to,
+		      int result);
+
+static void node_late(int node, int late, int parity, const u8 *cw)
 {
 	struct nodedelay *n = &nd[node];
 	int was = n->ms, want;
@@ -1772,8 +1777,10 @@ static void node_late(int node, int late)
 	n->last_late = late;
 	if (!n->automatic) {
 		/* with no delay at all a late word is what was asked for */
-		if (was)
+		if (was) {
 			dmxcsa_event(DMXCSA_EV_LIMIT, node);
+			late_note(node, parity, cw, late, was, was, LATE_FIXED);
+		}
 		if (was && (++n->limits <= 5 || !(n->limits % 50)))
 			say("demux%d: control word was %d ms late, the delay is fixed at %d ms",
 			    node, late, was);
@@ -1782,6 +1789,7 @@ static void node_late(int node, int late)
 
 	if (was + late > MAX_DELAY_MS) {
 		dmxcsa_event(DMXCSA_EV_LIMIT, node);
+		late_note(node, parity, cw, late, was, was, LATE_LIMIT);
 		if (++n->limits <= 5 || !(n->limits % 50))
 			say("demux%d: control word was %d ms late, more than the delay can take up; it stays at %d ms",
 			    node, late, was);
@@ -1793,6 +1801,7 @@ static void node_late(int node, int late)
 		want = MAX_DELAY_MS;
 	if (want <= was) {
 		dmxcsa_event(DMXCSA_EV_LIMIT, node);
+		late_note(node, parity, cw, late, was, was, LATE_MAX);
 		if (++n->limits <= 5 || !(n->limits % 50))
 			say("demux%d: control word was %d ms late, the delay cannot grow past %d ms",
 			    node, late, was);
@@ -1802,6 +1811,7 @@ static void node_late(int node, int late)
 	n->ms = want;
 	n->raises++;
 	dmxcsa_event(DMXCSA_EV_RAISED, node);
+	late_note(node, parity, cw, late, was, want, LATE_RAISED);
 	if (live_of(node))
 		live_of(node)->shift_pending += want - was;
 	say("demux%d: control word was %d ms late for a %d ms delay, raised to %d ms",
@@ -1834,8 +1844,13 @@ static void path_run(struct pbpath *p, u8 *data, size_t len)
 		if (!p->eng[i])
 			continue;
 		late = engine_take_late(p->eng[i]);
-		if (late > 0 && p->delayed)
-			node_late(p->node, late);
+		if (late > 0 && p->delayed) {
+			int parity = engine_late_parity(p->eng[i]);
+			u8 cw[8];
+
+			engine_cw(p->eng[i], parity, cw);
+			node_late(p->node, late, parity, cw);
+		}
 	}
 }
 
@@ -3063,6 +3078,459 @@ static void shadows_tell(void)
 	sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "shadows");
 }
 
+/* ------------------------------------------------------ word history */
+
+/*
+ * The words that came late and the periods no word opened, the last ones of
+ * each, for /sys/module/dmxcsa/latecw and badcw: when, on which service as
+ * far as the module knows it - its pids and the decoder's - and what came of
+ * it. A line per event, oldest first; whoever waits on a file (POLLPRI) is
+ * woken by a new one. Noted under the lock, told from the worker.
+ */
+#define CWLOG_N	16
+
+struct cwlog {
+	u64 real_ns;
+	u8 cw[8];			/* as the softcam's log shows it */
+	int vpid, apid;
+	/* late */
+	int late, from, to, result;
+	int buf_kb, buf_size_kb;
+};
+
+static struct cwlog late_log[CWLOG_N], bad_log[CWLOG_N];
+static unsigned int late_n, bad_n;
+static unsigned long cwlog_new;		/* bit 0 latecw, bit 1 badcw */
+static DEFINE_SPINLOCK(cwlock);
+
+static void cwlog_fill(struct cwlog *c, int node, const u8 *cw)
+{
+	int i;
+
+	memset(c, 0, sizeof(*c));
+	c->real_ns = ktime_to_ns(ktime_get_real());
+	memcpy(c->cw, cw, 8);
+	c->vpid = c->apid = -1;
+	for (i = 0; i < MAX_DEC; i++) {
+		int t = dec[i].par.pes_type;
+
+		if (!dec[i].f || dec[i].node != node || t >= 5)
+			continue;
+		if (t == 1 && c->vpid < 0)
+			c->vpid = dec[i].par.pid;
+		else if (t == 0 && c->apid < 0)
+			c->apid = dec[i].par.pid;
+	}
+}
+
+/* under the lock */
+static void late_note(int node, int parity, const u8 *cw, int late, int from, int to,
+		      int result)
+{
+	struct pbpath *live = live_of(node);
+	struct cwlog c;
+	unsigned long flags;
+
+	cwlog_fill(&c, node, cw);
+	c.late = late;
+	c.from = from;
+	c.to = to;
+	c.result = result;
+	if (live && live->delayed) {
+		c.buf_kb = line_used(&live->line) >> 10;
+		c.buf_size_kb = live->line.size >> 10;
+	}
+	spin_lock_irqsave(&cwlock, flags);
+	late_log[late_n++ % CWLOG_N] = c;
+	spin_unlock_irqrestore(&cwlock, flags);
+	set_bit(0, &cwlog_new);
+}
+
+/* the demux node of the path an engine descrambles for */
+static int eng_node(const struct engine *e)
+{
+	int i, j;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		for (j = 0; paths[i].live && j < MAX_SLOTS; j++)
+			if (paths[i].live->eng[j] == e)
+				return paths[i].live->node;
+	for (i = 0; i < MAX_RDR; i++)
+		for (j = 0; rdr[i].p && j < MAX_SLOTS; j++)
+			if (rdr[i].p->eng[j] == e)
+				return rdr[i].p->node;
+	return -1;
+}
+
+/* a new word that does not open its period. From the engine, under the lock. */
+void dmxcsa_badcw(const struct engine *e, const u8 *cw)
+{
+	struct cwlog c;
+	unsigned long flags;
+
+	cwlog_fill(&c, eng_node(e), cw);
+	spin_lock_irqsave(&cwlock, flags);
+	bad_log[bad_n++ % CWLOG_N] = c;
+	spin_unlock_irqrestore(&cwlock, flags);
+	set_bit(1, &cwlog_new);
+}
+
+/*
+ * The local time, as the softcam's log shows it: from /etc/localtime, the
+ * zone userspace keeps its clock in. Its transitions where they reach this
+ * far, else the rule at its end ("CET-1CEST,M3.5.0,M10.5.0/3"). Read again
+ * at most every ten minutes, so a zone set anew shows soon.
+ */
+#define TZ_FILE		"/etc/localtime"
+#define TZ_MAX		16384
+#define TZ_RECHECK	600
+
+static long days_from_civil(long y, long m, long d)
+{
+	long era, yoe, doy, doe;
+
+	y -= m <= 2;
+	era = (y >= 0 ? y : y - 399) / 400;
+	yoe = y - era * 400;
+	doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+	doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	return era * 146097 + doe - 719468;
+}
+
+static void civil_from_days(long z, long *y, long *m, long *d)
+{
+	long era, doe, yoe, doy, mp;
+
+	z += 719468;
+	era = (z >= 0 ? z : z - 146096) / 146097;
+	doe = z - era * 146097;
+	yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	mp = (5 * doy + 2) / 153;
+	*d = doy - (153 * mp + 2) / 5 + 1;
+	*m = mp < 10 ? mp + 3 : mp - 9;
+	*y = yoe + era * 400 + (*m <= 2);
+}
+
+static long floor_div(s64 a, long b)
+{
+	s64 q = div_s64(a, b);
+
+	return (long)(q * b > a ? q - 1 : q);
+}
+
+/* the rule at the end of a zone file */
+struct tzrule {
+	int std, dst;			/* seconds east of UTC */
+	bool has_dst;
+	int mon[2], week[2], wday[2], at[2];	/* start, end; at in seconds */
+};
+
+static const char *tz_name(const char *p)
+{
+	if (*p == '<') {
+		while (*p && *p != '>')
+			p++;
+		return *p ? p + 1 : p;
+	}
+	while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z'))
+		p++;
+	return p;
+}
+
+/* [+-]hh[:mm[:ss]] */
+static const char *tz_hms(const char *p, int *secs)
+{
+	int sign = 1, h = 0, m = 0, s = 0;
+
+	if (*p == '+' || *p == '-')
+		sign = *p++ == '-' ? -1 : 1;
+	while (*p >= '0' && *p <= '9')
+		h = h * 10 + *p++ - '0';
+	if (*p == ':') {
+		for (p++; *p >= '0' && *p <= '9'; p++)
+			m = m * 10 + *p - '0';
+		if (*p == ':')
+			for (p++; *p >= '0' && *p <= '9'; p++)
+				s = s * 10 + *p - '0';
+	}
+	*secs = sign * (h * 3600 + m * 60 + s);
+	return p;
+}
+
+/* ,Mm.w.d[/time] */
+static const char *tz_when(const char *p, struct tzrule *r, int i)
+{
+	int v[3] = { 0, 0, 0 }, k;
+
+	if (*p++ != ',' || *p++ != 'M')
+		return NULL;
+	for (k = 0; k < 3; k++) {
+		while (*p >= '0' && *p <= '9')
+			v[k] = v[k] * 10 + *p++ - '0';
+		if (k < 2 && *p++ != '.')
+			return NULL;
+	}
+	r->mon[i] = v[0];
+	r->week[i] = v[1];
+	r->wday[i] = v[2];
+	r->at[i] = 7200;
+	if (*p == '/')
+		p = tz_hms(p + 1, &r->at[i]);
+	return p;
+}
+
+static bool tz_rule(const char *p, struct tzrule *r)
+{
+	int off;
+
+	memset(r, 0, sizeof(*r));
+	p = tz_name(p);
+	if (!*p)
+		return false;
+	p = tz_hms(p, &off);
+	r->std = -off;			/* POSIX counts west of UTC */
+	if (!*p || *p == '\n')
+		return true;
+	p = tz_name(p);
+	r->dst = r->std + 3600;
+	if (*p && *p != ',' && *p != '\n') {
+		p = tz_hms(p, &off);
+		r->dst = -off;
+	}
+	p = tz_when(p, r, 0);
+	if (p)
+		p = tz_when(p, r, 1);
+	r->has_dst = p != NULL;
+	return true;
+}
+
+/* the moment, in UTC seconds, a rule's day comes in a year */
+static s64 tz_turn(const struct tzrule *r, int i, long y, int offset)
+{
+	static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+	long first = days_from_civil(y, r->mon[i], 1);
+	int wd1 = (int)((first % 7 + 7 + 4) % 7);	/* 1970-01-01 was a Thursday */
+	int len = mdays[r->mon[i] - 1] + (r->mon[i] == 2 && !(y % 4) && (y % 100 || !(y % 400)));
+	int day = 1 + (r->wday[i] - wd1 + 7) % 7 + (r->week[i] - 1) * 7;
+
+	while (day > len)
+		day -= 7;
+	return (s64)(first + day - 1) * 86400 + r->at[i] - offset;
+}
+
+static int tz_rule_offset(const struct tzrule *r, s64 t)
+{
+	long y, m, d;
+	s64 start, end;
+
+	if (!r->has_dst)
+		return r->std;
+	civil_from_days(floor_div(t + r->std, 86400), &y, &m, &d);
+	start = tz_turn(r, 0, y, r->std);	/* given in standard time */
+	end = tz_turn(r, 1, y, r->dst);		/* given in summer time */
+	if (start < end)
+		return t >= start && t < end ? r->dst : r->std;
+	return t >= start || t < end ? r->dst : r->std;
+}
+
+static u32 be32(const u8 *p)
+{
+	return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
+}
+
+static s64 be64(const u8 *p)
+{
+	return (s64)((u64)be32(p) << 32 | be32(p + 4));
+}
+
+/* the offset east of UTC for a moment, from a zone file; 0 where unreadable */
+static int tzif_offset(const u8 *b, size_t n, s64 t)
+{
+	u32 c[6];
+	size_t o, v1, need;
+	const u8 *tr, *idx, *types;
+	struct tzrule r;
+	char rule[64];
+	int i, k, last = -1, ttype = 0;
+
+	if (n < 44 || memcmp(b, "TZif", 4))
+		return 0;
+	for (k = 0; k < 6; k++)
+		c[k] = be32(b + 20 + 4 * k);
+	/* isut, isstd, leap, time, type, char */
+	v1 = c[3] * 5 + c[4] * 6 + c[5] + c[2] * 8 + c[1] + c[0];
+	if (b[4] < '2') {
+		o = 44;
+		if (o + v1 > n || !c[4])
+			return 0;
+		for (i = 0; i < (int)c[3]; i++)
+			if ((s32)be32(b + o + 4 * i) <= t)
+				last = i;
+		idx = b + o + c[3] * 4;
+		types = idx + c[3];
+		ttype = last >= 0 ? idx[last] : 0;
+		return ttype < (int)c[4] ? (s32)be32(types + 6 * ttype) : 0;
+	}
+	o = 44 + v1;
+	if (o + 44 > n || memcmp(b + o, "TZif", 4))
+		return 0;
+	for (k = 0; k < 6; k++)
+		c[k] = be32(b + o + 20 + 4 * k);
+	o += 44;
+	need = c[3] * 9 + c[4] * 6 + c[5] + c[2] * 12 + c[1] + c[0];
+	if (o + need > n || !c[4])
+		return 0;
+	tr = b + o;
+	idx = tr + c[3] * 8;
+	types = idx + c[3];
+	for (i = 0; i < (int)c[3]; i++)
+		if (be64(tr + 8 * i) <= t)
+			last = i;
+	/* past the last transition the rule at the end holds */
+	if (last == (int)c[3] - 1 && o + need + 1 < n && b[o + need] == '\n') {
+		size_t len = min_t(size_t, n - o - need - 1, sizeof(rule) - 1);
+
+		memcpy(rule, b + o + need + 1, len);
+		rule[len] = 0;
+		if (rule[0] && rule[0] != '\n' && tz_rule(rule, &r))
+			return tz_rule_offset(&r, t);
+	}
+	ttype = last >= 0 ? idx[last] : 0;
+	return ttype < (int)c[4] ? (s32)be32(types + 6 * ttype) : 0;
+}
+
+static DEFINE_MUTEX(tz_mtx);
+static u8 *tz_buf;
+static size_t tz_len;
+static unsigned long tz_read_jif;
+
+/* seconds east of UTC at a moment; reads the zone file from process context */
+static int local_offset(s64 t)
+{
+	struct file *f;
+	ssize_t n;
+	int off;
+
+	mutex_lock(&tz_mtx);
+	if (!tz_buf || time_after(jiffies, tz_read_jif + TZ_RECHECK * HZ)) {
+		tz_read_jif = jiffies;
+		if (!tz_buf)
+			tz_buf = kmalloc(TZ_MAX, GFP_KERNEL);
+		f = tz_buf ? filp_open(TZ_FILE, O_RDONLY, 0) : ERR_PTR(-ENOMEM);
+		if (!IS_ERR(f)) {
+			n = kread(f, (char *)tz_buf, TZ_MAX);
+			filp_close(f, NULL);
+			tz_len = n > 0 ? n : 0;
+		} else {
+			tz_len = 0;
+		}
+	}
+	off = tz_buf ? tzif_offset(tz_buf, tz_len, t) : 0;
+	mutex_unlock(&tz_mtx);
+	return off;
+}
+
+/* the local time the softcam's log has, the date as ISO: 2026-12-01 21:55:49 */
+static int fmt_local(char *b, size_t n, u64 real_ns)
+{
+	s64 t = (s64)div_u64(real_ns, NSEC_PER_SEC);
+	long y, m, d, sod;
+	s64 lt;
+
+	lt = t + local_offset(t);
+	civil_from_days(floor_div(lt, 86400), &y, &m, &d);
+	sod = (long)(lt - (s64)floor_div(lt, 86400) * 86400);
+	return scnprintf(b, n, "%04ld-%02ld-%02ld %02ld:%02ld:%02ld", y, m, d,
+			 sod / 3600, (sod / 60) % 60, sod % 60);
+}
+
+static int cwlog_service(char *b, size_t n, const struct cwlog *c)
+{
+	int len = 0;
+
+	len += c->vpid >= 0 ? scnprintf(b + len, n - len, " video=%04x", c->vpid) :
+			      scnprintf(b + len, n - len, " video=-");
+	len += c->apid >= 0 ? scnprintf(b + len, n - len, " audio=%04x", c->apid) :
+			      scnprintf(b + len, n - len, " audio=-");
+	return len;
+}
+
+static int cwlog_head(char *b, size_t n, const struct cwlog *c)
+{
+	int len = fmt_local(b, n, c->real_ns);
+
+	/* upper case, as the softcam's log has it */
+	len += scnprintf(b + len, n - len, "  cw=%02X%02X%02X%02X%02X%02X%02X%02X",
+			 c->cw[0], c->cw[1], c->cw[2], c->cw[3], c->cw[4], c->cw[5], c->cw[6],
+			 c->cw[7]);
+	return len;
+}
+
+static ssize_t latecw_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+			   char *buf)
+{
+	static const char *const result[] = { "raised", "limit", "max", "fixed" };
+	struct cwlog c;
+	unsigned long flags;
+	unsigned int i, n0;
+	int len = 0;
+
+	spin_lock_irqsave(&cwlock, flags);
+	n0 = late_n;
+	spin_unlock_irqrestore(&cwlock, flags);
+	for (i = n0 > CWLOG_N ? n0 - CWLOG_N : 0; i < n0; i++) {
+		spin_lock_irqsave(&cwlock, flags);
+		c = late_log[i % CWLOG_N];
+		spin_unlock_irqrestore(&cwlock, flags);
+		len += cwlog_head(buf + len, PAGE_SIZE - len, &c);
+		len += scnprintf(buf + len, PAGE_SIZE - len, " late=%dms", c.late);
+		if (c.to != c.from)
+			len += scnprintf(buf + len, PAGE_SIZE - len, " delay=%d>%dms", c.from, c.to);
+		else
+			len += scnprintf(buf + len, PAGE_SIZE - len, " delay=%dms", c.from);
+		len += scnprintf(buf + len, PAGE_SIZE - len, " result=%s buffer=%d/%dKB",
+				 result[c.result], c.buf_kb, c.buf_size_kb);
+		len += cwlog_service(buf + len, PAGE_SIZE - len, &c);
+		len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	}
+	return len;
+}
+
+static ssize_t badcw_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+			  char *buf)
+{
+	struct cwlog c;
+	unsigned long flags;
+	unsigned int i, n0;
+	int len = 0;
+
+	spin_lock_irqsave(&cwlock, flags);
+	n0 = bad_n;
+	spin_unlock_irqrestore(&cwlock, flags);
+	for (i = n0 > CWLOG_N ? n0 - CWLOG_N : 0; i < n0; i++) {
+		spin_lock_irqsave(&cwlock, flags);
+		c = bad_log[i % CWLOG_N];
+		spin_unlock_irqrestore(&cwlock, flags);
+		len += cwlog_head(buf + len, PAGE_SIZE - len, &c);
+		len += cwlog_service(buf + len, PAGE_SIZE - len, &c);
+		len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	}
+	return len;
+}
+
+static struct module_attribute latecw_attr = __ATTR_RO(latecw);
+static struct module_attribute badcw_attr = __ATTR_RO(badcw);
+
+/* from the worker, with no lock held */
+static void cwlog_tell(void)
+{
+	if (test_and_clear_bit(0, &cwlog_new))
+		sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "latecw");
+	if (test_and_clear_bit(1, &cwlog_new))
+		sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "badcw");
+}
+
 /*
  * What happened to a service that its viewer should hear of goes out as a
  * change uevent of the module, DMXCSA_EVENT naming it and DMXCSA_DEMUX the
@@ -3579,6 +4047,7 @@ unlock:
 		if (!dp->idx) {
 			active_tell();
 			shadows_tell();
+			cwlog_tell();
 			event_tell();
 			hold_tell();
 		}
@@ -6038,6 +6507,10 @@ static int __init dmxcsa_init(void)
 	memset(shadows_told, 0xff, sizeof(shadows_told));
 	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &shadows_attr.attr))
 		pr_warn("dmxcsa: /sys/module/dmxcsa/shadows is missing\n");
+	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &latecw_attr.attr))
+		pr_warn("dmxcsa: /sys/module/dmxcsa/latecw is missing\n");
+	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &badcw_attr.attr))
+		pr_warn("dmxcsa: /sys/module/dmxcsa/badcw is missing\n");
 
 	find_big_cpus();
 	for (i = 0; i < MAX_PATHS; i++) {
@@ -6060,6 +6533,8 @@ static int __init dmxcsa_init(void)
 				worker[i] = NULL;
 			}
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &shadows_attr.attr);
+		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &latecw_attr.attr);
+		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &badcw_attr.attr);
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 		remove_proc_entry("dmxcsa", NULL);
 		unhook_fcc();
@@ -6111,6 +6586,9 @@ static void __exit dmxcsa_exit(void)
 	if (own_task)
 		kthread_stop(own_task);
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &shadows_attr.attr);
+	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &latecw_attr.attr);
+	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &badcw_attr.attr);
+	kfree(tz_buf);
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 	remove_proc_entry("dmxcsa", NULL);
 

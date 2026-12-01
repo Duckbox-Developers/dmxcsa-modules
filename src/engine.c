@@ -63,6 +63,7 @@ struct engine {
 	u16 pes_pid[PES_PIDS];
 	int pes_pid_count;
 	int late_ms;			/* published at a period boundary */
+	int late_parity;		/* of the word it was measured on */
 	unsigned int periods;
 	unsigned int bad_reports;
 	bool after_dark;			/* the last period no word opened */
@@ -147,6 +148,16 @@ void engine_free(struct engine *e)
 int engine_slot(const struct engine *e)
 {
 	return e->slot;
+}
+
+int engine_late_parity(const struct engine *e)
+{
+	return e->late_parity;
+}
+
+void engine_cw(const struct engine *e, int parity, u8 *cw)
+{
+	memcpy(cw, e->ps[parity & 1].cw, 8);
 }
 
 int engine_take_late(struct engine *e)
@@ -419,10 +430,12 @@ static void enter_period(struct engine *e, int parity)
 
 	/* raise between two periods, not in the middle of one */
 	late = max(e->ps[0].late_ms, e->ps[1].late_ms);
+	if (late > 0) {
+		e->late_ms = late;
+		e->late_parity = e->ps[1].late_ms > e->ps[0].late_ms;
+	}
 	e->ps[0].late_ms = 0;
 	e->ps[1].late_ms = 0;
-	if (late > 0)
-		e->late_ms = late;
 }
 
 static void take_waiting(struct engine *e, int parity)
@@ -545,6 +558,8 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 				bad = true;
 			else
 				st->miss_pending = true;
+			if (bad)
+				dmxcsa_badcw(e, st->cw);
 		}
 	}
 
