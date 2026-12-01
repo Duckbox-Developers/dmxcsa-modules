@@ -345,8 +345,14 @@ they leave.
 
 ## Status and switches
 
-`/proc/dmxcsa` shows the state: whether a decoder runs over the shadow, the
-counters (`bad` pes starts should stay 0), the decoder filters and the slots.
+`/proc/dmxcsa` is laid out in sections, a label and its value on each line:
+the state and the settings in force; the counters since the module was
+loaded; the same counters for the service now playing, since it came up, with
+its delay, line, tap and pace; the decoder filters; the readers (recordings,
+timeshift, streams); and the slots with their keys, key table (`wait` until
+the first pes start has shown it), pids and packets. `bad` pes starts should
+stay 0. A path set up anew for the same service - after a dark period, or when
+the shadow moved - keeps counting for it.
 
 For userspace, under `/sys/module/dmxcsa/`:
 

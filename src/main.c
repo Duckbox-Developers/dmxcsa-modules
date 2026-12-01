@@ -980,6 +980,11 @@ static u64 st_rd_reads, st_rd_bytes;
 static u32 last_nr[6];
 static int last_nr_i;
 static char lastmsg[160];
+static u64 lastmsg_ns;		/* when it was said */
+/* the service the status page counts for, see stats_zap() */
+static int zap_node = -1;
+static unsigned long zap_keep_until;
+static u64 load_ns;
 
 /* from csa_kernel.c */
 struct dvbcsa_bs_pkt_buf *dmxcsa_buf_alloc(void);
@@ -999,6 +1004,7 @@ void say(const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(lastmsg, sizeof(lastmsg), fmt, ap);
 	va_end(ap);
+	lastmsg_ns = ktime_get_ns();
 	pr_info("dmxcsa: %s\n", lastmsg);
 }
 
@@ -2002,7 +2008,8 @@ static int st_tap_gap = -1;	/* the longest gap in the last path's first seconds 
 #define PACE_GROW_MS	30	/* by its lateness and this */
 #define PACE_MAX	(TS_LEN * 32768)
 static u64 st_pace_late, st_pace_rebase, st_pace_drop;
-static int st_pace_shift, st_pace_span = -1;
+static u64 st_pace_shift;
+static int st_pace_span = -1;
 #define PACE_SPAN_MARGIN_MS	50	/* over what the first block spans */
 
 static void pace_init(struct pbpath *p)
@@ -2573,6 +2580,8 @@ static void note_source(struct file *f, unsigned long arg)
 			paths[i].shadow_lost = true;
 }
 
+static void stats_zap(int node);
+
 /* fresh: a filter that has never been started on its own node */
 static void path_up(struct dpath *dp, int node, struct decf *fresh)
 {
@@ -2580,7 +2589,7 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 	struct file *stc;
 	bool paced;
 	long err;
-	int i, r;
+	int i, r, others = 0;
 
 	if (time_before(jiffies, dp->retry_jif))
 		return;
@@ -2600,6 +2609,11 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 		dp->retry_jif = jiffies + HZ;
 		return;
 	}
+	for (i = 0; i < MAX_PATHS; i++)
+		if (&paths[i] != dp && paths[i].node >= 0)
+			others++;
+	if (!others)
+		stats_zap(node);
 	WRITE_ONCE(dp->node, node);
 	WRITE_ONCE(dp->feed_held, false);
 	dp->tap_size = TAP_BUFFER;
@@ -3469,6 +3483,8 @@ static int worker_fn(void *arg)
 			}
 			dp->shadow_lost = false;
 			dp->stale = false;
+			/* the same service goes on: its numbers stay */
+			zap_keep_until = jiffies + 2 * HZ;
 			path_down(dp);
 			fcc_kick();
 			if (want >= 0)
@@ -5217,178 +5233,476 @@ static void unhook_fcc(void)
 
 /* ------------------------------------------------------------ reporting */
 
-static int show(struct seq_file *m, void *v)
+/*
+ * What the status page counts. The page shows it twice: since the module was
+ * loaded, and since the service now playing came up - there the numbers are
+ * the difference to what was counted when it did.
+ */
+struct stats {
+	u64 reads, bytes, writes, werrs;
+	u64 scrambled, descrambled, nokey, probes, pes_ok, pes_bad;
+	u64 ioctl, ioctl_known, cw[2];
+	u64 moved, back, carried, stc, restarts, fcc_taken;
+	u64 tap_ovf, tap_cc, tap_again;
+	u64 pace_late, pace_rebase, pace_drop, pace_shift;
+};
+
+static void stats_take(struct stats *s)
 {
-	int i, j, n = 0;
+	s->reads = st_reads;
+	s->bytes = st_bytes;
+	s->writes = st_writes;
+	s->werrs = st_werrs;
+	s->scrambled = st_scrambled;
+	s->descrambled = st_descrambled;
+	s->nokey = st_nokey;
+	s->probes = st_probes;
+	s->pes_ok = st_pes_ok;
+	s->pes_bad = st_pes_bad;
+	s->ioctl = st_ioctl;
+	s->ioctl_known = st_ioctl_known;
+	s->cw[0] = st_cw[0];
+	s->cw[1] = st_cw[1];
+	s->moved = st_moved;
+	s->back = st_back;
+	s->carried = st_carried;
+	s->stc = st_stc;
+	s->restarts = st_restarts;
+	s->fcc_taken = st_fcc_taken;
+	s->tap_ovf = st_tap_ovf;
+	s->tap_cc = st_tap_cc;
+	s->tap_again = st_tap_again;
+	s->pace_late = st_pace_late;
+	s->pace_rebase = st_pace_rebase;
+	s->pace_drop = st_pace_drop;
+	s->pace_shift = st_pace_shift;
+}
 
-	seq_printf(m, "dmxcsa %s: enabled=%d  shadow=demux%d  ", DMXCSA_VERSION,
-		   enabled, shadow);
-	mutex_lock(&lock);
-	for (i = 0; i < MAX_PATHS; i++)
-		if (paths[i].node >= 0)
-			seq_printf(m, "%s demux%d -> [csa] -> dvr%d -> decoder",
-				   n++ ? "," : "ACTIVE:", paths[i].node, paths[i].sh);
-	mutex_unlock(&lock);
-	seq_puts(m, n ? "\n" : "decoder on its own node\n");
-	if (lastmsg[0])
-		seq_printf(m, "last: %s\n", lastmsg);
+static struct stats zap_base;
+static u64 zap_ns, st_services;
 
-	seq_printf(m, "bitslice: %s, %u packets per batch\n",
-		   dmxcsa_bitslice(), dvbcsa_bs_batch_size());
-	if (dvr_by_open)
-		seq_puts(m, "dvr source: taken by opening the dvr\n");
+/*
+ * A path came up with no other one running: a new service, and what the page
+ * shows for it counts from here. Not where the same node's path was only set
+ * up anew - after a dark period, or when the shadow moved - as its numbers
+ * belong to the service still playing.
+ */
+static void stats_zap(int node)
+{
+	if (node == zap_node && time_before(jiffies, zap_keep_until))
+		return;
+	stats_take(&zap_base);
+	zap_ns = now_ns();
+	zap_node = node;
+	st_services++;
+}
 
-	seq_printf(m, "\nreads=%llu bytes=%llu writes=%llu write_errors=%llu",
-		   st_reads, st_bytes, st_writes, st_werrs);
+#define LABEL	"  %-12s"
+#define CONT	"              "	/* a value going on in the next line */
+
+static void label(struct seq_file *m, const char *l)
+{
+	seq_printf(m, LABEL, l);
+}
+
+static void seq_age(struct seq_file *m, u64 ns)
+{
+	unsigned long s = (unsigned long)div_u64(ns, NSEC_PER_SEC);
+
+	if (s >= 3600)
+		seq_printf(m, "%luh %lum", s / 3600, (s / 60) % 60);
+	else if (s >= 60)
+		seq_printf(m, "%lum %lus", s / 60, s % 60);
+	else
+		seq_printf(m, "%lus", s);
+}
+
+static const char *pes_name(int t, char *b, size_t n)
+{
+	static const char *const name[] = { "audio", "video", "teletext", "subtitle", "pcr" };
+
+	if (t < 0 || t >= 20)
+		return "other";
+	if (t < 5)
+		return name[t];
+	snprintf(b, n, "%s%d", name[t % 5], t / 5);
+	return b;
+}
+
+/* by chance about one half in 256 passes; a quarter is the softcam */
+static bool cw_bent(void)
+{
+	return st_cw_halves >= 8 && st_cw_sum * 4 >= st_cw_halves;
+}
+
+static void show_since_load(struct seq_file *m)
+{
+	seq_puts(m, "\nsince load: ");
+	seq_age(m, now_ns() - load_ns);
+	seq_printf(m, ", %llu service%s\n", st_services, st_services == 1 ? "" : "s");
+
+	label(m, "packets");
+	seq_printf(m, "%llu scrambled, %llu descrambled, %llu without key\n",
+		   st_scrambled, st_descrambled, st_nokey);
+	label(m, "pes starts");
+	seq_printf(m, "%llu ok, %llu bad\n", st_pes_ok, st_pes_bad);
+	label(m, "words");
+	seq_printf(m, "even %llu, odd %llu", st_cw[0], st_cw[1]);
+	if (st_cw_halves >= 8)
+		seq_puts(m, cw_bent() ? ", crccws ENABLED" : ", crccws disabled (ok)");
+	seq_putc(m, '\n');
+	label(m, "ca ioctls");
+	seq_printf(m, "%llu seen, %llu used, last on ca%d\n", st_ioctl, st_ioctl_known,
+		   last_ca_id);
+	label(m, "tap");
+	seq_printf(m, "%llu overflows, %llu continuity gaps, set up again %llu times\n",
+		   st_tap_ovf, st_tap_cc, st_tap_again);
+	if (st_pace_late || st_pace_rebase || st_pace_drop || tap_blocky) {
+		label(m, "pace");
+		seq_printf(m, "%llu late, moved back %llu ms, %llu rebased, %llu dropped\n",
+			   st_pace_late, st_pace_shift, st_pace_rebase, st_pace_drop);
+	}
+	label(m, "decoders");
+	seq_printf(m, "%llu filters moved, %llu back, %llu passed, started again ",
+		   st_moved, st_back, st_carried);
+	if (nav)
+		seq_printf(m, "%llu,\n", st_restarts);
+	else
+		seq_puts(m, "never,\n");
+	seq_printf(m, CONT "%llu clock queries", st_stc);
+	if (n_fcc_fops)
+		seq_printf(m, ", %llu fcc picture%s taken over", st_fcc_taken,
+			   st_fcc_taken == 1 ? "" : "s");
+	seq_putc(m, '\n');
+	if (relink) {
+		label(m, "relinked");
+		seq_printf(m, "%llu pids\n", st_relinks);
+	}
+	if (st_mosaic_held || st_mosaic_quiet) {
+		label(m, "mosaic");
+		seq_printf(m, "%llu starts waited for, %llu waits ended with windows missing\n",
+			   st_mosaic_held, st_mosaic_quiet);
+	}
+	label(m, "io");
+	seq_printf(m, "%llu reads (%llu MB), %llu writes, %llu write errors",
+		   st_reads, st_bytes >> 20, st_writes, st_werrs);
 	if (st_werrs)
 		seq_printf(m, " (last %ld)", st_werr_last);
 	seq_putc(m, '\n');
-	if (st_xdrop)
-		seq_printf(m, "further decoders: %llu KB dropped, their dvr full\n", st_xdrop >> 10);
-	seq_printf(m, "scrambled=%llu descrambled=%llu no_key=%llu table_probes=%llu\n",
-		   st_scrambled, st_descrambled, st_nokey, st_probes);
-	seq_printf(m, "pes starts after descrambling: ok=%llu bad=%llu\n",
-		   st_pes_ok, st_pes_bad);
-	seq_printf(m, "ca ioctls seen=%llu used=%llu, last on ca%d; cw even=%llu odd=%llu\n",
-		   st_ioctl, st_ioctl_known, last_ca_id, st_cw[0], st_cw[1]);
-	/* by chance about one half in 256 passes; a quarter is the softcam */
-	if (st_cw_halves >= 8) {
-		if (st_cw_sum * 4 >= st_cw_halves)
-			seq_printf(m, "control words: crccws ENABLED - softcam rewrites them (%llu/%llu halves), csa-alt stays scrambled\n",
-				   st_cw_sum, st_cw_halves);
-		else
-			seq_puts(m, "control words: crccws disabled (ok)\n");
+	if (st_xdrop) {
+		label(m, "further");
+		seq_printf(m, "%llu KB dropped, their dvr full\n", st_xdrop >> 10);
 	}
-	seq_printf(m, "decoder filters: moved=%llu back=%llu passed=%llu clock_queries=%llu\n",
-		   st_moved, st_back, st_carried, st_stc);
-	if (relink)
-		seq_printf(m, "pids relinked: %llu\n", st_relinks);
-	if (nav)
-		seq_printf(m, "decoders started again: %llu (rebind=%d)\n", st_restarts, rebind);
-	else
-		seq_printf(m, "decoders started again: never (rebind=%d)\n", rebind);
-	if (st_mosaic_held)
-		seq_printf(m, "mosaic starts waited for: %llu\n", st_mosaic_held);
-	if (st_mosaic_quiet)
-		seq_printf(m, "mosaic waits ended with windows missing: %llu checks\n", st_mosaic_quiet);
+	if (FEED_STOPS_WITH_OWNER) {
+		label(m, "held back");
+		seq_printf(m, "%llu KB while the owner stopped its filters\n", st_unfed >> 10);
+	}
+	label(m, "readers");
+	seq_printf(m, "%llu reads, %llu bytes", st_rd_reads, st_rd_bytes);
+	if (st_rd_fed)
+		seq_printf(m, ", %llu KB read along for the decoder", st_rd_fed >> 10);
+	seq_putc(m, '\n');
+}
+
+/* the slot that carries the most of the service: its key table */
+static struct slot *slot_main(void)
+{
+	struct slot *best = NULL;
+	int i;
+
+	for (i = 0; i < MAX_SLOTS; i++)
+		if (slots[i].used && slots[i].algo == ALGO_CSA_ALT &&
+		    (!best || slots[i].pkts_in > best->pkts_in))
+			best = &slots[i];
+	return best;
+}
+
+/* under the lock */
+static void show_service(struct seq_file *m, int npaths)
+{
+	struct stats now, d;
+	struct slot *s;
+	bool more = npaths > 1, first;
+	size_t piece = 0;
+	int i;
+
+	stats_take(&now);
+	d.reads = now.reads - zap_base.reads;
+	d.bytes = now.bytes - zap_base.bytes;
+	d.writes = now.writes - zap_base.writes;
+	d.werrs = now.werrs - zap_base.werrs;
+	d.scrambled = now.scrambled - zap_base.scrambled;
+	d.descrambled = now.descrambled - zap_base.descrambled;
+	d.nokey = now.nokey - zap_base.nokey;
+	d.probes = now.probes - zap_base.probes;
+	d.pes_ok = now.pes_ok - zap_base.pes_ok;
+	d.pes_bad = now.pes_bad - zap_base.pes_bad;
+	d.cw[0] = now.cw[0] - zap_base.cw[0];
+	d.cw[1] = now.cw[1] - zap_base.cw[1];
+	d.tap_ovf = now.tap_ovf - zap_base.tap_ovf;
+	d.tap_cc = now.tap_cc - zap_base.tap_cc;
+	d.tap_again = now.tap_again - zap_base.tap_again;
+	d.pace_late = now.pace_late - zap_base.pace_late;
+	d.pace_rebase = now.pace_rebase - zap_base.pace_rebase;
+	d.pace_drop = now.pace_drop - zap_base.pace_drop;
+	d.pace_shift = now.pace_shift - zap_base.pace_shift;
+
+	seq_puts(m, "\nthis service: ");
+	for (i = 0, first = true; i < MAX_PATHS; i++)
+		if (paths[i].node >= 0) {
+			seq_printf(m, "%sdemux%d -> demux%d", first ? "" : ", ",
+				   paths[i].node, paths[i].sh);
+			if (first)
+				piece = paths[i].tap_size;
+			first = false;
+		}
+	seq_puts(m, ", for ");
+	seq_age(m, now_ns() - zap_ns);
+	seq_puts(m, more ? " (numbers of all paths)\n" : "\n");
+
+	label(m, "packets");
+	seq_printf(m, "%llu scrambled, %llu descrambled, %llu without key\n",
+		   d.scrambled, d.descrambled, d.nokey);
+	label(m, "pes starts");
+	seq_printf(m, "%llu ok, %llu bad\n", d.pes_ok, d.pes_bad);
+	label(m, "words");
+	seq_printf(m, "even %llu, odd %llu", d.cw[0], d.cw[1]);
+	s = slot_main();
+	if (s && s->mode_known)
+		seq_printf(m, ", table 0x%02x", s->ecm_mode);
+	else if (s)
+		seq_puts(m, ", table wait");
+	seq_printf(m, " (%llu probe%s)\n", d.probes, d.probes == 1 ? "" : "s");
+	if (cw_bent()) {
+		label(m, "");
+		seq_printf(m, "crccws ENABLED - the softcam rewrites them (%llu/%llu halves), csa-alt stays scrambled\n",
+			   st_cw_sum, st_cw_halves);
+	}
+
+	for (i = 0; i < MAX_NODES; i++) {
+		if (!nd[i].paths)
+			continue;
+		label(m, "delay");
+		if (more)
+			seq_printf(m, "demux%d: ", i);
+		seq_printf(m, "%d ms%s, raised %llu times, last late %d ms\n",
+			   nd[i].ms, nd[i].automatic ? " (automatic)" : "",
+			   nd[i].raises, nd[i].last_late);
+	}
+	for (i = 0; i < MAX_PATHS; i++) {
+		struct dpath *dp = &paths[i];
+		struct pbpath *live = dp->live;
+
+		if (dp->node < 0 || !live || !live->delayed)
+			continue;
+		label(m, "line");
+		if (more)
+			seq_printf(m, "demux%d: ", dp->node);
+		seq_printf(m, "%zu of %zu KB, %llu dropped%s\n",
+			   line_used(&live->line) >> 10, live->line.size >> 10,
+			   live->line.dropped,
+			   FEED_STOPS_WITH_OWNER && READ_ONCE(dp->feed_held) ?
+			   ", held back while the owner stopped its filters" : "");
+	}
+
+	label(m, "tap");
+	seq_puts(m, tap_blocky ? "in blocks" : "evenly");
+	if (st_tap_gap >= 0)
+		seq_printf(m, ", gaps up to %d ms at start", st_tap_gap);
+	seq_printf(m, ", %llu overflows,\n" CONT "%llu continuity gaps, set up again %llu times, pieces %zu KB\n",
+		   d.tap_ovf, d.tap_cc, d.tap_again, piece >> 10);
+	if (tap_blocky) {
+		label(m, "pace");
+		if (!pace_on)
+			seq_puts(m, "off (pace=0)\n");
+		else
+			seq_printf(m, "on: lead %d ms, first block %d ms, %llu late, moved back %llu ms,\n"
+				   CONT "%llu rebased, %llu dropped\n",
+				   READ_ONCE(pace_lead_ms), st_pace_span, d.pace_late,
+				   d.pace_shift, d.pace_rebase, d.pace_drop);
+	}
+	label(m, "io");
+	seq_printf(m, "%llu reads (%llu MB), %llu writes, %llu write errors\n",
+		   d.reads, d.bytes >> 20, d.writes, d.werrs);
+}
+
+/* under the lock */
+static void show_decoders(struct seq_file *m)
+{
+	char b[16];
+	bool first = true;
+	int i;
+
+	seq_puts(m, "\ndecoders\n");
+	for (i = 0; i < MAX_DEC; i++) {
+		if (!dec[i].f)
+			continue;
+		if (first)
+			label(m, "filters");
+		else
+			seq_puts(m, CONT);
+		first = false;
+		snprintf(b, sizeof(b), "demux%d", dec[i].node);
+		seq_printf(m, "%-6s  %04x  ", b, dec[i].par.pid);
+		seq_printf(m, "%-9s %s", pes_name(dec[i].par.pes_type, b, sizeof(b)),
+			   dec[i].running ? "running" : "stopped");
+		if (dec[i].sh && path_of(dec[i].node))
+			seq_printf(m, "  -> demux%d", dec[i].shn);
+		seq_putc(m, '\n');
+	}
+	if (first) {
+		label(m, "filters");
+		seq_puts(m, "none\n");
+	}
 	if (n_fcc_fops) {
-		seq_printf(m, "fast channel change: %d devices, pictures taken over: %llu\n",
-			   n_fcc_fops, st_fcc_taken);
+		label(m, "fcc");
+		seq_printf(m, "%d devices\n", n_fcc_fops);
 		mutex_lock(&fcc_mtx);
 		for (i = 0; debug && i < MAX_FCC; i++)
 			if (fcc[i].f && fcc[i].vpid > 0)
-				seq_printf(m, "  tuner %d pid %04x %s\n", fcc[i].fe, fcc[i].vpid,
+				seq_printf(m, CONT "tuner %d pid %04x %s\n", fcc[i].fe, fcc[i].vpid,
 					   fcc[i].taken ? "taken over" :
 					   fcc[i].pending ? "waiting for the decoder" :
 					   fcc[i].driving ? "on the decoder" : "kept ready");
 		mutex_unlock(&fcc_mtx);
 	}
+	label(m, "in use");
+	first = true;
+	for (i = 0; i < n_nodes; i++)
+		if (node_in_use(i)) {
+			seq_printf(m, "%sdemux%d", first ? "" : " ", i);
+			first = false;
+		}
+	seq_puts(m, first ? "none" : " (by others)");
+	seq_puts(m, users_lost ? ", more files than followed\n" : "\n");
 	if (nav && debug) {
 		unsigned int k, n0 = pts_hist_n;
 
-		seq_puts(m, "picture ms per second, oldest first:");
+		label(m, "picture");
+		seq_puts(m, "ms per second, oldest first:");
 		for (k = n0 > PTS_HIST ? n0 - PTS_HIST : 0; k < n0; k++)
 			seq_printf(m, " %d", pts_hist[k % PTS_HIST]);
 		seq_putc(m, '\n');
 	}
+}
 
-	seq_printf(m, "\nplayback delay: %s\n",
-		   delay < 0 ? "automatic" : delay ? "fixed" : "off");
-	for (i = 0; i < MAX_NODES; i++) {
-		if (!nd[i].paths)
+static void show_readers(struct seq_file *m)
+{
+	bool first = true;
+	int i;
+
+	seq_putc(m, '\n');
+	for (i = 0; i < MAX_RDR; i++) {
+		struct pbpath *p = rdr[i].p;
+
+		if (!rdr[i].f)
 			continue;
-		seq_printf(m, "  demux%d: %d ms%s, raised %llu times, last late %d ms, %d path%s\n",
-			   i, nd[i].ms, nd[i].automatic ? " (automatic)" : "",
-			   nd[i].raises, nd[i].last_late, nd[i].paths,
-			   nd[i].paths == 1 ? "" : "s");
+		if (first)
+			seq_printf(m, "%-14s", "readers");
+		else
+			seq_puts(m, CONT);
+		seq_printf(m, "demux%d%s", rdr[i].node, p ? " -> descrambled" : "");
+		if (p && p->delayed)
+			seq_printf(m, ", line %zu of %zu KB, %llu dropped",
+				   line_used(&p->line) >> 10, p->line.size >> 10, p->line.dropped);
+		seq_puts(m, first ? "  (recordings, timeshift, streams)\n" : "\n");
+		first = false;
 	}
-	mutex_lock(&lock);
-	for (i = 0; i < MAX_PATHS; i++) {
-		struct dpath *dp = &paths[i];
-		struct pbpath *live = dp->live;
-
-		if (dp->node < 0)
-			continue;
-		seq_printf(m, "  decoder path demux%d -> demux%d:", dp->node, dp->sh);
-		if (live && live->delayed)
-			seq_printf(m, " line %zu KB of %zu KB, %llu dropped,",
-				   line_used(&live->line) >> 10, live->line.size >> 10,
-				   live->line.dropped);
-		seq_printf(m, " tap pieces of %zu KB%s\n", dp->tap_size >> 10,
-			   FEED_STOPS_WITH_OWNER && READ_ONCE(dp->feed_held) ?
-			   ", held back while the owner stopped its filters" : "");
+	if (first) {
+		seq_printf(m, "%-14s", "readers");
+		seq_puts(m, "none  (recordings, timeshift, streams)\n");
 	}
-	if (st_tap_gap >= 0)
-		seq_printf(m, "  decoder start: tap gaps up to %d ms in the first %d s\n",
-			   st_tap_gap, TAP_WATCH_MS / 1000);
-	if (tap_blocky && !pace_on)
-		seq_puts(m, "  not paced (pace=0)\n");
-	else if (tap_blocky)
-		seq_printf(m, "  paced: lead %d ms, first block %d ms, %llu late, moved back %d ms, %llu rebased, %llu dropped\n",
-			   READ_ONCE(pace_lead_ms), st_pace_span, st_pace_late, st_pace_shift,
-			   st_pace_rebase, st_pace_drop);
-	seq_printf(m, "  tap: %s%llu overflows, %llu continuity gaps, set up again %llu times\n",
-		   tap_blocky ? "driver hands over in blocks, " : "", st_tap_ovf, st_tap_cc,
-		   st_tap_again);
-	if (FEED_STOPS_WITH_OWNER)
-		seq_printf(m, "  held back while the owner stopped its filters: %llu KB\n",
-			   st_unfed >> 10);
+}
 
-	seq_puts(m, "  nodes in use by others:");
-	for (i = 0; i < n_nodes; i++)
-		if (node_in_use(i))
-			seq_printf(m, " %d", i);
-	seq_puts(m, users_lost ? " (more files than followed)\n" : "\n");
+static void show_slots(struct seq_file *m)
+{
+	char b[48], pb[MAX_PIDS * 5 + 1];
+	int i, j, pidw = 0, pktw = 0;
 
-	seq_puts(m, "\ndecoder filters:\n");
-	for (i = 0; i < MAX_DEC; i++) {
-		struct dpath *dp;
-
-		if (!dec[i].f)
-			continue;
-		seq_printf(m, "  demux%d pid %04x type %d %s", dec[i].node,
-			   dec[i].par.pid, dec[i].par.pes_type,
-			   dec[i].running ? "running" : "stopped");
-		dp = path_of(dec[i].node);
-		if (dec[i].sh && dp)
-			seq_printf(m, "  -> shadowed on demux%d", dec[i].shn);
-		seq_putc(m, '\n');
-	}
-	mutex_unlock(&lock);
-
-	seq_printf(m, "\nreaders (recording, timeshift, stream): %llu reads, %llu bytes processed\n",
-		   st_rd_reads, st_rd_bytes);
-	if (st_rd_fed)
-		seq_printf(m, "  read along for the decoder, as the tap is a recording's: %llu KB\n",
-			   st_rd_fed >> 10);
-	for (i = 0; i < MAX_RDR; i++)
-		if (rdr[i].f) {
-			struct pbpath *p = rdr[i].p;
-
-			seq_printf(m, "  demux%d%s", rdr[i].node,
-				   p ? "  -> descrambled" : "");
-			if (p && p->delayed)
-				seq_printf(m, ", line %zu KB of %zu KB, %llu dropped",
-					   line_used(&p->line) >> 10, p->line.size >> 10,
-					   p->line.dropped);
-			seq_puts(m, "\n");
-		}
-
-	seq_puts(m, "\nslots:\n");
 	for (i = 0; i < MAX_SLOTS; i++) {
 		struct slot *s = &slots[i];
 
 		if (!s->used)
 			continue;
-		seq_printf(m, "  ca%d/%u algo=%d%s  keys held: %s%s  table=%s0x%02x  pids:",
-			   s->node, s->index, s->algo,
-			   s->algo == ALGO_CSA_ALT ? " (CSA-ALT)" : " (hardware)",
-			   s->have_cw[0] ? "even " : "", s->have_cw[1] ? "odd " : "",
-			   s->mode_known ? "" : "(guess) ", s->ecm_mode);
-		for (j = 0; j < s->npid; j++)
-			seq_printf(m, " %04x", s->pid[j]);
-		seq_printf(m, "  packets %llu/%llu\n", s->pkts_done, s->pkts_in);
+		pidw = max(pidw, s->npid * 5 - 1);
+		pktw = max(pktw, snprintf(b, sizeof(b), "%llu/%llu", s->pkts_done, s->pkts_in));
 	}
+	seq_puts(m, "\nslots\n");
+	if (!pktw) {
+		label(m, "");
+		seq_puts(m, "none\n");
+		return;
+	}
+	for (i = 0; i < MAX_SLOTS; i++) {
+		struct slot *s = &slots[i];
+		bool alt = s->algo == ALGO_CSA_ALT;
+		int len = 0;
+
+		if (!s->used)
+			continue;
+		snprintf(b, sizeof(b), "ca%d/%u", s->node, s->index);
+		label(m, b);
+		snprintf(b, sizeof(b), "%s%s%s", s->have_cw[0] ? "even" : "",
+			 s->have_cw[0] && s->have_cw[1] ? "+" : "", s->have_cw[1] ? "odd" : "");
+		seq_printf(m, "%-8s %-9s ", alt ? "CSA-ALT" : "hardware", b[0] ? b : "none");
+		if (!alt)
+			seq_puts(m, "table -    ");
+		else if (s->mode_known)
+			seq_printf(m, "table 0x%02x ", s->ecm_mode);
+		else
+			seq_puts(m, "table wait ");
+		pb[0] = 0;
+		for (j = 0; j < s->npid; j++)
+			len += snprintf(pb + len, sizeof(pb) - len, j ? " %04x" : "%04x", s->pid[j]);
+		seq_printf(m, " %-*s  ", pidw, pb);
+		snprintf(b, sizeof(b), "%llu/%llu", s->pkts_done, s->pkts_in);
+		seq_printf(m, "%*s\n", pktw, b);
+	}
+}
+
+static int show(struct seq_file *m, void *v)
+{
+	int i, n = 0;
+
+	seq_printf(m, "dmxcsa %s\n", DMXCSA_VERSION);
+	label(m, "state");
+	seq_puts(m, enabled ? "enabled" : "disabled");
+	mutex_lock(&lock);
+	for (i = 0; i < MAX_PATHS; i++)
+		if (paths[i].node >= 0) {
+			seq_printf(m, ", demux%d descrambled -> demux%d (dvr%d) -> decoder",
+				   paths[i].node, paths[i].sh, paths[i].sh);
+			n++;
+		}
+	mutex_unlock(&lock);
+	seq_puts(m, n ? "\n" : ", idle\n");
+	if (lastmsg[0]) {
+		label(m, "last");
+		seq_printf(m, "%s (", lastmsg);
+		seq_age(m, now_ns() - lastmsg_ns);
+		seq_puts(m, " ago)\n");
+	}
+	label(m, "settings");
+	seq_printf(m, "%s %u/batch, delay ", dmxcsa_bitslice(), dvbcsa_bs_batch_size());
+	if (delay < 0)
+		seq_puts(m, "automatic");
+	else if (delay)
+		seq_printf(m, "%d ms", delay);
+	else
+		seq_puts(m, "off");
+	seq_printf(m, ", rebind %d, relink %d, pace %d", rebind, relink, pace_on);
+	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
+
+	show_since_load(m);
+
+	mutex_lock(&lock);
+	if (n)
+		show_service(m, n);
+	show_decoders(m);
+	show_readers(m);
+	mutex_unlock(&lock);
+
+	show_slots(m);
 	return 0;
 }
 
@@ -5619,6 +5933,7 @@ static int __init dmxcsa_init(void)
 	int i, j, src, ret = -ENOMEM;
 	struct file *f;
 
+	load_ns = now_ns();
 	ret = ksym_init();
 	if (ret) {
 		pr_err("dmxcsa: kallsyms_lookup_name not found (%d)\n", ret);
