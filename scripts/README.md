@@ -21,10 +21,6 @@ package workflow there         ->  ipk per box, deb for the Dream boxes
 | `dmxcsa.inc` | shared part: source, version, module build |
 | `dmxcsa-ko_git.bb` | only the stripped module, deployed as `dmxcsa-<box>-<kernel version>.ko`, no packages |
 
-In the build environment the recipe has a `.bbappend` next to it that adds the
-tables patch for libdvbcsa (`patchdir=${S}/libdvbcsa`). The patch is not part of
-this repository.
-
 The recipes take the current `master` (`AUTOREV`). The package version comes
 from the newest git tag through the `gittag` class: tag `2.0-preview2` gives
 `2.0-preview2`, later commits `2.0-preview2-git<count>+<hash>`. The tag is

@@ -24,24 +24,22 @@ kernel. Free and plain-csa services never touch the module.
 
 ## State
 
-Runs across four kernel generations and three CPU families (3.2 to 4.9; arm64,
-arm and mips). One csa-alt service on the decoder, any number read alongside.
+Runs across kernels 3.2 to 7.x and three CPU families (arm64, arm and mips).
+One csa-alt service on the decoder, any number read alongside.
 What each target reports, and why it needs what it needs, is derived from the
 survey script `boxinfo/dmxcsa-boxinfo.sh` in the modules repo.
 
 | | |
 |---|---|
-| libdvbcsa in the kernel, known-answer test against the userspace library | passes for both key tables |
 | Idle: free and hardware-descrambled services | indistinguishable from no module |
 | Csa-alt service: picture, sound, clock | yes; a/v offset +15 ms (plain path: +6 ms) |
 | Zapping to and from it | clean, every start and stop on its own hardware core |
-| Loaded at boot, before the player | yes (`/etc/modules-load.d`) |
+| Loaded at boot, before the player | yes - an init script, or a systemd unit, waits for the demux and loads it |
 | Recording and timeshift of a csa-alt service | yes - descrambled on the way out of the read |
 | Late control words | yes - a playback delay, automatic by default, on every path: decoder, recording, timeshift, stream, and a sound the player plays itself |
 | Recording one service while watching another | yes - same transponder or second tuner, the other one free, plain csa or csa-alt |
 | Streaming a csa-alt service | yes - a reader like a recording |
-| Four windows at once | yes - the pictures are readers, the sound of the selected window moves to the shadow |
-| Decoders on two tuners, both csa-alt | **no** - the shadow is fed from one node at a time, and its number is fixed |
+| Picture in picture and four windows at once | yes - every further decoder gets a shadow of its own, also with csa-alt services from different tuners |
 
 Every problem on the way was a deviation from what a userspace software
 descrambler does. Look there first.
@@ -275,25 +273,34 @@ additionally need `-std=gnu11` there.
 ### Loading at boot
 
 The dvb drivers must be there when the module loads - it hooks their demux,
-ca and decoder nodes and gives up without them - and the player must start
-after it. Where the drivers come up decides how:
+ca and decoder nodes and gives up without them - and the softcam and the
+player must open those nodes only after it. The drivers come up at a
+different point of the boot on each platform (by modutils early on, by a
+platform init script such as the Vu+ one at S65), so the module is not
+loaded through `/etc/modules-load.d`. An init script waits for the demux
+node instead and loads it then:
 
-- **Drivers loaded by modutils:** a line `dmxcsa` in
-  `/etc/modules-load.d/dmxcsa.conf`. Where the driver module is listed in a
-  file of its own that sorts later, a `softdep dmxcsa pre: <driver>` in
-  `/etc/modprobe.d/dmxcsa.conf` keeps the order.
-- **Where the dvb driver is not a modprobe module** but is brought up by a
-  platform init script that runs after modutils (so a softdep cannot reach
-  it), and the image has no `/etc/modules-load.d`, the module needs an init
-  script of its own, ordered after the one that loads the driver:
+```sh
+#!/bin/sh
+[ "$1" = start ] || exit 0
+i=0
+while [ ! -e /dev/dvb/adapter0/demux0 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+modprobe dmxcsa
+exit 0
+```
 
-  ```sh
-  printf '#!/bin/sh\n[ "$1" = start ] && modprobe dmxcsa\nexit 0\n' > /etc/init.d/dmxcsa
-  chmod 755 /etc/init.d/dmxcsa
-  update-rc.d dmxcsa start 66 S .
-  ```
+- **sysvinit:** `/etc/init.d/dmxcsa`, started at `S66` in `rcS.d`.
+- **systemd (DreamOS):** the same loader as `/usr/lib/dmxcsa/load`, run by
+  `dmxcsa.service` before `enigma2.service`.
 
-Options for the module go to `/etc/modprobe.d/dmxcsa.conf` either way.
+The package of the feed brings the same init script. The installers of the
+modules repo set it up as well and remove `/etc/modules-load.d/*dmxcsa*.conf`
+and `/etc/modprobe.d/dmxcsa.conf`: a second way to load would race the dvb
+driver.
+
+Module options are not set in `/etc/modprobe.d`. The defaults are worked out
+per build target and at load; to try another value, write it to
+`/sys/module/dmxcsa/parameters/` (until the next restart).
 
 ## Playback delay
 
