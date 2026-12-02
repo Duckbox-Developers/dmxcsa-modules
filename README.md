@@ -364,8 +364,8 @@ For userspace, under `/sys/module/dmxcsa/`:
 | `badcw` | the last 16 control words that came but did not open their period, as in `latecw`: the time, `cw=` and the service's `video=` and `audio=` pids. A word that only came late is in `latecw` |
 
 All four wake whoever waits on them (`POLLPRI`) when they change; read them
-again from the start then. The `shadow` parameter is not the shadow in use: it is a
-load time setting.
+again from the start then. The `shadow` parameter is not the shadow in use: it
+is the node asked for, -1 when the module picks one.
 
 On the shadow the decoder's pids are renumbered. A filter set there on one of
 the service's own pids is moved to its stand-in, and a ts reader gets its
@@ -379,7 +379,7 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `enabled` | 0 keeps the module out entirely (writable) |
 | `delay` | playback delay in ms: -1 automatic (default), 0 off, up to 5000 fixed; read when a service starts (writable) |
 | `debug` | 1 logs table probes, bad pes starts and delay details, 2 also every pes filter, 3 also every ca call (writable) |
-| `shadow` | the demux node the decoder runs on; -1 (default) takes one nobody else has set a source on, near the middle, and gets its dvr as source each time (load time only) |
+| `shadow` | the demux node the decoder runs on; -1 (default) takes one nobody else has set a source on, near the middle, and gets its dvr as source each time. A node set while running is taken from the next channel change on, to try one a driver leads to its decoder; -1 picks again, `last` takes the last node, also at load (`modprobe dmxcsa shadow=last`) (writable) |
 | `adapter` | the dvb adapter, 0 (load time only) |
 | `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence, 64 the path is not set up anew after a dark period (for drivers where stopping the clock filter stops the system time until userspace starts the picture again), 128 with 16 a further decoder (picture in picture, window of a mosaic) still gets its clock reference on its shadow, from the next channel change on; -1 (default) takes the build target's value and adds 32 where the driver has fast channel change devices, whose decoders stay paused after a player paused them; 128 is never set by itself. The decoder hooks are put in at load only when a bit other than 64 is set (writable) |
 | `pace` | 1 paces the decoder's stream by its pcr behind a tap that hands over in blocks, 0 never; from the next channel change. Defaults to 1, set per box at build time where a decoder does not take it (writable) |

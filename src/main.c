@@ -252,9 +252,8 @@ module_param(adapter, int, 0444);
 
 /* userspace hands out the first nodes for live and the last ones for playback,
  * so one from the middle is the least likely to be asked for */
+#define SHADOW_LAST	(-2)	/* "last": the last node, once they are counted */
 static int shadow = -1;
-module_param(shadow, int, 0444);
-MODULE_PARM_DESC(shadow, "demux node the decoder runs on while we descramble, -1 = one nobody else has used, near the middle");
 
 static int enabled = 1;
 module_param(enabled, int, 0644);
@@ -947,6 +946,45 @@ static long (*dmx_orig)(struct file *, unsigned int, unsigned long);
 static int (*dmx_release_orig)(struct inode *, struct file *);
 static ssize_t (*dmx_read_orig)(struct file *, char __user *, size_t, loff_t *);
 static int dmx_minor[MAX_NODES];
+
+/*
+ * The shadow can be set while running, to try another node: it is taken from
+ * the next channel change on. A node a driver does not lead to its decoder
+ * shows only by trying. -1 picks one again, "last" takes the last node, the
+ * one userspace plays back on and on some drivers the only one that leads to
+ * the decoder.
+ */
+static int shadow_set(const char *val, const struct kernel_param *kp)
+{
+	int v, ret = 0;
+
+	if (sysfs_streq(val, "last"))
+		v = n_nodes ? n_nodes - 1 : SHADOW_LAST;
+	else
+		ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	if ((v < -1 && v != SHADOW_LAST) || v >= MAX_NODES)
+		return -EINVAL;
+	/* once loaded, only a node there is, and not the tuners' first */
+	if (n_nodes && v >= 0 && (v < 1 || v >= n_nodes || dmx_minor[v] < 0))
+		return -EINVAL;
+	mutex_lock(&lock);
+	shadow = v;
+	if (n_nodes)
+		shadow_fixed = v >= 0;
+	mutex_unlock(&lock);
+	if (n_nodes)
+		say("shadow %s from the next channel change", v >= 0 ? "set" : "picked again");
+	return 0;
+}
+
+static const struct kernel_param_ops shadow_ops = {
+	.set = shadow_set,
+	.get = param_get_int,
+};
+module_param_cb(shadow, &shadow_ops, &shadow, 0644);
+MODULE_PARM_DESC(shadow, "demux node the decoder runs on while we descramble, -1 = one nobody else has used, near the middle, last = the last node; from the next channel change");
 static atomic_t dmx_inflight = ATOMIC_INIT(0);
 
 static u64 st_reads, st_bytes, st_writes, st_werrs;
@@ -2552,17 +2590,34 @@ static void xout_down(struct dpath *dp)
  * is one - the first and the last are left to userspace. Each path has a
  * shadow of its own.
  */
+/* a set shadow goes to the path set up now, unless another path runs on it */
+static bool shadow_takes_fixed(const struct dpath *dp)
+{
+	int i;
+
+	if (!shadow_fixed)
+		return false;
+	for (i = 0; i < MAX_PATHS; i++)
+		if (&paths[i] != dp && paths[i].node >= 0 && paths[i].sh == shadow)
+			return false;
+	return true;
+}
+
 static void shadow_pick(struct dpath *dp)
 {
 	int k, n;
 
-	if (shadow_fixed && !dp->idx)
+	if (shadow_takes_fixed(dp)) {
+		dp->sh = shadow;
 		return;
+	}
 	for (k = 0; k < n_nodes; k++) {
 		n = n_nodes / 2 + ((k & 1) ? (k + 1) / 2 : -(k / 2));
-		if (shadow_free(dp, n)) {
+		if (n != shadow || !shadow_fixed) {
+			if (!shadow_free(dp, n))
+				continue;
 			dp->sh = n;
-			if (!dp->idx)
+			if (!dp->idx && !shadow_fixed)
 				shadow = n;
 			return;
 		}
@@ -2617,7 +2672,8 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 			return;
 		}
 		dp->dvr = open_dvr(dp->sh, &err);
-		if (dp->dvr || err != -EINVAL || dp->sh >= 64 || (shadow_fixed && !dp->idx))
+		if (dp->dvr || err != -EINVAL || dp->sh >= 64 ||
+		    (shadow_fixed && dp->sh == shadow))
 			break;
 		dvr_refused |= 1ULL << dp->sh;
 		say("demux%d: the driver takes no writes on its dvr, the shadow moves", dp->sh);
@@ -5164,6 +5220,11 @@ static int hook_dmx(void)
 				nodes = max_t(int, nodes, d->id + 1);
 			}
 		}
+	}
+	/* "last", given at load */
+	if (shadow == SHADOW_LAST) {
+		shadow = nodes > 1 ? nodes - 1 : -1;
+		shadow_fixed = shadow >= 0;
 	}
 	if (shadow < 0)
 		shadow = nodes / 2;
