@@ -311,9 +311,8 @@ per build target and at load; to try another value, write it to
 ## Playback delay
 
 A control word that comes after its crypto period has started leaves the
-start of that period undecryptable. As a userspace software descrambler does,
-the packets are held back long enough for even a late word to be there when
-they leave.
+start of that period undecryptable. The packets are held back long enough for
+even a late word to be there when they leave.
 
 - Every way the service leaves the module is a path with its own delay line
   and its own descrambler per slot: the decoder fed through the shadow, and
@@ -332,6 +331,9 @@ they leave.
   period no word opened: it ends an outage of its source, so how late it
   came says nothing about the delay. All descramblers on the node are
   credited with the step, so the same late word is not counted twice.
+- The delay only grows: a word no later than it covers counts as on time, and
+  it is never lowered while the service plays. A path set up anew for the
+  same service keeps it; another service starts at 100 ms again.
 - A word for the parity coming out is the next period's once the word in
   force has opened the running one; until then it is the running period's
   own, late word, takes over at once and is measured.
