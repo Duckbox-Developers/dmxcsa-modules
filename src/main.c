@@ -253,7 +253,11 @@ module_param(adapter, int, 0444);
 /* userspace hands out the first nodes for live and the last ones for playback,
  * so one from the middle is the least likely to be asked for */
 #define SHADOW_LAST	(-2)	/* "last": the last node, once they are counted */
+#ifdef DMXCSA_SHADOW_LAST
+static int shadow = SHADOW_LAST;
+#else
 static int shadow = -1;
+#endif
 
 static int enabled = 1;
 module_param(enabled, int, 0644);
@@ -5221,7 +5225,8 @@ static int hook_dmx(void)
 			}
 		}
 	}
-	/* "last", given at load */
+	/* "last", given at load or built in for a box whose driver leads only
+	 * the last node to its decoder */
 	if (shadow == SHADOW_LAST) {
 		shadow = nodes > 1 ? nodes - 1 : -1;
 		shadow_fixed = shadow >= 0;
