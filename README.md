@@ -235,7 +235,10 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   et9x00 hands over in blocks too, but its decoder ran dry on the pace and
   repeated frames, while fed what has come due at once it plays clean. There
   the pace is off, and on the et5x00 and et6x00 with drivers of the same
-  Xtrend release (`pace-<box>` in `src/Makefile`).
+  Xtrend release. On the bcm7405 Dreamboxes (dm800sev2 and its siblings) the
+  blocks come late too often: each moves the pace back for good, the lead
+  grows by seconds until the pace drops packets, so it is off there as well
+  (`pace-<box>` in `src/Makefile`).
 
 ## Building
 

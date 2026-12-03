@@ -53,6 +53,15 @@ endif
 pace-et5x00 := 0
 pace-et6x00 := 0
 pace-et9x00 := 0
+# Dreambox bcm7405: its tap comes in blocks too late too often, every late one
+# moves the pace back for good until it drops; the other bcm7405 Dreamboxes run
+# the same driver
+pace-dm500hd := 0
+pace-dm500hdv2 := 0
+pace-dm7020hd := 0
+pace-dm7020hdv2 := 0
+pace-dm800se := 0
+pace-dm800sev2 := 0
 # Xcore osmini: only the last demux node leads to the decoder, where
 # userspace plays back too; osminiplus has the same chip and driver release
 shadow-osmini := last
