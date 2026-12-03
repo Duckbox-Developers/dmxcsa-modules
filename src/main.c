@@ -4475,6 +4475,12 @@ static int worker_fn(void *arg)
 				if (lost)
 					drop_note(live->node, DROP_PACE_FULL, 1, lost,
 						  live->pace.lead_ms, 0);
+				/* a block the tap handed over at once leaves the line
+				 * at once: what has come due goes out between its
+				 * pieces, not only once all of it is descrambled; the
+				 * first is left whole, its span sets the lead */
+				if (live->pace.based)
+					pace_out(dp, live);
 			}
 		}
 		/* taken past a head that had fallen behind for good */
