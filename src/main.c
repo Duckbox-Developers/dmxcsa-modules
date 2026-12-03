@@ -49,6 +49,8 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/delay.h>
+#include <linux/ratelimit.h>
+#include <linux/hrtimer.h>
 #include <linux/vmalloc.h>
 #include <linux/ktime.h>
 #include <linux/sched.h>
@@ -65,6 +67,10 @@
 /* signal_pending() moved here in 4.11 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/signal.h>
+#endif
+/* struct sched_param, for what has no sched_set_fifo_low() yet */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+#include <uapi/linux/sched/types.h>
 #endif
 
 /* from 5.10 on, set_fs() goes away arch by arch */
@@ -151,28 +157,32 @@ static int ksym_init(void)
 #define MAX_XOUT	4	/* decoders of one node fed apart, see struct dpath */
 
 static struct task_struct *worker[MAX_PATHS];	/* one per path */
+static struct task_struct *reader[MAX_PATHS];	/* its tap's, see reader_fn() */
 
 #ifndef HAVE_SET_FS
 /*
  * Without set_fs() the kernel cannot hand its own buffers to code that copies
  * from and to user memory - the drivers' read, write and ioctl. Such calls go
- * through user memory instead: each worker uses a buffer in the address space
- * of the process that loaded the module, kept for good; any other caller maps
- * one in its own for the call.
+ * through user memory instead: each worker and each reader uses a buffer in
+ * the address space of the process that loaded the module, kept for good; any
+ * other caller maps one in its own for the call.
  */
 #define UBUFSZ		PAGE_ALIGN(BUFSZ)
 
 static struct mm_struct *umm;
-static void __user *uarea[MAX_PATHS];
+static void __user *uarea[2 * MAX_PATHS];	/* the workers', then the readers' */
 
 static void __user *umap(size_t n)
 {
 	unsigned long a;
 	int i;
 
-	for (i = 0; current->mm == umm && i < MAX_PATHS; i++)
+	for (i = 0; current->mm == umm && i < MAX_PATHS; i++) {
 		if (current == worker[i])
 			return n <= UBUFSZ ? uarea[i] : NULL;
+		if (current == reader[i])
+			return n <= UBUFSZ ? uarea[MAX_PATHS + i] : NULL;
+	}
 	if (!current->mm)
 		return NULL;
 	a = vm_mmap(NULL, 0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
@@ -183,7 +193,7 @@ static void uunmap(void __user *u, size_t n)
 {
 	int i;
 
-	for (i = 0; i < MAX_PATHS; i++)
+	for (i = 0; i < 2 * MAX_PATHS; i++)
 		if (u == uarea[i])
 			return;
 	vm_munmap((unsigned long)u, n);
@@ -220,7 +230,7 @@ static int uinit(void)
 	umm = get_task_mm(current);
 	if (!umm)
 		return -EINVAL;
-	for (i = 0; i < MAX_PATHS; i++) {
+	for (i = 0; i < 2 * MAX_PATHS; i++) {
 		a = vm_mmap(NULL, 0, UBUFSZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
 		if (IS_ERR_VALUE(a)) {
 			mmput(umm);
@@ -818,11 +828,16 @@ static DEFINE_SPINLOCK(stclock);
  * a picture in picture on another tuner, the windows of a mosaic - each with
  * a worker of its own, so that a decoder that makes another wait in its write
  * holds up no other. Decoders on one node share its path.
+ *
+ * The tap is read by a thread of its own, see reader_fn(). It takes nothing
+ * but rd_lock, under which the tap, live and its line change; the worker and
+ * everything else takes it inside the module lock, never the other way round.
  */
 struct dpath {
 	int idx;
 	int node;		/* whose decoders run on the shadow, -1 = free */
 	int sh;			/* the shadow node, -1 = none chosen yet */
+	struct mutex rd_lock;
 	struct file *tap, *dvr;
 	struct file *stc;	/* the shadow, for clock queries; under stclock */
 	int stc_shift_ms;	/* the decoder's time stamps moved on by this */
@@ -831,13 +846,16 @@ struct dpath {
 	u8 tap_cc[MAX_TAP];	/* last continuity counter, TAP_CC_NONE = none yet */
 	int tap_n;
 	size_t tap_size;
+	u64 read_ns;		/* the last read of the tap ended, 0 = none yet */
+	size_t waiting;		/* read back to back since it last ran empty */
 	bool feed_held;		/* the owner stopped its decoder filters, see feed() */
 	bool noclock;		/* its pcr held back on the shadow, see shadow_on() */
 	bool shadow_lost;	/* its dvr went away under us */
 	bool tap_again;		/* a pid of its tap was let go, see pes_note() */
 	bool stale;		/* a dark period ended; set up anew */
 	unsigned long retry_jif;
-	char *buf;		/* what the tap brought */
+	char *buf;		/* what the tap brought, read by the worker */
+	char *rdbuf;		/* the same, read by the reader */
 	char *obuf;		/* what the delay line releases */
 	/* the further decoders of the node by their index - a picture in
 	 * picture of the same service, the windows of a mosaic: each its own
@@ -1726,6 +1744,7 @@ struct pbpath {
 	int shift_ms;			/* what the decoder's timestamps are moved by */
 	struct tapwatch watch;		/* the tap, see tap_watch() */
 	struct pace pace;		/* the decoder's stream, see pace_out() */
+	bool pace_due;			/* its tap turned out to come in blocks */
 	struct line line;
 	struct engine *eng[MAX_SLOTS];
 };
@@ -2076,6 +2095,14 @@ static struct decf *dec_find(const struct file *f)
 static bool tap_blocky;		/* the driver's way, seen on any tap */
 static u64 st_tap_ovf, st_tap_cc, st_tap_again;
 static int st_tap_gap = -1;	/* the longest gap in the last path's first seconds */
+/* since the service started: the longest time a tap went unread between two
+ * reads, the longest a read took, and the most it held when it was read -
+ * what a tap of its size can take */
+static unsigned int st_read_pause_ms, st_read_slow_ms;
+static size_t st_read_waiting;
+/* told in the kernel log from this long on, to set beside the driver's lines */
+#define READ_PAUSE_TELL_MS	300
+#define READ_SLOW_TELL_MS	100
 
 #define PACE_LATE_MS	70	/* a block later than this moves the schedule back */
 #define PACE_GROW_MS	30	/* by its lateness and this */
@@ -2129,7 +2156,8 @@ static void tap_cc_reset(struct dpath *dp)
 	memset(dp->tap_cc, TAP_CC_NONE, sizeof(dp->tap_cc));
 }
 
-static void tap_close(struct dpath *dp)
+/* under rd_lock */
+static void tap_close_locked(struct dpath *dp)
 {
 	if (!dp->tap)
 		return;
@@ -2137,6 +2165,13 @@ static void tap_close(struct dpath *dp)
 	own_close(dp->tap);
 	dp->tap = NULL;
 	dp->tap_n = 0;
+}
+
+static void tap_close(struct dpath *dp)
+{
+	mutex_lock(&dp->rd_lock);
+	tap_close_locked(dp);
+	mutex_unlock(&dp->rd_lock);
 }
 
 /*
@@ -2158,6 +2193,8 @@ static struct file *tap_open(struct dpath *dp)
 		if (tap_as_recording)
 			dp->tap_size = TAP_RECORDING;
 		dmx_call(f, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)dp->tap_size);
+		dp->read_ns = 0;
+		dp->waiting = 0;
 	}
 	return f;
 }
@@ -2208,14 +2245,18 @@ static void tap_sync(struct dpath *dp)
 	if (same)
 		return;
 
+	mutex_lock(&dp->rd_lock);
 	if (!n) {
-		tap_close(dp);
+		tap_close_locked(dp);
+		mutex_unlock(&dp->rd_lock);
 		return;
 	}
 	if (!dp->tap) {
 		dp->tap = tap_open(dp);
-		if (!dp->tap)
+		if (!dp->tap) {
+			mutex_unlock(&dp->rd_lock);
 			return;
+		}
 	}
 
 	memset(&p, 0, sizeof(p));
@@ -2235,14 +2276,16 @@ static void tap_sync(struct dpath *dp)
 			tap_as_recording = false;
 			say("tap on demux%d refused (%ld), also as a recording takes it (%ld)",
 			    dp->node, first, ret);
-			tap_close(dp);
+			tap_close_locked(dp);
+			mutex_unlock(&dp->rd_lock);
 			return;
 		}
 		say("tap on demux%d refused (%ld), taken as a recording takes it", dp->node, first);
 	}
 	if (ret) {
 		say("tap on demux%d refused (%ld)", dp->node, ret);
-		tap_close(dp);
+		tap_close_locked(dp);
+		mutex_unlock(&dp->rd_lock);
 		return;
 	}
 	for (i = tap_as_recording ? 0 : 1; i < n; i++) {
@@ -2254,6 +2297,9 @@ static void tap_sync(struct dpath *dp)
 	memcpy(dp->tap_pid, want, sizeof(dp->tap_pid));
 	dp->tap_n = n;
 	tap_cc_reset(dp);
+	mutex_unlock(&dp->rd_lock);
+	if (reader[dp->idx])
+		wake_up_process(reader[dp->idx]);
 	relink_node(dp->node);
 }
 
@@ -2433,6 +2479,7 @@ static DECLARE_WAIT_QUEUE_HEAD(paths_wq);	/* a path went down */
 
 static void path_down(struct dpath *dp)
 {
+	struct pbpath *live;
 	struct file *stc;
 	bool staying;
 	int i, r, node = dp->node;
@@ -2480,8 +2527,11 @@ static void path_down(struct dpath *dp)
 	}
 	xout_down(dp);
 	dp->pmap_n = 0;
-	path_free(dp->live);
+	mutex_lock(&dp->rd_lock);
+	live = dp->live;
 	dp->live = NULL;
+	mutex_unlock(&dp->rd_lock);
+	path_free(live);
 	WRITE_ONCE(dp->stc_shift_ms, 0);
 	say("demux%d: decoder back on its own node", node);
 	WRITE_ONCE(dp->node, -1);
@@ -2717,7 +2767,7 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 	paced = tap_blocky && pace_on;
 	dp->noclock = (rebind & REBIND_NOCLOCK) != 0;
 	delay_keep = same;
-	live = dp->live = path_new(node, true);
+	live = path_new(node, true);
 	delay_keep = false;
 	if (live && live->delayed && paced)
 		pace_init(live);
@@ -2725,6 +2775,9 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 		live->watch.on = true;
 		live->watch.start_ns = now_ns();
 	}
+	mutex_lock(&dp->rd_lock);
+	dp->live = live;
+	mutex_unlock(&dp->rd_lock);
 	decoders_stop(node, fresh);
 
 	/* stopped where they were started, all of them, then started where we
@@ -3796,10 +3849,10 @@ static void tap_watch(struct pbpath *live)
 			w->handovers++;
 	}
 	w->last_ns = now;
+	/* the worker sets the pace up, which only it uses */
 	if (w->handovers && w->gap_ms >= TAP_BLOCKY_MS && !tap_blocky) {
 		tap_blocky = true;
-		if (live->delayed && !live->pace.buf && pace_on)
-			pace_init(live);
+		WRITE_ONCE(live->pace_due, true);
 	}
 	if (now - w->start_ns < (u64)TAP_WATCH_MS * NSEC_PER_MSEC)
 		return;
@@ -4033,6 +4086,8 @@ static bool mosaic_starting(void)
  * whose decoders there have tiny buffers and run dry on large, rare writes.
  */
 #define FEED_WAIT_MS	100
+/* what goes out in one round of the worker at most, in ms of its time */
+#define OUT_BUDGET_MS	20
 #ifndef DMXCSA_FEED_BIG
 #define FEED_MIN	(32 * 1024)
 #define FEED_MIN_MPEG	(4 * 1024)
@@ -4111,6 +4166,140 @@ static void find_big_cpus(void)
 #endif
 
 /*
+ * One read of the tap, the time it went unread before and the read itself
+ * measured: what kept us away, and what the driver kept us in. What came goes
+ * into the delay line, stamped now. Under rd_lock, or by the worker alone.
+ */
+static ssize_t tap_read(struct dpath *dp, struct pbpath *live, char *buf)
+{
+	u64 start = now_ns(), end;
+	unsigned int away = 0, took;
+	ssize_t n;
+
+	if (dp->read_ns)
+		away = (unsigned int)div_u64(start - dp->read_ns, NSEC_PER_MSEC);
+	n = kread(dp->tap, buf, BUFSZ);
+	end = now_ns();
+	cost_ns[COST_READ] += end - start;
+	took = (unsigned int)div_u64(end - start, NSEC_PER_MSEC);
+	dp->read_ns = end;
+
+	if (away > st_read_pause_ms)
+		WRITE_ONCE(st_read_pause_ms, away);
+	if (took > st_read_slow_ms)
+		WRITE_ONCE(st_read_slow_ms, took);
+	if (away >= READ_PAUSE_TELL_MS)
+		pr_info_ratelimited("dmxcsa: demux%d: tap unread for %u ms\n", dp->node, away);
+	if (took >= READ_SLOW_TELL_MS)
+		pr_info_ratelimited("dmxcsa: demux%d: a read of the tap took %u ms\n", dp->node, took);
+
+	/* a full read leaves more behind; the run of them ends where the tap
+	 * ran empty */
+	if (n > 0)
+		dp->waiting += n;
+	if (n < BUFSZ) {
+		if (dp->waiting > st_read_waiting)
+			WRITE_ONCE(st_read_waiting, dp->waiting);
+		dp->waiting = 0;
+	}
+
+	if (n == -EOVERFLOW) {
+		st_tap_ovf++;
+		drop_note(dp->node, DROP_TAP_OVF, 1, 0, 0, 0);
+	}
+	if (n <= 0)
+		return n;
+	st_reads++;
+	st_bytes += n;
+	tap_check(dp, (u8 *)buf, n);
+	if (live && live->watch.on)
+		tap_watch(live);
+	if (live && live->delayed &&
+	    !line_push(&live->line, buf, n, end, nd[dp->node].ms))
+		drop_note(dp->node, DROP_LINE_FULL, 1, n, line_used(&live->line) >> 10,
+			  live->line.size >> 10);
+	cost_ns[COST_CHECK] += now_ns() - end;
+	return n;
+}
+
+/* the reader has the tap: there is one, and a line to read into */
+static bool read_apart(const struct dpath *dp)
+{
+	return reader[dp->idx] && dp->live && dp->live->delayed;
+}
+
+/* full reads back to back at most, then the cpu goes round once */
+#define READ_RUN_MAX	32
+
+/* a short sleep that counts as one, not as waiting for a device: usleep_range()
+ * would put the reader into the load average for good */
+static void reader_nap(unsigned int min_us, unsigned int max_us)
+{
+	ktime_t t = ktime_set(0, min_us * NSEC_PER_USEC);
+
+	set_current_state(TASK_INTERRUPTIBLE);
+	schedule_hrtimeout_range(&t, (u64)(max_us - min_us) * NSEC_PER_USEC, HRTIMER_MODE_REL);
+}
+
+/*
+ * The tap's own thread. Descrambling and the decoder's writes take their time,
+ * and a worker that read the tap in between left it unread for more than a
+ * second on a slow cpu - long enough for the driver to run it over, a gap in
+ * the picture. The reader does nothing but read: it takes no lock but its
+ * path's rd_lock, so neither the module lock nor a decoder that waits holds it
+ * up, and what it reads is stamped when it came. It runs ahead of everything
+ * else on the cpu, see reader_prio().
+ */
+static int reader_fn(void *arg)
+{
+	struct dpath *dp = arg;
+	unsigned int run = 0;
+
+#ifndef HAVE_SET_FS
+	kthread_use_mm(umm);
+#endif
+	while (!kthread_should_stop()) {
+		ssize_t n = -ENODEV;
+
+		mutex_lock(&dp->rd_lock);
+		if (dp->tap && read_apart(dp))
+			n = tap_read(dp, dp->live, dp->rdbuf);
+		mutex_unlock(&dp->rd_lock);
+
+		if (n == BUFSZ && ++run < READ_RUN_MAX) {
+			cond_resched();
+			continue;
+		}
+		run = 0;
+		if (n == -EOVERFLOW || n == BUFSZ)
+			reader_nap(200, 500);
+		else if (n == -ENODEV)
+			schedule_timeout_interruptible(HZ / 20);	/* woken by tap_sync() */
+		else if (n >= 0 || n == -EAGAIN || n == -EWOULDBLOCK)
+			reader_nap(2000, 4000);
+		else
+			msleep_interruptible(20);
+	}
+#ifndef HAVE_SET_FS
+	kthread_unuse_mm(umm);
+#endif
+	return 0;
+}
+
+/* the lowest real-time priority: above every ordinary thread, the descrambling
+ * included, below the drivers' own */
+static void reader_prio(struct task_struct *t)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+	sched_set_fifo_low(t);
+#else
+	struct sched_param sp = { .sched_priority = 1 };
+
+	sched_setscheduler(t, SCHED_FIFO, &sp);
+#endif
+}
+
+/*
  * One worker per path. Each takes its path down when its node no longer
  * wants it, and any of them sets up a spare path for a node that wants one.
  * The first also does what goes on with no path at all: the status file, the
@@ -4120,8 +4309,8 @@ static int worker_fn(void *arg)
 {
 	struct dpath *dp = arg, *spare;
 	size_t gathered = 0;
-	u64 skipped;
-	bool held = false, hold;
+	u64 skipped, start;
+	bool held = false, hold, busy = false;
 
 #ifndef HAVE_SET_FS
 	kthread_use_mm(umm);
@@ -4185,36 +4374,25 @@ static int worker_fn(void *arg)
 		held = hold;
 
 		live = dp->live;
-		if (dp->tap) {
-			u64 t = now_ns();
-
-			n = kread(dp->tap, dp->buf, BUFSZ);
-			cost_ns[COST_READ] += now_ns() - t;
-			if (n == -EOVERFLOW) {
-				st_tap_ovf++;
-				drop_note(dp->node, DROP_TAP_OVF, 1, 0, 0, 0);
-			}
-			if (n > 0) {
-				t = now_ns();
-				st_reads++;
-				st_bytes += n;
-				tap_check(dp, (u8 *)dp->buf, n);
-				if (live && live->watch.on)
-					tap_watch(live);
-				if (live && live->delayed) {
-					if (!line_push(&live->line, dp->buf, n, now_ns(), nd[dp->node].ms))
-						drop_note(dp->node, DROP_LINE_FULL, 1, n,
-							  line_used(&live->line) >> 10,
-							  live->line.size >> 10);
-					gathered += n;
-					cost_ns[COST_CHECK] += now_ns() - t;
-				} else {
-					cost_ns[COST_CHECK] += now_ns() - t;
-					if (live)
-						path_run(live, (u8 *)dp->buf, n);
-					if (dp->dvr && !hold)
-						feed(dp, dp->buf, n);
-				}
+		busy = false;
+		if (live && READ_ONCE(live->pace_due)) {
+			WRITE_ONCE(live->pace_due, false);
+			if (live->delayed && !live->pace.buf && pace_on)
+				pace_init(live);
+		}
+		/* without a reader of its own, or without a line, the worker
+		 * reads the tap itself */
+		if (dp->tap && !read_apart(dp)) {
+			mutex_lock(&dp->rd_lock);
+			n = tap_read(dp, live, dp->buf);
+			mutex_unlock(&dp->rd_lock);
+			if (n > 0 && live && live->delayed) {
+				gathered += n;
+			} else if (n > 0) {
+				if (live)
+					path_run(live, (u8 *)dp->buf, n);
+				if (dp->dvr && !hold)
+					feed(dp, dp->buf, n);
 			}
 		}
 		/* what has come due goes out; feed() may drop the lock while the
@@ -4224,15 +4402,26 @@ static int worker_fn(void *arg)
 		if (n > 0 && gathered < GATHER_MAX)
 			goto unlock;
 		gathered = 0;
-		skipped = live && live->delayed ? live->line.dropped : 0;
+		/* the reader's drops are its own to tell */
+		skipped = live && live->delayed ? live->line.skips : 0;
+		start = now_ns();
 		while (live && live->delayed && dp->dvr && !hold) {
 			size_t m = 0;
+
+			/* the module lock is not held for long, nor the cpu: the
+			 * rest goes out on the next round */
+			if (now_ns() - start > (u64)OUT_BUDGET_MS * NSEC_PER_MSEC) {
+				busy = true;
+				break;
+			}
 			u64 t = now_ns();
 
+			mutex_lock(&dp->rd_lock);
 			if (line_ready(&live->line, now_ns(), nd[live->node].ms, feed_min(),
 				       FEED_WAIT_MS))
 				m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
 					      nd[live->node].ms);
+			mutex_unlock(&dp->rd_lock);
 			cost_ns[COST_TAKE] += now_ns() - t;
 			if (!m)
 				break;
@@ -4264,8 +4453,8 @@ static int worker_fn(void *arg)
 			}
 		}
 		/* taken past a head that had fallen behind for good */
-		if (live && live->delayed && live->line.dropped > skipped)
-			drop_note(live->node, DROP_LINE_SKIP, live->line.dropped - skipped, 0, 0, 0);
+		if (live && live->delayed && live->line.skips > skipped)
+			drop_note(live->node, DROP_LINE_SKIP, live->line.skips - skipped, 0, 0, 0);
 		if (!dp->idx)
 			pts_sample();
 unlock:
@@ -4280,10 +4469,15 @@ unlock:
 			event_tell();
 			hold_tell();
 		}
+		/* reading on back to back is no sleep either, nor a round that
+		 * ran out of its time */
+		cond_resched();
 
 		/* a spare path waits to be woken; the first keeps the pace */
 		if (node < 0 && dp->idx)
 			schedule_timeout_interruptible(HZ / 10);
+		else if (busy)
+			;
 		else if (n == -EAGAIN || n == -EWOULDBLOCK || n == 0)
 			msleep_interruptible(5);
 		else if (n < 0)
@@ -4392,7 +4586,12 @@ static void rdr_feed(int r, int node, const u8 *b, size_t n)
 		m += TS_LEN;
 	}
 	if (m) {
-		if (!line_push(&live->line, cbuf, m, now_ns(), nd[node].ms))
+		bool in;
+
+		mutex_lock(&dp->rd_lock);
+		in = line_push(&live->line, cbuf, m, now_ns(), nd[node].ms);
+		mutex_unlock(&dp->rd_lock);
+		if (!in)
 			drop_note(node, DROP_LINE_FULL, 1, m, line_used(&live->line) >> 10,
 				  live->line.size >> 10);
 		st_rd_fed += m;
@@ -6004,6 +6203,9 @@ static u64 zap_ns, st_services;
 static void stats_zap(int node)
 {
 	stats_take(&zap_base);
+	st_read_pause_ms = 0;
+	st_read_slow_ms = 0;
+	st_read_waiting = 0;
 	zap_ns = now_ns();
 	zap_node = node;
 	st_services++;
@@ -6233,6 +6435,10 @@ static void show_service(struct seq_file *m, int npaths)
 		seq_printf(m, ", gaps up to %d ms at start", st_tap_gap);
 	seq_printf(m, ", %llu overflows,\n" CONT "%llu continuity gaps, set up again %llu times, pieces %zu KB\n",
 		   d.tap_ovf, d.tap_cc, d.tap_again, piece >> 10);
+	seq_printf(m, CONT "unread at most %u ms, a read took at most %u ms,\n"
+		   CONT "up to %zu KB waiting\n",
+		   READ_ONCE(st_read_pause_ms), READ_ONCE(st_read_slow_ms),
+		   READ_ONCE(st_read_waiting) >> 10);
 	if (tap_blocky) {
 		label(m, "pace");
 		if (!pace_on)
@@ -6691,9 +6897,11 @@ static int __init dmxcsa_init(void)
 		/* jiffies start five minutes short of wrapping, which a 32-bit
 		 * long sees as before 0 */
 		dp->retry_jif = jiffies;
+		mutex_init(&dp->rd_lock);
 		dp->buf = kmalloc(BUFSZ, GFP_KERNEL);
 		dp->obuf = kmalloc(BUFSZ, GFP_KERNEL);
 		dp->xbuf = kmalloc(BUFSZ, GFP_KERNEL);
+		dp->rdbuf = kmalloc(BUFSZ, GFP_KERNEL);
 		if (!dp->buf || !dp->obuf)
 			goto fail;
 	}
@@ -6794,6 +7002,22 @@ static int __init dmxcsa_init(void)
 		goto fail;
 	}
 
+	/* without a reader the worker reads its tap itself */
+	for (i = 0; i < MAX_PATHS; i++) {
+		struct task_struct *t;
+
+		if (!paths[i].rdbuf)
+			continue;
+		t = kthread_create(reader_fn, &paths[i], "dmxcsa-rd%d", i);
+		if (IS_ERR(t)) {
+			pr_warn("dmxcsa: no reader for path %d, its worker reads\n", i);
+			continue;
+		}
+		reader_prio(t);
+		reader[i] = t;
+		wake_up_process(t);
+	}
+
 	say("ready: %d ca nodes, shadow demux%d", ncah, shadow);
 	if (!cpumask_empty(&big_cpus))
 		say("workers on the %u big cores", cpumask_weight(&big_cpus));
@@ -6808,6 +7032,7 @@ fail:
 		kfree(paths[i].obuf);
 		kfree(paths[i].xbuf);
 		kfree(paths[i].buf);
+		kfree(paths[i].rdbuf);
 	}
 	vfree(rbuf);
 	vfree(cbuf);
@@ -6828,6 +7053,9 @@ static void __exit dmxcsa_exit(void)
 
 	unhook_ca_nodes();
 	unhook_fcc();
+	for (i = MAX_PATHS - 1; i >= 0; i--)
+		if (reader[i])
+			kthread_stop(reader[i]);
 	for (i = MAX_PATHS - 1; i >= 0; i--)
 		if (worker[i])
 			kthread_stop(worker[i]);	/* takes its path down */
@@ -6852,6 +7080,7 @@ static void __exit dmxcsa_exit(void)
 		kfree(paths[i].obuf);
 		kfree(paths[i].xbuf);
 		kfree(paths[i].buf);
+		kfree(paths[i].rdbuf);
 	}
 	vfree(rbuf);
 	vfree(cbuf);

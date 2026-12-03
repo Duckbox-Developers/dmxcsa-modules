@@ -21,6 +21,7 @@
 #include <linux/string.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/sched.h>
 
 #include "dmxcsa.h"
 
@@ -653,8 +654,13 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 			/* no more than the bitslice word has lanes: the packet
 			 * buffer is sized by it */
 			if (++e->cnt[parity] == min_t(unsigned int, BATCH_MAX,
-						      dvbcsa_bs_batch_size()))
+						      dvbcsa_bs_batch_size())) {
 				flush(e, s, parity);
+				/* a kernel without preemption runs nothing else
+				 * on this cpu until we yield, not the driver
+				 * either: a batch at a time */
+				cond_resched();
+			}
 		}
 	}
 
