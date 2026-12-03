@@ -846,6 +846,10 @@ struct dpath {
 	u8 tap_cc[MAX_TAP];	/* last continuity counter, TAP_CC_NONE = none yet */
 	int tap_n;
 	size_t tap_size;
+	bool tap_rec;		/* set up the way a recording sets its own up */
+	bool tap_heard;		/* brought something since it was set up */
+	bool tap_probed;	/* silent, and looked into */
+	unsigned long tap_jif;	/* when it was set up */
 	u64 read_ns;		/* the last read of the tap ended, 0 = none yet */
 	size_t waiting;		/* read back to back since it last ran empty */
 	bool feed_held;		/* the owner stopped its decoder filters, see feed() */
@@ -2093,7 +2097,7 @@ static struct decf *dec_find(const struct file *f)
 #define TAP_BLOCKY_MS	200	/* a gap this long between handovers */
 #define TAP_WATCH_MS	3000	/* watched this long after the path came up */
 static bool tap_blocky;		/* the driver's way, seen on any tap */
-static u64 st_tap_ovf, st_tap_cc, st_tap_again;
+static u64 st_tap_ovf, st_tap_cc, st_tap_again, st_tap_silent;
 static int st_tap_gap = -1;	/* the longest gap in the last path's first seconds */
 /* since the service started: the longest time a tap went unread between two
  * reads, the longest a read took, and the most it held when it was read -
@@ -2181,8 +2185,14 @@ static void tap_close(struct dpath *dp)
  */
 /* the driver takes a tap only the way a recording sets its own up: opened
  * for reading, its buffer, the filter set on the pat and started on its own,
- * the service's pids added to it */
+ * the service's pids added to it; from the start on the boxes known for it */
+#ifdef DMXCSA_TAP_RECORDING
+static bool tap_as_recording = true;
+static const char *tap_why = "on this box";
+#else
 static bool tap_as_recording;
+static const char *tap_why;
+#endif
 
 static struct file *tap_open(struct dpath *dp)
 {
@@ -2190,6 +2200,7 @@ static struct file *tap_open(struct dpath *dp)
 				  O_RDONLY | O_NONBLOCK : O_RDWR | O_NONBLOCK);
 
 	if (f) {
+		dp->tap_rec = tap_as_recording;
 		if (tap_as_recording)
 			dp->tap_size = TAP_RECORDING;
 		dmx_call(f, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)dp->tap_size);
@@ -2281,6 +2292,7 @@ static void tap_sync(struct dpath *dp)
 			return;
 		}
 		say("tap on demux%d refused (%ld), taken as a recording takes it", dp->node, first);
+		tap_why = "the usual one was refused";
 	}
 	if (ret) {
 		say("tap on demux%d refused (%ld)", dp->node, ret);
@@ -2297,6 +2309,9 @@ static void tap_sync(struct dpath *dp)
 	memcpy(dp->tap_pid, want, sizeof(dp->tap_pid));
 	dp->tap_n = n;
 	tap_cc_reset(dp);
+	dp->tap_jif = jiffies;
+	WRITE_ONCE(dp->tap_heard, false);
+	dp->tap_probed = false;
 	mutex_unlock(&dp->rd_lock);
 	if (reader[dp->idx])
 		wake_up_process(reader[dp->idx]);
@@ -4209,6 +4224,7 @@ static ssize_t tap_read(struct dpath *dp, struct pbpath *live, char *buf)
 	}
 	if (n <= 0)
 		return n;
+	WRITE_ONCE(dp->tap_heard, true);
 	st_reads++;
 	st_bytes += n;
 	tap_check(dp, (u8 *)buf, n);
@@ -4305,6 +4321,8 @@ static void reader_prio(struct task_struct *t)
  * The first also does what goes on with no path at all: the status file, the
  * events, the held words.
  */
+static void tap_look_into(struct dpath *dp);
+
 static int worker_fn(void *arg)
 {
 	struct dpath *dp = arg, *spare;
@@ -4462,6 +4480,7 @@ unlock:
 			pace_out(dp, dp->live);
 		node = dp->node;
 		mutex_unlock(&lock);
+		tap_look_into(dp);
 		if (!dp->idx) {
 			active_tell();
 			shadows_tell();
@@ -4492,6 +4511,161 @@ unlock:
 #endif
 	return 0;
 }
+
+/*
+ * A tap the driver took the usual way and then never fed: on a protek4kx2 it
+ * stayed silent while the service played, where a recording's gets the
+ * stream. A tap set up the way a recording sets its own up, on the service's
+ * picture pid, tells such a driver from a pid that is dark: it is taken over
+ * only once that tap brought the pid.
+ */
+#define TAP_SILENT_MS	1500
+#define PROBE_WAIT_MS	1000
+#define PROBE_BUF	(8 * 188)
+
+/* the pid the probe asks for: the picture, else the first one tapped */
+static int probe_pid(struct dpath *dp, int node)
+{
+	int i, pid = -1;
+
+	mutex_lock(&lock);
+	for (i = 0; i < MAX_DEC && pid < 0; i++)
+		if (dec[i].f && dec[i].node == node && dec[i].par.pes_type == 1)
+			pid = dec[i].par.pid;
+	if (pid < 0 && dp->tap_n)
+		pid = dp->tap_pid[0];
+	mutex_unlock(&lock);
+	return pid;
+}
+
+/* not under the lock: it waits */
+static bool recording_brings(int node, u16 pid)
+{
+	struct dmx_pes_filter_params p;
+	struct file *f;
+	ssize_t n;
+	bool got = false;
+	u8 *b;
+	int i, j;
+
+	b = kmalloc(PROBE_BUF, GFP_KERNEL);
+	if (!b)
+		return false;
+	f = open_dev("demux", node, O_RDONLY | O_NONBLOCK);
+	if (!f) {
+		kfree(b);
+		return false;
+	}
+	dmx_call(f, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)TAP_RECORDING);
+	memset(&p, 0, sizeof(p));
+	p.pid = 0;
+	p.input = DMX_IN_FRONTEND;
+	p.output = DMX_OUT_TSDEMUX_TAP;
+	p.pes_type = DMX_PES_OTHER;
+	if (!dmx_call(f, DMX_SET_PES_FILTER, &p) && !dmx_call(f, DMX_START, NULL) &&
+	    !dmx_call(f, DMX_ADD_PID, &pid))
+		for (i = 0; i < PROBE_WAIT_MS / 20 && !got; i++) {
+			n = kread(f, b, PROBE_BUF);
+			for (j = 0; j + 188 <= n && !got; j += 188)
+				got = b[j] == 0x47 && (((b[j + 1] & 0x1f) << 8) | b[j + 2]) == pid;
+			if (n <= 0)
+				msleep(20);
+		}
+	dmx_call(f, DMX_STOP, NULL);
+	own_close(f);
+	kfree(b);
+	return got;
+}
+
+/* set by hand, no silent tap is looked into any more */
+static bool silent_done;
+
+static bool tap_silent(struct dpath *dp)
+{
+	return dp->tap && !silent_done && !dp->tap_rec && !dp->tap_probed &&
+	       !READ_ONCE(dp->tap_heard) &&
+	       time_after(jiffies, dp->tap_jif + msecs_to_jiffies(TAP_SILENT_MS));
+}
+
+/* by the path's worker, not under the lock */
+static void tap_look_into(struct dpath *dp)
+{
+	unsigned long jif = dp->tap_jif;
+	int node = dp->node, pid;
+	bool brings;
+
+	if (node < 0 || !tap_silent(dp))
+		return;
+	dp->tap_probed = true;
+	pid = probe_pid(dp, node);
+	if (pid < 0)
+		return;
+	brings = recording_brings(node, pid);
+
+	mutex_lock(&lock);
+	/* still the same tap, and still nothing from it */
+	if (dp->node == node && dp->tap && dp->tap_jif == jif && !READ_ONCE(dp->tap_heard)) {
+		if (brings) {
+			say("tap on demux%d brought nothing for %d ms, a recording's gets pid %04x: taken as a recording takes it",
+			    node, TAP_SILENT_MS, pid);
+			st_tap_silent++;
+			tap_as_recording = true;
+			tap_why = "the usual one stayed silent";
+			tap_close(dp);
+			tap_sync(dp);
+		} else {
+			say("tap on demux%d brought nothing for %d ms, a recording's no pid %04x either: left as it is",
+			    node, TAP_SILENT_MS, pid);
+		}
+	}
+	mutex_unlock(&lock);
+}
+
+/* a running tap set up anew the way the switch now says; by own_task */
+static void tap_redo(void *arg)
+{
+	struct dpath *dp = arg;
+
+	if (!dp->tap)
+		return;
+	tap_close(dp);
+	tap_sync(dp);
+}
+
+/* set by hand, the tap stays the way it is told: no silent one is looked into */
+static int tap_recording_set(const char *val, const struct kernel_param *kp)
+{
+	bool v;
+	int i, n;
+
+	if (kstrtoint(val, 0, &n) || n < 0 || n > 1)
+		return -EINVAL;
+	v = n;
+	mutex_lock(&lock);
+	silent_done = true;
+	if (v != tap_as_recording) {
+		tap_as_recording = v;
+		tap_why = "set by hand";
+		for (i = 0; i < MAX_PATHS; i++)
+			if (paths[i].tap)
+				own_run(tap_redo, &paths[i]);
+	}
+	mutex_unlock(&lock);
+	say("taps set up %s", v ? "the way a recording sets its own up" : "the usual way");
+	return 0;
+}
+
+static int tap_recording_get(char *buf, const struct kernel_param *kp)
+{
+	return sprintf(buf, "%d\n", tap_as_recording);
+}
+
+static const struct kernel_param_ops tap_recording_ops = {
+	.set = tap_recording_set,
+	.get = tap_recording_get,
+};
+module_param_cb(tap_recording, &tap_recording_ops, NULL, 0644);
+MODULE_PARM_DESC(tap_recording, "1 = tap the service the way a recording does (pat first, started on its own), 0 = the usual way; set by hand, running taps are set up anew at once");
 
 /* ------------------------------------------------------ foreign readers */
 
@@ -6269,8 +6443,11 @@ static void show_since_load(struct seq_file *m)
 	seq_printf(m, "%llu seen, %llu used, last on ca%d\n", st_ioctl, st_ioctl_known,
 		   last_ca_id);
 	label(m, "tap");
-	seq_printf(m, "%llu overflows, %llu continuity gaps, set up again %llu times\n",
+	seq_printf(m, "%llu overflows, %llu continuity gaps, set up again %llu times",
 		   st_tap_ovf, st_tap_cc, st_tap_again);
+	if (st_tap_silent)
+		seq_printf(m, ", %llu silent ones set up as a recording", st_tap_silent);
+	seq_putc(m, '\n');
 	if (st_pace_late || st_pace_rebase || st_pace_drop || tap_blocky) {
 		label(m, "pace");
 		seq_printf(m, "%llu late, moved back %llu ms, %llu rebased, %llu dropped\n",
@@ -6430,6 +6607,10 @@ static void show_service(struct seq_file *m, int npaths)
 	}
 
 	label(m, "tap");
+	if (tap_as_recording)
+		seq_printf(m, "set up as a recording, %s,\n" CONT, tap_why ? tap_why : "");
+	else
+		seq_puts(m, "set up the usual way, ");
 	seq_puts(m, tap_blocky ? "in blocks" : "evenly");
 	if (st_tap_gap >= 0)
 		seq_printf(m, ", gaps up to %d ms at start", st_tap_gap);

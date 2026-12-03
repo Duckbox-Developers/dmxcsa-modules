@@ -47,7 +47,7 @@ else ifneq ($(CONFIG_BRCMSTB)$(CONFIG_ARCH_BRCMSTB)$(CONFIG_BMIPS_GENERIC),)
 endif
 
 # per-box exceptions, by box or by machine: rebind-<box> := N, relink-<box> := N, pace-<box> := 0|1,
-# shadow-<box> := last
+# shadow-<box> := last, tap-rec-<box> := 1
 # Xtrend et9x00: its decoder runs dry on the pace and repeats frames; et5x00
 # and et6x00 run drivers of the same Xtrend release on the same kernel
 pace-et5x00 := 0
@@ -66,6 +66,9 @@ pace-dm800sev2 := 0
 # userspace plays back too; osminiplus has the same chip and driver release
 shadow-osmini := last
 shadow-osminiplus := last
+# u57 (protek4kx2 and the other boxes made from that machine): the usual tap
+# is taken and stays silent, a recording's gets the stream
+tap-rec-u57 := 1
 
 per-box = $(or $($(1)-$(DMXCSA_BOX)),$($(1)-$(DMXCSA_MACHINE)))
 DMXCSA_REBIND ?= $(or $(call per-box,rebind),$(family-rebind))
@@ -79,6 +82,9 @@ endif
 DMXCSA_PACE ?= $(call per-box,pace)
 ifneq ($(DMXCSA_PACE),)
   ccflags-y += -DDMXCSA_PACE=$(DMXCSA_PACE)
+endif
+ifeq ($(call per-box,tap-rec),1)
+  ccflags-y += -DDMXCSA_TAP_RECORDING
 endif
 ifeq ($(call per-box,shadow),last)
   ccflags-y += -DDMXCSA_SHADOW_LAST
