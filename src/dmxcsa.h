@@ -115,12 +115,17 @@ unsigned int dvbcsa_bs_batch_size(void);
  * they are older than the delay. Not locked itself - every line is only
  * touched under the module lock.
  */
+struct line_block;
+
 struct line {
-	u8 *buf;
-	size_t size, max_size;
-	size_t slot;			/* the largest chunk so far, plus header */
-	size_t rd, wr;			/* oldest chunk, where the next one goes */
+	struct line_block *head, *tail;	/* the oldest block, the one written */
+	struct line_block *spare;	/* emptied, kept for the tail */
+	unsigned int blocks, spares;
+	size_t size, max_size;		/* held in blocks, and the ceiling */
+	size_t used;			/* what the chunks take, headers included */
+	size_t rd;			/* the oldest chunk in the head block */
 	size_t head_off;		/* bytes of the oldest chunk already out */
+	size_t logged;			/* size last told, for debug */
 	u64 bytes_in, chunks, dropped;
 	unsigned int skips;		/* log rate limit */
 };

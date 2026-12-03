@@ -2,10 +2,15 @@
 /*
  * The playback delay line.
  *
- * Chunks go into a ring with the time they arrived and come out once they are
- * older than the delay - by then even a control word that came late is there
- * to descramble them. A chunk is never split in the ring, so a short tail
- * before the wrap is dead space, marked by a header of length 0.
+ * Chunks go in with the time they arrived and come out once they are older
+ * than the delay - by then even a control word that came late is there to
+ * descramble them.
+ *
+ * The line is a chain of blocks of one size. It grows by a block at the tail
+ * and hands one back once the head has emptied it, so nothing held is ever
+ * copied over and the memory follows what the line really holds. A chunk that
+ * does not fit the rest of a block goes on in the next, as pieces with the
+ * same stamp.
  *
  * Nothing in here locks: every line is only touched under the module lock.
  */
@@ -16,14 +21,24 @@
 
 #include "dmxcsa.h"
 
-/* Ring size per second of delay, and the ceiling before chunks drop. */
-#define LINE_BYTES_PER_SEC	(1536 * 1024)
+/* One block: two reads of the tap on most boxes. */
+#define LINE_BLOCK		(128 * 1024)
+/* The ceiling per second of delay, never below the floor: a worker that falls
+ * behind for a moment on a slow cpu works the backlog off instead of dropping
+ * it. */
 #define LINE_BYTES_PER_SEC_MAX	(8 * 1024 * 1024)
+#define LINE_MIN_CAP		(4 * 1024 * 1024)
 #define LINE_HARD_MAX		(64 * 1024 * 1024)
-/* One slot being written, one waiting, one for the wrap. */
-#define LINE_MIN_SLOTS		3
+/* Emptied blocks kept for the tail rather than handed back. */
+#define LINE_SPARES		2
 /* Fallen this far behind the delay, the line skips ahead to it. */
 #define LINE_RUNAWAY_MS		5000
+
+struct line_block {
+	struct line_block *next;
+	size_t len;			/* bytes written */
+	u8 data[];
+};
 
 struct chunk_hdr {
 	u64 stamp_ns;
@@ -32,170 +47,166 @@ struct chunk_hdr {
 };
 
 #define HDR	sizeof(struct chunk_hdr)
+#define ROOM	(LINE_BLOCK - sizeof(struct line_block))
 
-static size_t size_for(const struct line *l, int delay_ms)
-{
-	size_t need = (size_t)delay_ms * (LINE_BYTES_PER_SEC / 1000);
-	size_t slots = need / l->slot + 2;
-
-	if (slots < LINE_MIN_SLOTS)
-		slots = LINE_MIN_SLOTS;
-	if (slots > LINE_HARD_MAX / l->slot)
-		slots = LINE_HARD_MAX / l->slot;
-	return slots * l->slot;
-}
-
-static size_t cap_for(const struct line *l, int delay_ms)
+static size_t cap_for(int delay_ms)
 {
 	size_t cap = (size_t)delay_ms * (LINE_BYTES_PER_SEC_MAX / 1000);
 
-	cap = (cap / l->slot + 2) * l->slot;
+	if (cap < LINE_MIN_CAP)
+		cap = LINE_MIN_CAP;
 	if (cap > LINE_HARD_MAX)
-		cap = (LINE_HARD_MAX / l->slot) * l->slot;
-	if (cap < l->size)
-		cap = l->size;
-	return cap;
+		cap = LINE_HARD_MAX;
+	return cap - cap % LINE_BLOCK;
+}
+
+static struct line_block *block_alloc(struct line *l)
+{
+	struct line_block *b = vmalloc(LINE_BLOCK);
+
+	if (!b)
+		return NULL;
+	l->size += LINE_BLOCK;
+	if (debug && l->size >= l->logged + 1024 * 1024) {
+		l->logged = l->size;
+		say("delay line holds %zu KB (%zu KB in use)", l->size >> 10, l->used >> 10);
+	}
+	return b;
+}
+
+/* at least n blocks on the spare list */
+static bool reserve(struct line *l, unsigned int n)
+{
+	while (l->spares < n) {
+		struct line_block *b = block_alloc(l);
+
+		if (!b)
+			return false;
+		b->next = l->spare;
+		l->spare = b;
+		l->spares++;
+	}
+	return true;
+}
+
+/* a spare block onto the tail; there is one, reserve() saw to it */
+static struct line_block *block_add(struct line *l)
+{
+	struct line_block *b = l->spare;
+
+	l->spare = b->next;
+	l->spares--;
+	b->next = NULL;
+	b->len = 0;
+	l->tail->next = b;
+	l->tail = b;
+	l->blocks++;
+	return b;
+}
+
+/* the emptied head block goes, onto the spare list while that is short */
+static void block_drop(struct line *l)
+{
+	struct line_block *b = l->head;
+
+	l->head = b->next;
+	l->rd = 0;
+	l->blocks--;
+	if (l->spares < LINE_SPARES) {
+		b->next = l->spare;
+		l->spare = b;
+		l->spares++;
+		return;
+	}
+	vfree(b);
+	l->size -= LINE_BLOCK;
+}
+
+/* whether a chunk is left, the head moved on past emptied blocks */
+static bool settle(struct line *l)
+{
+	while (l->rd >= l->head->len) {
+		if (l->head == l->tail) {
+			/* all out: the one block starts over */
+			l->head->len = 0;
+			l->rd = 0;
+			return false;
+		}
+		block_drop(l);
+	}
+	return true;
+}
+
+static void piece_done(struct line *l, const struct chunk_hdr *h)
+{
+	l->rd += HDR + h->len;
+	l->used -= HDR + h->len;
+	l->head_off = 0;
 }
 
 int line_init(struct line *l, int delay_ms)
 {
+	struct line_block *b;
+
 	memset(l, 0, sizeof(*l));
-	l->slot = TS_LEN * 348 + HDR;	/* what one read of the tap brings */
-	l->size = size_for(l, delay_ms);
-	l->buf = vmalloc(l->size);
-	if (!l->buf) {
-		l->size = 0;
+	b = block_alloc(l);
+	if (!b)
 		return -ENOMEM;
-	}
-	l->max_size = cap_for(l, delay_ms);
+	b->next = NULL;
+	b->len = 0;
+	l->head = l->tail = b;
+	l->blocks = 1;
+	l->max_size = cap_for(delay_ms);
 	return 0;
 }
 
 void line_free(struct line *l)
 {
-	vfree(l->buf);
+	while (l->head) {
+		struct line_block *b = l->head;
+
+		l->head = b->next;
+		vfree(b);
+	}
+	while (l->spare) {
+		struct line_block *b = l->spare;
+
+		l->spare = b->next;
+		vfree(b);
+	}
 	memset(l, 0, sizeof(*l));
 }
 
 bool line_empty(const struct line *l)
 {
-	return l->rd == l->wr;
+	return !l->used;
 }
 
 size_t line_used(const struct line *l)
 {
-	if (l->wr >= l->rd)
-		return l->wr - l->rd;
-	return l->size - l->rd + l->wr;
-}
-
-/* where the chunk at pos really starts, past a wrap marker */
-static size_t chunk_at(const struct line *l, size_t pos, struct chunk_hdr *h)
-{
-	memcpy(h, l->buf + pos, HDR);
-	if (!h->len) {
-		pos = 0;
-		memcpy(h, l->buf, HDR);
-	}
-	return pos;
-}
-
-static bool fits(const struct line *l, size_t need, bool *wrap)
-{
-	if (l->wr >= l->rd) {
-		/* free: [wr, size) and [0, rd), minus room for a wrap marker */
-		if (l->size - l->wr >= need + HDR) {
-			*wrap = false;
-			return true;
-		}
-		if (l->size - l->wr >= HDR && l->rd > need) {
-			*wrap = true;
-			return true;
-		}
-		return false;
-	}
-	/* free: [wr, rd) */
-	if (l->rd - l->wr > need) {
-		*wrap = false;
-		return true;
-	}
-	return false;
-}
-
-/* a new ring of want bytes, the chunks copied over in order */
-static bool reserve(struct line *l, size_t want)
-{
-	size_t np = 0, p = l->rd, guard = l->size / HDR + 1;
-	bool grown;
-	u8 *nb;
-
-	if (want > l->max_size)
-		want = l->max_size;
-	grown = want > l->size;
-	if (!grown)
-		want = l->size;		/* the copy still relinearises */
-
-	nb = vmalloc(want);
-	if (!nb)
-		return false;
-
-	while (p != l->wr && guard--) {
-		struct chunk_hdr h;
-
-		p = chunk_at(l, p, &h);
-		if (!h.len || np + HDR + h.len > want)
-			break;
-		memcpy(nb + np, &h, HDR);
-		memcpy(nb + np + HDR, l->buf + p + HDR, h.len);
-		np += HDR + h.len;
-		p += HDR + h.len;
-	}
-
-	if (grown && debug)
-		say("delay line %zu KB -> %zu KB (%zu KB in use)",
-		    l->size >> 10, want >> 10, np >> 10);
-
-	vfree(l->buf);
-	l->buf = nb;
-	l->size = want;
-	l->rd = 0;
-	l->wr = np;
-	return true;
-}
-
-static bool grow(struct line *l, size_t need, int delay_ms)
-{
-	size_t inuse = line_used(l);
-	size_t want = size_for(l, delay_ms);
-	size_t least = ((inuse + need) / l->slot + 2) * l->slot;
-
-	if (want < least)
-		want = least;
-	else
-		want += l->slot;
-
-	/* repacking helps a fragmented ring that has the room */
-	if (want <= l->size && l->size - inuse <= need + HDR)
-		return false;
-	return reserve(l, want);
+	return l->used;
 }
 
 bool line_push(struct line *l, const u8 *data, size_t len, u64 now_ns, int delay_ms)
 {
-	struct chunk_hdr h = { .stamp_ns = now_ns, .len = len };
-	size_t need = HDR + len;
-	bool wrap = false;
+	struct chunk_hdr h = { .stamp_ns = now_ns };
+	size_t room, rest = len;
+	unsigned int more;
 
-	if (!l->buf || !len)
+	if (!l->tail || !len)
 		return !len;
 
-	if (need > l->slot)
-		l->slot = need;
-	if (cap_for(l, delay_ms) > l->max_size)
-		l->max_size = cap_for(l, delay_ms);
+	if (cap_for(delay_ms) > l->max_size)
+		l->max_size = cap_for(delay_ms);
 
-	if (!fits(l, need, &wrap) && (!grow(l, need, delay_ms) || !fits(l, need, &wrap))) {
-		/* past the ceiling: dropping here is a real gap */
+	/* what goes past the tail block needs that many more */
+	room = ROOM - l->tail->len;
+	if (room > HDR)
+		rest -= min(rest, room - HDR);
+	more = DIV_ROUND_UP(rest, ROOM - HDR);
+
+	if ((size_t)(l->blocks + more) * LINE_BLOCK > l->max_size || !reserve(l, more)) {
+		/* past the ceiling or out of memory: dropping here is a real gap */
 		l->dropped++;
 		if ((l->dropped % 128) == 1)
 			pr_warn("dmxcsa: delay line full at %zu KB, dropped %llu chunks\n",
@@ -203,44 +214,60 @@ bool line_push(struct line *l, const u8 *data, size_t len, u64 now_ns, int delay
 		return false;
 	}
 
-	if (wrap) {
-		struct chunk_hdr marker = { 0 };
-
-		memcpy(l->buf + l->wr, &marker, HDR);
-		l->wr = 0;
-	}
-	memcpy(l->buf + l->wr, &h, HDR);
-	memcpy(l->buf + l->wr + HDR, data, len);
-	l->wr += need;
 	l->bytes_in += len;
 	l->chunks++;
+	while (len) {
+		struct line_block *b = l->tail;
+		size_t n;
+
+		if (ROOM - b->len <= HDR)
+			b = block_add(l);
+		n = min(len, ROOM - b->len - HDR);
+		h.len = n;
+		memcpy(b->data + b->len, &h, HDR);
+		memcpy(b->data + b->len + HDR, data, n);
+		b->len += HDR + n;
+		l->used += HDR + n;
+		data += n;
+		len -= n;
+	}
 	return true;
 }
 
 bool line_ready(const struct line *l, u64 now_ns, int delay_ms, size_t min, int wait_ms)
 {
 	u64 delay_ns = (u64)delay_ms * NSEC_PER_MSEC;
-	size_t pos = l->rd, due = 0;
+	const struct line_block *b = l->head;
+	size_t pos = l->rd, off = l->head_off, due = 0;
 	struct chunk_hdr h;
 
-	if (!l->buf || l->rd == l->wr)
+	if (line_empty(l))
 		return false;
-	pos = chunk_at(l, pos, &h);
+	while (b && pos >= b->len) {
+		b = b->next;
+		pos = 0;
+	}
+	if (!b)
+		return false;
+	memcpy(&h, b->data + pos, HDR);
 	if (now_ns > h.stamp_ns &&
 	    now_ns - h.stamp_ns >= delay_ns + (u64)wait_ms * NSEC_PER_MSEC)
 		return true;
 	for (;;) {
 		if (now_ns < h.stamp_ns + delay_ns)
 			return false;
-		due += h.len - (pos == l->rd ? l->head_off : 0);
+		due += h.len - off;
+		off = 0;
 		if (due >= min)
 			return true;
 		pos += HDR + h.len;
-		if (pos == l->wr)
+		while (b && pos >= b->len) {
+			b = b->next;
+			pos = 0;
+		}
+		if (!b)
 			return false;
-		pos = chunk_at(l, pos, &h);
-		if (pos == l->wr)
-			return false;
+		memcpy(&h, b->data + pos, HDR);
 	}
 }
 
@@ -249,22 +276,21 @@ size_t line_take(struct line *l, u8 *out, size_t max, u64 now_ns, int delay_ms)
 	u64 delay_ns = (u64)delay_ms * NSEC_PER_MSEC;
 	size_t got = 0;
 
+	if (!l->head)
+		return 0;
 	max -= max % TS_LEN;
-	while (got < max && l->rd != l->wr) {
+	while (got < max && settle(l)) {
+		const u8 *p = l->head->data + l->rd;
 		struct chunk_hdr h;
-		size_t pos = chunk_at(l, l->rd, &h), n;
-		u64 age = now_ns > h.stamp_ns ? now_ns - h.stamp_ns : 0;
+		size_t n;
+		u64 age;
 
-		if (!h.len) {
-			/* cannot happen; start over rather than loop */
-			l->rd = l->wr = l->head_off = 0;
-			break;
-		}
+		memcpy(&h, p, HDR);
+		age = now_ns > h.stamp_ns ? now_ns - h.stamp_ns : 0;
 
 		/* fallen behind for good: skip to the delay */
 		if (age > delay_ns + (u64)LINE_RUNAWAY_MS * NSEC_PER_MSEC) {
-			l->rd = pos + HDR + h.len;
-			l->head_off = 0;
+			piece_done(l, &h);
 			l->dropped++;
 			if (++l->skips <= 20 || !(l->skips % 500))
 				pr_warn("dmxcsa: delay line head was %llu ms old for a %d ms delay, skipped\n",
@@ -275,13 +301,11 @@ size_t line_take(struct line *l, u8 *out, size_t max, u64 now_ns, int delay_ms)
 			break;
 
 		n = min_t(size_t, h.len - l->head_off, max - got);
-		memcpy(out + got, l->buf + pos + HDR + l->head_off, n);
+		memcpy(out + got, p + HDR + l->head_off, n);
 		got += n;
 		l->head_off += n;
-		if (l->head_off == h.len) {
-			l->rd = pos + HDR + h.len;
-			l->head_off = 0;
-		}
+		if (l->head_off == h.len)
+			piece_done(l, &h);
 	}
 	return got;
 }
