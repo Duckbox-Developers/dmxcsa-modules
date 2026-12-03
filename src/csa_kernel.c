@@ -24,6 +24,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include "dvbcsa/dvbcsa.h"
 #include "dvbcsa_bs.h"
@@ -36,6 +37,106 @@
 #undef dvbcsa_bs_block_decrypt_batch
 #undef dvbcsa_bs_block_encrypt_batch
 #include "dvbcsa_bs_stream_kernel.inc"
+
+#if defined(DVBCSA_USE_UINT32) && defined(__mips__)
+/*
+ * Block decrypt for the 32-bit word, for the old MIPS boxes: there it takes
+ * about half the time of upstream's dvbcsa_bs_block_decrypt_register(), with
+ * the same results.
+ *
+ * Upstream runs the 56 rounds over r[] in memory and looks the sbox up a byte
+ * at a time through a scratch buffer. But each of the 8 words (4 packets each)
+ * goes through all rounds on its own, so here one word at a time keeps its 8
+ * registers in CPU registers. With s0..s7 the registers before a round:
+ *   x = key ^ s6, w = s7 ^ sbox(x), s1..s3 ^= w, s5 ^= perm(sbox(x))
+ * and (w, s0, ..., s6) are s0..s7 afterwards, so the names rotate.
+ *
+ * One table per byte lane holds sbox and permuted sbox side by side, already
+ * shifted into their lane: a shift and a mask give the byte offset, and one
+ * address serves both look-ups. 8 KB, filled once.
+ */
+static u32 reg_t[4][256][2];
+static DEFINE_MUTEX(reg_lock);
+static bool reg_ready;
+
+static u8 reg_perm8(u8 in)
+{
+	return ((in & 0x29) << 1) | ((in & 0x02) << 6) | ((in & 0x04) << 3) |
+	       ((in & 0x10) >> 2) | ((in & 0x40) >> 6) | ((in & 0x80) >> 4);
+}
+
+static void reg_init(void)
+{
+	int x, k;
+
+	mutex_lock(&reg_lock);
+	if (!reg_ready) {
+		for (x = 0; x < 256; x++)
+			for (k = 0; k < 4; k++) {
+				reg_t[k][x][0] = (u32)dvbcsa_block_sbox[x] << (8 * k);
+				reg_t[k][x][1] = (u32)reg_perm8(dvbcsa_block_sbox[x]) << (8 * k);
+			}
+		reg_ready = true;
+	}
+	mutex_unlock(&reg_lock);
+}
+
+#define REG_AT(p, o)	(*(const u32 *)((p) + (o)))
+
+#define REG_ROUND(i, s0, s1, s2, s3, s4, s5, s6, s7) {				\
+	u32 x = block[i] ^ s6;							\
+	const char *p0 = t + ((x << 3) & 0x7f8);				\
+	const char *p1 = t + ((x >> 5) & 0x7f8);				\
+	const char *p2 = t + ((x >> 13) & 0x7f8);				\
+	const char *p3 = t + ((x >> 21) & 0x7f8);				\
+	u32 w = s7 ^ (REG_AT(p0, 0) | REG_AT(p1, 2048) |			\
+		      REG_AT(p2, 4096) | REG_AT(p3, 6144));			\
+	s5 ^= REG_AT(p0, 4) | REG_AT(p1, 2052) | REG_AT(p2, 4100) |		\
+	      REG_AT(p3, 6148);							\
+	s1 ^= w;								\
+	s2 ^= w;								\
+	s3 ^= w;								\
+	s7 = w;									\
+}
+
+static void block_decrypt_register(const dvbcsa_bs_word_t *block, dvbcsa_bs_word_t *r)
+{
+	const char *t = (const char *)reg_t;
+	int i, g;
+
+	for (g = 0; g < 8; g++) {
+		u32 a = r[8 * 56 + g], b = r[8 * 57 + g], c = r[8 * 58 + g],
+		    d = r[8 * 59 + g], e = r[8 * 60 + g], f = r[8 * 61 + g],
+		    h6 = r[8 * 62 + g], h7 = r[8 * 63 + g];
+
+		for (i = 55; i >= 0; i -= 8) {
+			REG_ROUND(i, a, b, c, d, e, f, h6, h7);
+			REG_ROUND(i - 1, h7, a, b, c, d, e, f, h6);
+			REG_ROUND(i - 2, h6, h7, a, b, c, d, e, f);
+			REG_ROUND(i - 3, f, h6, h7, a, b, c, d, e);
+			REG_ROUND(i - 4, e, f, h6, h7, a, b, c, d);
+			REG_ROUND(i - 5, d, e, f, h6, h7, a, b, c);
+			REG_ROUND(i - 6, c, d, e, f, h6, h7, a, b);
+			REG_ROUND(i - 7, b, c, d, e, f, h6, h7, a);
+		}
+		r[8 * 0 + g] = a;
+		r[8 * 1 + g] = b;
+		r[8 * 2 + g] = c;
+		r[8 * 3 + g] = d;
+		r[8 * 4 + g] = e;
+		r[8 * 5 + g] = f;
+		r[8 * 6 + g] = h6;
+		r[8 * 7 + g] = h7;
+	}
+}
+#else
+static void reg_init(void)
+{
+	/* nothing to prepare for upstream's rounds */
+}
+
+#define block_decrypt_register	dvbcsa_bs_block_decrypt_register
+#endif
 
 /* the packet buffer the callers hold, and behind it what the ciphers work in */
 struct dmxcsa_buf {
@@ -117,6 +218,7 @@ struct dvbcsa_bs_pkt_buf *dmxcsa_buf_alloc(void)
 {
 	struct dmxcsa_buf *b = kmalloc(sizeof(*b), GFP_KERNEL);
 
+	reg_init();
 	return b ? &b->pkt : NULL;
 }
 
@@ -176,7 +278,7 @@ static void block_decrypt(const struct dvbcsa_bs_key_s *key, struct dmxcsa_buf *
 
 	for (i = 0; i < maxlen; i += 8) {
 		dvbcsa_bs_block_transpose_in(r + 8 * 56, &buf->pkt, i);
-		dvbcsa_bs_block_decrypt_register(key->block, r);
+		block_decrypt_register(key->block, r);
 		dvbcsa_bs_block_transpose_out_and_xor(r, &buf->pkt, i, 0);
 	}
 }

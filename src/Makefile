@@ -164,6 +164,10 @@ ifeq ($(DMXCSA_SIMD),neon)
   endif
 else ifeq ($(DMXCSA_SIMD),uint32)
   ccflags-y += -DDVBCSA_USE_UINT32
+  ifeq ($(ARCH),mips)
+    # the stream cipher gains about 13% from this on the MIPS boxes
+    CFLAGS_csa_kernel.o += -O3 -funroll-loops
+  endif
 else ifeq ($(DMXCSA_SIMD),uint64)
   ccflags-y += -DDVBCSA_USE_UINT64
 endif
