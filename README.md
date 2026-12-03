@@ -261,6 +261,12 @@ belong in the build matrix, not in the sources:
 | `-DDMXCSA_RELINK=1` | for drivers that leave a freed pid channel on old keys (see the `relink` switch). |
 | `-DDMXCSA_SOFTDEP='"demux …"'` | the dvb driver module(s) to load before this one, as the `MODULE_SOFTDEP` pre-dependency. Default `"demux"`; where the driver is a separate module, name it too so the load order holds. |
 
+The first line of `/proc/dmxcsa` carries, after the version, what the build
+was made from: `dmxcsa 2.0-preview3-12-g191a2a4` for 12 commits past the tag,
+`-dirty` with changes on top, nothing on a clean tag. `DMXCSA_LABEL=<name>` as a
+make variable appends a name for a test build. The module version, and with it
+the packages, stays the bare version.
+
 The `-D…` ones go into `KCFLAGS`. Older kernels (3.x) built with a recent GCC
 additionally need `-std=gnu11` there.
 

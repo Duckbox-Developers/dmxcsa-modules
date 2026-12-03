@@ -77,6 +77,17 @@ ifneq ($(family-feed-big),)
   ccflags-y += -DDMXCSA_FEED_BIG
 endif
 
+# What the build was made from, after the version on the status page only:
+# the commits past the tag and the commit, -dirty with changes on top, nothing
+# on a clean tag; DMXCSA_LABEL names a test build. The module version, and with
+# it the packages, stays the bare version. The recipe patches the tables of the
+# libdvbcsa submodule, so that alone is no change.
+git-tag := $(shell git -C $(src) describe --tags --abbrev=0 2>/dev/null)
+git-past := $(patsubst $(git-tag)%,%,$(shell git -C $(src) describe --tags --long 2>/dev/null))
+git-dirty := $(if $(git-past),$(shell git -C $(src) diff --quiet --ignore-submodules=all HEAD -- . || echo -dirty))
+DMXCSA_BUILD ?= $(filter-out -0-g%,$(git-past))$(git-dirty)$(if $(DMXCSA_LABEL),-$(DMXCSA_LABEL))
+CFLAGS_main.o += -DDMXCSA_BUILD='"$(DMXCSA_BUILD)"'
+
 # the module is dmxcsa, so the main source must NOT be dmxcsa.c -
 # kbuild would then silently drop it from the link
 obj-m += dmxcsa.o

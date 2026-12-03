@@ -290,6 +290,11 @@ MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken ba
 #ifndef DMXCSA_PACE
 #define DMXCSA_PACE	1
 #endif
+
+/* what the build was made from, after the version on the status page only */
+#ifndef DMXCSA_BUILD
+#define DMXCSA_BUILD	""
+#endif
 static int pace_on = DMXCSA_PACE;
 module_param_named(pace, pace_on, int, 0644);
 MODULE_PARM_DESC(pace, "1 = pace the decoder's stream by its pcr behind a tap that hands over in blocks, 0 = never; from the next channel change");
@@ -6343,7 +6348,7 @@ static int show(struct seq_file *m, void *v)
 {
 	int i, n = 0;
 
-	seq_printf(m, "dmxcsa %s\n", DMXCSA_VERSION);
+	seq_printf(m, "dmxcsa %s%s\n", DMXCSA_VERSION, DMXCSA_BUILD);
 	label(m, "state");
 	seq_puts(m, enabled ? "enabled" : "disabled");
 	mutex_lock(&lock);
