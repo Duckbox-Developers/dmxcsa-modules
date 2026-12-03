@@ -28,7 +28,8 @@ endif
 
 # rebind/relink defaults follow the DVB driver family, read from the kernel
 # config. Precedence: DMXCSA_REBIND/DMXCSA_RELINK on the command line, then a
-# per-box exception (DMXCSA_BOX = the box name), then the family.
+# per-box exception (DMXCSA_BOX = the box name, else DMXCSA_MACHINE = the
+# machine it is built for, which several boxes may share), then the family.
 ifneq ($(CONFIG_AMLOGIC_DRIVER),)
   family-rebind := 64
   family-relink := 0
@@ -45,7 +46,7 @@ else ifneq ($(CONFIG_BRCMSTB)$(CONFIG_ARCH_BRCMSTB)$(CONFIG_BMIPS_GENERIC),)
   family-relink := 0
 endif
 
-# per-box exceptions: rebind-<box> := N, relink-<box> := N, pace-<box> := 0|1,
+# per-box exceptions, by box or by machine: rebind-<box> := N, relink-<box> := N, pace-<box> := 0|1,
 # shadow-<box> := last
 # Xtrend et9x00: its decoder runs dry on the pace and repeats frames; et5x00
 # and et6x00 run drivers of the same Xtrend release on the same kernel
@@ -57,19 +58,20 @@ pace-et9x00 := 0
 shadow-osmini := last
 shadow-osminiplus := last
 
-DMXCSA_REBIND ?= $(or $(rebind-$(DMXCSA_BOX)),$(family-rebind))
-DMXCSA_RELINK ?= $(or $(relink-$(DMXCSA_BOX)),$(family-relink))
+per-box = $(or $($(1)-$(DMXCSA_BOX)),$($(1)-$(DMXCSA_MACHINE)))
+DMXCSA_REBIND ?= $(or $(call per-box,rebind),$(family-rebind))
+DMXCSA_RELINK ?= $(or $(call per-box,relink),$(family-relink))
 ifneq ($(DMXCSA_REBIND),)
   ccflags-y += -DDMXCSA_REBIND=$(DMXCSA_REBIND)
 endif
 ifneq ($(DMXCSA_RELINK),)
   ccflags-y += -DDMXCSA_RELINK=$(DMXCSA_RELINK)
 endif
-DMXCSA_PACE ?= $(pace-$(DMXCSA_BOX))
+DMXCSA_PACE ?= $(call per-box,pace)
 ifneq ($(DMXCSA_PACE),)
   ccflags-y += -DDMXCSA_PACE=$(DMXCSA_PACE)
 endif
-ifeq ($(shadow-$(DMXCSA_BOX)),last)
+ifeq ($(call per-box,shadow),last)
   ccflags-y += -DDMXCSA_SHADOW_LAST
 endif
 # decoders that take large writes, see FEED_MIN in main.c
@@ -175,8 +177,8 @@ endif
 else   # KERNELRELEASE not set: standalone out-of-tree build
 
 # KERNELDIR is the prepared kernel tree; the oe recipe passes STAGING_KERNEL_DIR.
-# DMXCSA_SIMD / DMXCSA_REBIND / DMXCSA_RELINK / DMXCSA_BOX given on the command
-# line reach the kbuild part above as make overrides.
+# DMXCSA_SIMD / DMXCSA_REBIND / DMXCSA_RELINK / DMXCSA_BOX / DMXCSA_MACHINE given
+# on the command line reach the kbuild part above as make overrides.
 KERNELDIR ?= /lib/modules/$(shell uname -r)/build
 modules modules_install clean help:
 	$(MAKE) -C $(KERNELDIR) M=$(CURDIR) $@
