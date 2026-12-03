@@ -1041,6 +1041,12 @@ static bool xout_up(struct dpath *dp, int k);
 static void xout_down(struct dpath *dp);
 static int node_minor(struct dvb_device *d, const char *kind);
 
+/* where the stream to the decoder lost data or ran late, for
+ * /sys/module/dmxcsa/drops; noted under the lock */
+enum { DROP_TAP_OVF, DROP_TAP_GAP, DROP_LINE_FULL, DROP_LINE_SKIP, DROP_PACE_FULL,
+       DROP_PACE_LATE, DROP_WRITE, DROP_FURTHER, DROP_N };
+static void drop_note(int node, int kind, u64 count, u64 bytes, int a, int b);
+
 void say(const char *fmt, ...)
 {
 	va_list ap;
@@ -2102,8 +2108,10 @@ static void tap_check(struct dpath *dp, const u8 *b, size_t n)
 		if ((p[3] & 0x20) && p[4] && (p[5] & 0x80))
 			dp->tap_cc[i] = TAP_CC_NONE;
 		if (dp->tap_cc[i] != TAP_CC_NONE && cc != dp->tap_cc[i] &&
-		    cc != ((dp->tap_cc[i] + 1) & 0x0f))
+		    cc != ((dp->tap_cc[i] + 1) & 0x0f)) {
 			st_tap_cc++;
+			drop_note(dp->node, DROP_TAP_GAP, 1, 0, 0, 0);
+		}
 		dp->tap_cc[i] = cc;
 	}
 }
@@ -2851,8 +2859,10 @@ static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b,
 		st_writes++;
 	} else if (!patient && (w == -EAGAIN || w == 0)) {
 		st_xdrop += n - done;
+		drop_note(dp->node, DROP_FURTHER, 1, n - done, 0, 0);
 	} else {
 		st_werrs++;
+		drop_note(dp->node, DROP_WRITE, 1, n - done, (int)w, 0);
 		st_werr_last = *dvr ? (long)w : -EBADF;
 		/* the node was set to a tuner behind our back */
 		if (w == -EOPNOTSUPP) {
@@ -3589,7 +3599,115 @@ static void cwlog_tell(void)
 		sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "latecw");
 	if (test_and_clear_bit(1, &cwlog_new))
 		sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "badcw");
+	if (test_and_clear_bit(2, &cwlog_new))
+		sysfs_notify(&THIS_MODULE->mkobj.kobj, NULL, "drops");
 }
+
+/*
+ * Where the stream to the decoder lost data or ran late, for
+ * /sys/module/dmxcsa/drops: the last 16, one line per kind and second, so a
+ * burst of drops in one second does not push out what came before.
+ */
+struct droplog {
+	u64 real_ns, sec, count, bytes;
+	int kind, a, b, vpid, apid;
+};
+
+static struct droplog drop_log[CWLOG_N];
+static unsigned int drop_n;
+
+static void drop_note(int node, int kind, u64 count, u64 bytes, int a, int b)
+{
+	u64 real = ktime_to_ns(ktime_get_real());
+	u64 sec = div_u64(real, NSEC_PER_SEC);
+	struct droplog *l = NULL;
+	unsigned long flags;
+	unsigned int i;
+	int vpid = -1, apid = -1;
+
+	for (i = 0; i < MAX_DEC; i++) {
+		int t = dec[i].par.pes_type;
+
+		if (!dec[i].f || dec[i].node != node || t >= 5)
+			continue;
+		if (t == 1 && vpid < 0)
+			vpid = dec[i].par.pid;
+		else if (t == 0 && apid < 0)
+			apid = dec[i].par.pid;
+	}
+	spin_lock_irqsave(&cwlock, flags);
+	/* this second's line of the kind, among the last ones */
+	for (i = drop_n; i > 0 && i + CWLOG_N > drop_n && i + 8 > drop_n; i--) {
+		struct droplog *c = &drop_log[(i - 1) % CWLOG_N];
+
+		if (c->sec != sec)
+			break;
+		if (c->kind == kind) {
+			l = c;
+			break;
+		}
+	}
+	if (!l) {
+		l = &drop_log[drop_n++ % CWLOG_N];
+		memset(l, 0, sizeof(*l));
+		l->real_ns = real;
+		l->sec = sec;
+		l->kind = kind;
+		l->vpid = vpid;
+		l->apid = apid;
+	}
+	l->count += count;
+	l->bytes += bytes;
+	/* the worst lateness, the latest state of the rest */
+	if (kind != DROP_PACE_LATE || a > l->a)
+		l->a = a;
+	l->b = b;
+	spin_unlock_irqrestore(&cwlock, flags);
+	set_bit(2, &cwlog_new);
+}
+
+static ssize_t drops_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+			 char *buf)
+{
+	static const char *const name[DROP_N] = {
+		"tap-overflow", "tap-gap", "line-full", "line-skip", "pace-full",
+		"pace-late", "write-fail", "further",
+	};
+	struct droplog c;
+	struct cwlog t;
+	unsigned long flags;
+	unsigned int i, n0;
+	int len = 0;
+
+	spin_lock_irqsave(&cwlock, flags);
+	n0 = drop_n;
+	spin_unlock_irqrestore(&cwlock, flags);
+	for (i = n0 > CWLOG_N ? n0 - CWLOG_N : 0; i < n0; i++) {
+		spin_lock_irqsave(&cwlock, flags);
+		c = drop_log[i % CWLOG_N];
+		spin_unlock_irqrestore(&cwlock, flags);
+		len += fmt_local(buf + len, PAGE_SIZE - len, c.real_ns);
+		len += scnprintf(buf + len, PAGE_SIZE - len, "  kind=%s count=%llu", name[c.kind],
+				 c.count);
+		if (c.bytes)
+			len += scnprintf(buf + len, PAGE_SIZE - len, " kb=%llu", (c.bytes + 1023) >> 10);
+		if (c.kind == DROP_LINE_FULL)
+			len += scnprintf(buf + len, PAGE_SIZE - len, " buffer=%d/%dKB", c.a, c.b);
+		else if (c.kind == DROP_PACE_FULL)
+			len += scnprintf(buf + len, PAGE_SIZE - len, " lead=%dms", c.a);
+		else if (c.kind == DROP_PACE_LATE)
+			len += scnprintf(buf + len, PAGE_SIZE - len, " late=%dms lead=%dms", c.a, c.b);
+		else if (c.kind == DROP_WRITE)
+			len += scnprintf(buf + len, PAGE_SIZE - len, " error=%d", c.a);
+		t.vpid = c.vpid;
+		t.apid = c.apid;
+		len += cwlog_service(buf + len, PAGE_SIZE - len, &t);
+		len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	}
+	return len;
+}
+
+static struct module_attribute drops_attr = __ATTR_RO(drops);
 
 /*
  * What happened to a service that its viewer should hear of goes out as a
@@ -3716,18 +3834,19 @@ static int pace_span_ms(const struct pace *pc)
 	return min_t(u64, div_u64((last - first) & TS_MASK, 90), PACE_LEAD_MAX);
 }
 
-static void pace_push(struct pace *pc, const u8 *b, size_t m)
+static size_t pace_push(struct pace *pc, const u8 *b, size_t m)
 {
 	size_t i;
 
 	for (i = 0; i + TS_LEN <= m; i += TS_LEN) {
 		if (pc->len + TS_LEN > PACE_MAX) {
 			st_pace_drop++;
-			return;
+			return m - i;
 		}
 		memcpy(pc->buf + (pc->head + pc->len) % PACE_MAX, b + i, TS_LEN);
 		pc->len += TS_LEN;
 	}
+	return 0;
 }
 
 /* what is due goes on to the decoder */
@@ -3781,6 +3900,8 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 				pc->base_ns += late;
 				pc->late = true;
 				pc->lead_ms += div_u64(late, NSEC_PER_MSEC);
+				drop_note(lv->node, DROP_PACE_LATE, 1, 0,
+					  (int)div_u64(late, NSEC_PER_MSEC), pc->lead_ms);
 				if (pc->lead_ms > READ_ONCE(pace_lead_ms))
 					WRITE_ONCE(pace_lead_ms, min(pc->lead_ms, PACE_LEAD_MAX));
 				break;
@@ -3980,6 +4101,7 @@ static int worker_fn(void *arg)
 {
 	struct dpath *dp = arg, *spare;
 	size_t gathered = 0;
+	u64 skipped;
 	bool held = false, hold;
 
 #ifndef HAVE_SET_FS
@@ -4046,8 +4168,10 @@ static int worker_fn(void *arg)
 		live = dp->live;
 		if (dp->tap) {
 			n = kread(dp->tap, dp->buf, BUFSZ);
-			if (n == -EOVERFLOW)
+			if (n == -EOVERFLOW) {
 				st_tap_ovf++;
+				drop_note(dp->node, DROP_TAP_OVF, 1, 0, 0, 0);
+			}
 			if (n > 0) {
 				st_reads++;
 				st_bytes += n;
@@ -4055,7 +4179,10 @@ static int worker_fn(void *arg)
 				if (live && live->watch.on)
 					tap_watch(live);
 				if (live && live->delayed) {
-					line_push(&live->line, dp->buf, n, now_ns(), nd[dp->node].ms);
+					if (!line_push(&live->line, dp->buf, n, now_ns(), nd[dp->node].ms))
+						drop_note(dp->node, DROP_LINE_FULL, 1, n,
+							  line_used(&live->line) >> 10,
+							  live->line.size >> 10);
 					gathered += n;
 				} else {
 					if (live)
@@ -4072,6 +4199,7 @@ static int worker_fn(void *arg)
 		if (n > 0 && gathered < GATHER_MAX)
 			goto unlock;
 		gathered = 0;
+		skipped = live && live->delayed ? live->line.dropped : 0;
 		while (live && live->delayed && dp->dvr && !hold &&
 		       line_ready(&live->line, now_ns(), nd[live->node].ms, feed_min(), FEED_WAIT_MS)) {
 			size_t m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
@@ -4092,11 +4220,19 @@ static int worker_fn(void *arg)
 			if (live->shift_ms)
 				restamp((u8 *)dp->obuf, m, live->shift_ms);
 			WRITE_ONCE(dp->stc_shift_ms, live->shift_ms);
-			if (live->pace.buf)
-				pace_push(&live->pace, (u8 *)dp->obuf, m);
-			else
+			if (!live->pace.buf) {
 				feed(dp, dp->obuf, m);
+			} else {
+				size_t lost = pace_push(&live->pace, (u8 *)dp->obuf, m);
+
+				if (lost)
+					drop_note(live->node, DROP_PACE_FULL, 1, lost,
+						  live->pace.lead_ms, 0);
+			}
 		}
+		/* taken past a head that had fallen behind for good */
+		if (live && live->delayed && live->line.dropped > skipped)
+			drop_note(live->node, DROP_LINE_SKIP, live->line.dropped - skipped, 0, 0, 0);
 		if (!dp->idx)
 			pts_sample();
 unlock:
@@ -4223,7 +4359,9 @@ static void rdr_feed(int r, int node, const u8 *b, size_t n)
 		m += TS_LEN;
 	}
 	if (m) {
-		line_push(&live->line, cbuf, m, now_ns(), nd[node].ms);
+		if (!line_push(&live->line, cbuf, m, now_ns(), nd[node].ms))
+			drop_note(node, DROP_LINE_FULL, 1, m, line_used(&live->line) >> 10,
+				  live->line.size >> 10);
 		st_rd_fed += m;
 	}
 }
@@ -6577,6 +6715,8 @@ static int __init dmxcsa_init(void)
 		pr_warn("dmxcsa: /sys/module/dmxcsa/latecw is missing\n");
 	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &badcw_attr.attr))
 		pr_warn("dmxcsa: /sys/module/dmxcsa/badcw is missing\n");
+	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &drops_attr.attr))
+		pr_warn("dmxcsa: /sys/module/dmxcsa/drops is missing\n");
 
 	find_big_cpus();
 	for (i = 0; i < MAX_PATHS; i++) {
@@ -6601,6 +6741,7 @@ static int __init dmxcsa_init(void)
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &shadows_attr.attr);
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &latecw_attr.attr);
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &badcw_attr.attr);
+		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &drops_attr.attr);
 		sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 		remove_proc_entry("dmxcsa", NULL);
 		unhook_fcc();
@@ -6654,6 +6795,7 @@ static void __exit dmxcsa_exit(void)
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &shadows_attr.attr);
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &latecw_attr.attr);
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &badcw_attr.attr);
+	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &drops_attr.attr);
 	kfree(tz_buf);
 	sysfs_remove_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr);
 	remove_proc_entry("dmxcsa", NULL);
