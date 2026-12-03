@@ -380,13 +380,18 @@ static bool probe_key(const struct dvbcsa_bs_key_s *key, const u8 *pkt, int off)
 static void flush(struct engine *e, struct slot *s, int p)
 {
 	int i, n = e->cnt[p];
+	u64 t;
 
 	e->cnt[p] = 0;
 	if (!n)
 		return;
 	e->batch[p][n].data = NULL;
 	e->batch[p][n].len = 0;
+	t = ktime_get_ns();
 	dmxcsa_decrypt(e->ps[p].key, e->batch[p], 184, pbuf);
+	cost_ns[COST_CSA] += ktime_get_ns() - t;
+	cost_batches++;
+	cost_lanes += n;
 	s->pkts_done += n;
 	st_descrambled += n;
 

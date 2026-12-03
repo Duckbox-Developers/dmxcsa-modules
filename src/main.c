@@ -999,6 +999,7 @@ static atomic_t dmx_inflight = ATOMIC_INIT(0);
 static u64 st_reads, st_bytes, st_writes, st_werrs;
 static long st_werr_last;	/* what the last failed write got back */
 u64 st_scrambled, st_descrambled, st_nokey, st_probes;
+u64 cost_ns[COST_N], cost_batches, cost_lanes;
 static u64 st_ioctl, st_ioctl_known;
 static u64 st_cw[2], st_cw_zero, st_cw_same;
 static u64 st_cw_halves, st_cw_sum;
@@ -1876,6 +1877,7 @@ static void node_late(int node, int late, int parity, const u8 *cw)
 /* descramble a run of whole packets that is leaving through this path */
 static void path_run(struct pbpath *p, u8 *data, size_t len)
 {
+	u64 t = ktime_get_ns();
 	int i, late;
 
 	for (i = 0; i < MAX_SLOTS; i++) {
@@ -1890,6 +1892,7 @@ static void path_run(struct pbpath *p, u8 *data, size_t len)
 		}
 		engine_descramble(p->eng[i], data, len, p->decoder);
 	}
+	cost_ns[COST_RUN] += ktime_get_ns() - t;
 
 	/* a raise credits every descrambler on the node, this path's others
 	 * included, so a shortfall is acted on once */
@@ -2918,8 +2921,19 @@ static bool own_dvr_used(const struct dpath *dp)
 	return false;
 }
 
-/* the same packets to every decoder of the node */
+static void feed_all(struct dpath *dp, const char *b, size_t n);
+
+/* to the decoder, the time it takes counted */
 static void feed(struct dpath *dp, const char *b, size_t n)
+{
+	u64 t = now_ns();
+
+	feed_all(dp, b, n);
+	cost_ns[COST_FEED] += now_ns() - t;
+}
+
+/* the same packets to every decoder of the node */
+static void feed_all(struct dpath *dp, const char *b, size_t n)
 {
 	int k;
 
@@ -4172,12 +4186,16 @@ static int worker_fn(void *arg)
 
 		live = dp->live;
 		if (dp->tap) {
+			u64 t = now_ns();
+
 			n = kread(dp->tap, dp->buf, BUFSZ);
+			cost_ns[COST_READ] += now_ns() - t;
 			if (n == -EOVERFLOW) {
 				st_tap_ovf++;
 				drop_note(dp->node, DROP_TAP_OVF, 1, 0, 0, 0);
 			}
 			if (n > 0) {
+				t = now_ns();
 				st_reads++;
 				st_bytes += n;
 				tap_check(dp, (u8 *)dp->buf, n);
@@ -4189,7 +4207,9 @@ static int worker_fn(void *arg)
 							  line_used(&live->line) >> 10,
 							  live->line.size >> 10);
 					gathered += n;
+					cost_ns[COST_CHECK] += now_ns() - t;
 				} else {
+					cost_ns[COST_CHECK] += now_ns() - t;
 					if (live)
 						path_run(live, (u8 *)dp->buf, n);
 					if (dp->dvr && !hold)
@@ -4205,11 +4225,15 @@ static int worker_fn(void *arg)
 			goto unlock;
 		gathered = 0;
 		skipped = live && live->delayed ? live->line.dropped : 0;
-		while (live && live->delayed && dp->dvr && !hold &&
-		       line_ready(&live->line, now_ns(), nd[live->node].ms, feed_min(), FEED_WAIT_MS)) {
-			size_t m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
-					     nd[live->node].ms);
+		while (live && live->delayed && dp->dvr && !hold) {
+			size_t m = 0;
+			u64 t = now_ns();
 
+			if (line_ready(&live->line, now_ns(), nd[live->node].ms, feed_min(),
+				       FEED_WAIT_MS))
+				m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
+					      nd[live->node].ms);
+			cost_ns[COST_TAKE] += now_ns() - t;
 			if (!m)
 				break;
 			/* packets past a raise carry it; a raise decided on
@@ -4222,8 +4246,12 @@ static int worker_fn(void *arg)
 					    live->node, live->shift_ms);
 			}
 			path_run(live, (u8 *)dp->obuf, m);
-			if (live->shift_ms)
+			if (live->shift_ms) {
+				u64 t = now_ns();
+
 				restamp((u8 *)dp->obuf, m, live->shift_ms);
+				cost_ns[COST_STAMP] += now_ns() - t;
+			}
 			WRITE_ONCE(dp->stc_shift_ms, live->shift_ms);
 			if (!live->pace.buf) {
 				feed(dp, dp->obuf, m);
@@ -6081,6 +6109,16 @@ static void show_since_load(struct seq_file *m)
 		label(m, "held back");
 		seq_printf(m, "%llu KB while the owner stopped its filters\n", st_unfed >> 10);
 	}
+	label(m, "time");
+	seq_printf(m, "read %llu, checked %llu, taken %llu, packets %llu, csa %llu,\n" CONT
+		   "stamps %llu, written %llu ms, %llu batches, %llu packets\n",
+		   div_u64(cost_ns[COST_READ], NSEC_PER_MSEC),
+		   div_u64(cost_ns[COST_CHECK], NSEC_PER_MSEC),
+		   div_u64(cost_ns[COST_TAKE], NSEC_PER_MSEC),
+		   div_u64(cost_ns[COST_RUN] - min(cost_ns[COST_RUN], cost_ns[COST_CSA]), NSEC_PER_MSEC),
+		   div_u64(cost_ns[COST_CSA], NSEC_PER_MSEC),
+		   div_u64(cost_ns[COST_STAMP], NSEC_PER_MSEC),
+		   div_u64(cost_ns[COST_FEED], NSEC_PER_MSEC), cost_batches, cost_lanes);
 	label(m, "readers");
 	seq_printf(m, "%llu reads, %llu bytes", st_rd_reads, st_rd_bytes);
 	if (st_rd_fed)

@@ -83,6 +83,11 @@ extern struct dvbcsa_bs_pkt_buf *pbuf;	/* under the lock */
 
 extern u64 st_scrambled, st_descrambled, st_nokey, st_probes;
 extern u64 st_pes_ok, st_pes_bad;
+/* where the time went since load, in ns: reading the tap, checking what came
+ * and putting it on the line, taking it off, going through the packets, the
+ * descrambling itself, the time stamps, the decoder's writes */
+enum { COST_READ, COST_CHECK, COST_TAKE, COST_RUN, COST_CSA, COST_STAMP, COST_FEED, COST_N };
+extern u64 cost_ns[COST_N], cost_batches, cost_lanes;
 
 /* what a viewer should be told, sent on as a uevent of the module */
 enum {
