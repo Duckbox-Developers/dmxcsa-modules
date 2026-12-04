@@ -6367,7 +6367,20 @@ struct stats {
 	u64 moved, back, carried, stc, restarts, fcc_taken;
 	u64 tap_ovf, tap_cc, tap_again, tap_split;
 	u64 pace_late, pace_rebase, pace_drop, pace_shift, pace_slip;
+	u64 cpu_worker, cpu_reader;	/* ns our threads ran */
 };
+
+/* the time a set of our threads ran, as the scheduler counts it */
+static u64 threads_ns(struct task_struct *const *t)
+{
+	u64 ns = 0;
+	int i;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		if (t[i])
+			ns += READ_ONCE(t[i]->se.sum_exec_runtime);
+	return ns;
+}
 
 static void stats_take(struct stats *s)
 {
@@ -6400,6 +6413,8 @@ static void stats_take(struct stats *s)
 	s->pace_drop = st_pace_drop;
 	s->pace_shift = st_pace_shift;
 	s->pace_slip = st_pace_slip;
+	s->cpu_worker = threads_ns(worker);
+	s->cpu_reader = threads_ns(reader);
 }
 
 static struct stats zap_base;
@@ -6428,6 +6443,22 @@ static void stats_zap(int node)
 static void label(struct seq_file *m, const char *l)
 {
 	seq_printf(m, LABEL, l);
+}
+
+/* the share of one core the threads ran over a span, to a tenth, for a
+ * section's heading */
+static void seq_cpu(struct seq_file *m, u64 worker_ns, u64 reader_ns, u64 span)
+{
+	u64 w = span ? div64_u64(worker_ns * 1000, span) : 0;
+	u64 r = span ? div64_u64(reader_ns * 1000, span) : 0;
+	u64 t = w + r;
+	u32 wt, rt, tt;
+
+	t = div_u64_rem(t, 10, &tt);
+	w = div_u64_rem(w, 10, &wt);
+	r = div_u64_rem(r, 10, &rt);
+	seq_printf(m, ", cpu %llu.%u %% of a core (worker %llu.%u, tap reader %llu.%u)",
+		   t, tt, w, wt, r, rt);
 }
 
 static void seq_age(struct seq_file *m, u64 ns)
@@ -6464,7 +6495,9 @@ static void show_since_load(struct seq_file *m)
 {
 	seq_puts(m, "\nsince load: ");
 	seq_age(m, now_ns() - load_ns);
-	seq_printf(m, ", %llu service%s\n", st_services, st_services == 1 ? "" : "s");
+	seq_printf(m, ", %llu service%s", st_services, st_services == 1 ? "" : "s");
+	seq_cpu(m, threads_ns(worker), threads_ns(reader), now_ns() - load_ns);
+	seq_putc(m, '\n');
 
 	label(m, "packets");
 	seq_printf(m, "%llu scrambled, %llu descrambled, %llu without key\n",
@@ -6605,6 +6638,8 @@ static void show_service(struct seq_file *m, int npaths)
 		}
 	seq_puts(m, ", for ");
 	seq_age(m, now_ns() - zap_ns);
+	seq_cpu(m, now.cpu_worker - zap_base.cpu_worker, now.cpu_reader - zap_base.cpu_reader,
+		now_ns() - zap_ns);
 	seq_puts(m, more ? " (numbers of all paths)\n" : "\n");
 
 	label(m, "packets");
