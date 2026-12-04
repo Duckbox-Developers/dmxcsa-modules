@@ -2109,9 +2109,11 @@ static size_t st_read_waiting;
 #define READ_SLOW_TELL_MS	100
 
 #define PACE_LATE_MS	70	/* a block later than this moves the schedule back */
+#define PACE_SLIP_MS	10	/* one later than this is counted all the same */
 #define PACE_GROW_MS	30	/* by its lateness and this */
 #define PACE_MAX	(TS_LEN * 32768)
 static u64 st_pace_late, st_pace_rebase, st_pace_drop;
+static u64 st_pace_slip;	/* blocks a little late: too many for the drops */
 static u64 st_pace_shift;
 static int st_pace_span = -1;
 #define PACE_SPAN_MARGIN_MS	50	/* over what the first block spans */
@@ -3979,6 +3981,11 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 			due = pc->base_ns + div_u64(((pcr - pc->base_pcr) & TS_MASK) * 100000, 9);
 			if (due > now)
 				break;
+			/* later, but not by enough to move the schedule: the decoder
+			 * waited for it all the same */
+			if (!n && now - due >= PACE_SLIP_MS * NSEC_PER_MSEC &&
+			    now - due <= PACE_LATE_MS * NSEC_PER_MSEC)
+				st_pace_slip++;
 			if (!n && now - due > PACE_LATE_MS * NSEC_PER_MSEC) {
 				u64 late = now - due + PACE_GROW_MS * NSEC_PER_MSEC;
 
@@ -6331,7 +6338,7 @@ struct stats {
 	u64 ioctl, ioctl_known, cw[2];
 	u64 moved, back, carried, stc, restarts, fcc_taken;
 	u64 tap_ovf, tap_cc, tap_again;
-	u64 pace_late, pace_rebase, pace_drop, pace_shift;
+	u64 pace_late, pace_rebase, pace_drop, pace_shift, pace_slip;
 };
 
 static void stats_take(struct stats *s)
@@ -6363,6 +6370,7 @@ static void stats_take(struct stats *s)
 	s->pace_rebase = st_pace_rebase;
 	s->pace_drop = st_pace_drop;
 	s->pace_shift = st_pace_shift;
+	s->pace_slip = st_pace_slip;
 }
 
 static struct stats zap_base;
@@ -6450,8 +6458,10 @@ static void show_since_load(struct seq_file *m)
 	seq_putc(m, '\n');
 	if (st_pace_late || st_pace_rebase || st_pace_drop || tap_blocky) {
 		label(m, "pace");
-		seq_printf(m, "%llu late, moved back %llu ms, %llu rebased, %llu dropped\n",
-			   st_pace_late, st_pace_shift, st_pace_rebase, st_pace_drop);
+		seq_printf(m, "%llu late, moved back %llu ms, %llu rebased, %llu dropped,\n"
+			   CONT "%llu a little late (%d-%d ms)\n",
+			   st_pace_late, st_pace_shift, st_pace_rebase, st_pace_drop,
+			   st_pace_slip, PACE_SLIP_MS, PACE_LATE_MS);
 	}
 	label(m, "decoders");
 	seq_printf(m, "%llu filters moved, %llu back, %llu passed, started again ",
@@ -6547,6 +6557,7 @@ static void show_service(struct seq_file *m, int npaths)
 	d.pace_rebase = now.pace_rebase - zap_base.pace_rebase;
 	d.pace_drop = now.pace_drop - zap_base.pace_drop;
 	d.pace_shift = now.pace_shift - zap_base.pace_shift;
+	d.pace_slip = now.pace_slip - zap_base.pace_slip;
 
 	seq_puts(m, "\nthis service: ");
 	for (i = 0, first = true; i < MAX_PATHS; i++)
@@ -6626,9 +6637,10 @@ static void show_service(struct seq_file *m, int npaths)
 			seq_puts(m, "off (pace=0)\n");
 		else
 			seq_printf(m, "on: lead %d ms, first block %d ms, %llu late, moved back %llu ms,\n"
-				   CONT "%llu rebased, %llu dropped\n",
+				   CONT "%llu rebased, %llu dropped, %llu a little late (%d-%d ms)\n",
 				   READ_ONCE(pace_lead_ms), st_pace_span, d.pace_late,
-				   d.pace_shift, d.pace_rebase, d.pace_drop);
+				   d.pace_shift, d.pace_rebase, d.pace_drop,
+				   d.pace_slip, PACE_SLIP_MS, PACE_LATE_MS);
 	}
 	label(m, "io");
 	seq_printf(m, "%llu reads (%llu MB), %llu writes, %llu write errors\n",
