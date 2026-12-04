@@ -47,7 +47,7 @@ else ifneq ($(CONFIG_BRCMSTB)$(CONFIG_ARCH_BRCMSTB)$(CONFIG_BMIPS_GENERIC),)
 endif
 
 # per-box exceptions, by box or by machine: rebind-<box> := N, relink-<box> := N, pace-<box> := 0|1,
-# shadow-<box> := last, tap-rec-<box> := 1
+# shadow-<box> := last, tap-rec-<box> := 1, tap-kb-<box> := N
 # Xtrend et9x00: its decoder runs dry on the pace and repeats frames; et5x00
 # and et6x00 run drivers of the same Xtrend release on the same kernel
 pace-et5x00 := 0
@@ -69,6 +69,25 @@ shadow-osminiplus := last
 # u57 (protek4kx2 and the other boxes made from that machine): the usual tap
 # is taken and stays silent, a recording's gets the stream
 tap-rec-u57 := 1
+# Vu+: the driver waits until its record buffer holds 376 KB and hands over no
+# more than the tap has room for, the rest at the next round. 376 KB span about
+# a second at a low bitrate, longer than the pace keeps ahead; a 256 KB tap
+# shortens the blocks. The other drivers hand over all they hold at once and
+# throw a block away that the tap has no room for, they keep the 2048 KB.
+# vuduo4klite runs the Gigablue driver.
+tap-kb-vu7376 := 256
+tap-kb-vu7376duo := 256
+tap-kb-vuuno4k := 256
+tap-kb-vuuno4kse := 256
+tap-kb-vuzero4k := 256
+tap-kb-vuduo2 := 256
+tap-kb-vusolo2 := 256
+tap-kb-vusolose := 256
+tap-kb-vuzero := 256
+tap-kb-vuduo := 256
+tap-kb-vusolo := 256
+tap-kb-vuuno := 256
+tap-kb-vuultimo := 256
 
 per-box = $(or $($(1)-$(DMXCSA_BOX)),$($(1)-$(DMXCSA_MACHINE)))
 DMXCSA_REBIND ?= $(or $(call per-box,rebind),$(family-rebind))
@@ -82,6 +101,10 @@ endif
 DMXCSA_PACE ?= $(call per-box,pace)
 ifneq ($(DMXCSA_PACE),)
   ccflags-y += -DDMXCSA_PACE=$(DMXCSA_PACE)
+endif
+DMXCSA_TAP_KB ?= $(call per-box,tap-kb)
+ifneq ($(DMXCSA_TAP_KB),)
+  ccflags-y += -DDMXCSA_TAP_KB=$(DMXCSA_TAP_KB)
 endif
 ifeq ($(call per-box,tap-rec),1)
   ccflags-y += -DDMXCSA_TAP_RECORDING

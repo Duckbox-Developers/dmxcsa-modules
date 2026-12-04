@@ -145,7 +145,7 @@ static int ksym_init(void)
 #endif
 
 #define BUFSZ		(TS_LEN * 348)
-#define TAP_BUFFER	(2 * 1024 * 1024)
+#define TAP_BUFFER	((size_t)clamp(READ_ONCE(tap_kb), 64, 8192) * 1024)
 #define TAP_RECORDING	(1024 * 1024)	/* what a recording asks for */
 #define MAX_CA		24
 #define MAX_NODES	32
@@ -308,6 +308,17 @@ MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken ba
 static int pace_on = DMXCSA_PACE;
 module_param_named(pace, pace_on, int, 0644);
 MODULE_PARM_DESC(pace, "1 = pace the decoder's stream by its pcr behind a tap that hands over in blocks, 0 = never; from the next channel change");
+
+/* The tap's buffer. Most drivers hand the tap over whatever their own buffer
+ * holds and need room for it; the Vu+ driver fills its buffer up to 376 KB and
+ * hands over no more than the tap has room for, so a smaller one gives it
+ * shorter blocks, see DMXCSA_TAP_KB in the Makefile. */
+#ifndef DMXCSA_TAP_KB
+#define DMXCSA_TAP_KB	2048
+#endif
+static int tap_kb = DMXCSA_TAP_KB;
+module_param(tap_kb, int, 0644);
+MODULE_PARM_DESC(tap_kb, "the tap's buffer in KB (64-8192); from the next channel change");
 
 #ifndef DMXCSA_REBIND
 #define DMXCSA_REBIND	0
@@ -6901,7 +6912,8 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, "%d ms", delay);
 	else
 		seq_puts(m, "off");
-	seq_printf(m, ", rebind %d, relink %d, pace %d", rebind, relink, pace_on);
+	seq_printf(m, ", rebind %d, relink %d, pace %d, tap %d KB", rebind, relink, pace_on,
+		   clamp(READ_ONCE(tap_kb), 64, 8192));
 	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
 
 	show_since_load(m);
