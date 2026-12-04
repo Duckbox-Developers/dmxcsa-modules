@@ -6595,6 +6595,29 @@ static struct slot *slot_main(void)
 	return best;
 }
 
+/* the pace of the service playing: the lead its decoder's stream runs with,
+ * and the one learned for the next; under the lock */
+static void show_pace(struct seq_file *m, const struct stats *d)
+{
+	int i, lead = -1;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		if (paths[i].node >= 0 && paths[i].live && paths[i].live->pace.based) {
+			lead = READ_ONCE(paths[i].live->pace.lead_ms);
+			break;
+		}
+	seq_puts(m, "on: lead ");
+	if (lead >= 0)
+		seq_printf(m, "%d ms", lead);
+	else
+		seq_puts(m, "not set yet");
+	seq_printf(m, " (learned %d ms), first block %d ms,\n"
+		   CONT "%llu late, moved back %llu ms, %llu rebased, %llu dropped,\n"
+		   CONT "%llu a little late (%d-%d ms)\n",
+		   READ_ONCE(pace_lead_ms), st_pace_span, d->pace_late, d->pace_shift,
+		   d->pace_rebase, d->pace_drop, d->pace_slip, PACE_SLIP_MS, PACE_LATE_MS);
+}
+
 /* under the lock */
 static void show_service(struct seq_file *m, int npaths)
 {
@@ -6707,11 +6730,7 @@ static void show_service(struct seq_file *m, int npaths)
 		if (!pace_on)
 			seq_puts(m, "off (pace=0)\n");
 		else
-			seq_printf(m, "on: lead %d ms, first block %d ms, %llu late, moved back %llu ms,\n"
-				   CONT "%llu rebased, %llu dropped, %llu a little late (%d-%d ms)\n",
-				   READ_ONCE(pace_lead_ms), st_pace_span, d.pace_late,
-				   d.pace_shift, d.pace_rebase, d.pace_drop,
-				   d.pace_slip, PACE_SLIP_MS, PACE_LATE_MS);
+			show_pace(m, &d);
 	}
 	label(m, "io");
 	seq_printf(m, "%llu reads (%llu MB), %llu writes, %llu write errors\n",
