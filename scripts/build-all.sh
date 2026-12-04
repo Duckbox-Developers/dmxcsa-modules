@@ -4,7 +4,7 @@
 # results.tsv lists per box whether the build worked and what the module carries.
 # Starting it again resumes: boxes already OK in results.tsv are skipped.
 #
-#   BUILDENV=/path/to/buildenv [OUT=~/dmxcsa-ko-all] scripts/build-all.sh
+#   BUILDENV=/path/to/buildenv [OUT=~/dmxcsa-ko-all] [FIRST="box ..."] scripts/build-all.sh
 #
 # Meant to run detached, it takes hours:
 #   setsid nohup scripts/build-all.sh > build-all.out 2>&1 < /dev/null &
@@ -104,6 +104,21 @@ build() {
 	fi
 	return 0
 }
+
+# boxes wanted first, e.g. the ones at hand for testing; box@kernel-version for a
+# second kernel: FIRST="vuuno4k dm520 dreamone@4.9.113"
+for f in $FIRST; do
+	m=${f%@*} kver=
+	[ "$f" = "$m" ] || kver=${f#*@}
+	if [ -n "$kver" ]; then
+		e=$(echo "$EXTRA_KERNELS" | awk -v m="$m" -v k="$kver" '$1 == m && $4 == k')
+	else
+		e=$(awk -v m="$m" '$1 == m' "$O/boxes.txt")
+	fi
+	[ -n "$e" ] || { echo "FIRST: $f unknown" >> "$O/progress.log"; continue; }
+	pos="[first]"
+	build $e < /dev/null || exit 1
+done
 
 n=0
 total=$(wc -l < "$O/boxes.txt")
