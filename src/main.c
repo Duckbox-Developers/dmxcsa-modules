@@ -851,6 +851,8 @@ struct dpath {
 	bool tap_probed;	/* silent, and looked into */
 	unsigned long tap_jif;	/* when it was set up */
 	u64 read_ns;		/* the last read of the tap ended, 0 = none yet */
+	u8 carry[TS_LEN];	/* the start of a packet the last read broke off */
+	size_t carry_n;
 	size_t waiting;		/* read back to back since it last ran empty */
 	bool feed_held;		/* the owner stopped its decoder filters, see feed() */
 	bool noclock;		/* its pcr held back on the shadow, see shadow_on() */
@@ -2098,6 +2100,7 @@ static struct decf *dec_find(const struct file *f)
 #define TAP_WATCH_MS	3000	/* watched this long after the path came up */
 static bool tap_blocky;		/* the driver's way, seen on any tap */
 static u64 st_tap_ovf, st_tap_cc, st_tap_again, st_tap_silent;
+static u64 st_tap_split;	/* packets a read broke off, joined with the next */
 static int st_tap_gap = -1;	/* the longest gap in the last path's first seconds */
 /* since the service started: the longest time a tap went unread between two
  * reads, the longest a read took, and the most it held when it was read -
@@ -2207,6 +2210,7 @@ static struct file *tap_open(struct dpath *dp)
 			dp->tap_size = TAP_RECORDING;
 		dmx_call(f, DMX_SET_BUFFER_SIZE, (void *)(unsigned long)dp->tap_size);
 		dp->read_ns = 0;
+		dp->carry_n = 0;
 		dp->waiting = 0;
 	}
 	return f;
@@ -2311,6 +2315,7 @@ static void tap_sync(struct dpath *dp)
 	memcpy(dp->tap_pid, want, sizeof(dp->tap_pid));
 	dp->tap_n = n;
 	tap_cc_reset(dp);
+	dp->carry_n = 0;
 	dp->tap_jif = jiffies;
 	WRITE_ONCE(dp->tap_heard, false);
 	dp->tap_probed = false;
@@ -4196,11 +4201,14 @@ static ssize_t tap_read(struct dpath *dp, struct pbpath *live, char *buf)
 {
 	u64 start = now_ns(), end;
 	unsigned int away = 0, took;
+	size_t have = dp->carry_n, rest;
 	ssize_t n;
 
 	if (dp->read_ns)
 		away = (unsigned int)div_u64(start - dp->read_ns, NSEC_PER_MSEC);
-	n = kread(dp->tap, buf, BUFSZ);
+	/* the packet the last read broke off goes first, the read completes it */
+	memcpy(buf, dp->carry, have);
+	n = kread(dp->tap, buf + have, BUFSZ - have);
 	end = now_ns();
 	cost_ns[COST_READ] += end - start;
 	took = (unsigned int)div_u64(end - start, NSEC_PER_MSEC);
@@ -4219,7 +4227,7 @@ static ssize_t tap_read(struct dpath *dp, struct pbpath *live, char *buf)
 	 * ran empty */
 	if (n > 0)
 		dp->waiting += n;
-	if (n < BUFSZ) {
+	if (n < (ssize_t)(BUFSZ - have)) {
 		if (dp->waiting > st_read_waiting)
 			WRITE_ONCE(st_read_waiting, dp->waiting);
 		dp->waiting = 0;
@@ -4228,12 +4236,26 @@ static ssize_t tap_read(struct dpath *dp, struct pbpath *live, char *buf)
 	if (n == -EOVERFLOW) {
 		st_tap_ovf++;
 		drop_note(dp->node, DROP_TAP_OVF, 1, 0, 0, 0);
+		/* the driver threw its buffer away, the piece kept has no rest */
+		dp->carry_n = 0;
 	}
 	if (n <= 0)
 		return n;
 	WRITE_ONCE(dp->tap_heard, true);
 	st_reads++;
 	st_bytes += n;
+	/* the driver does not hand the tap over in whole packets: a read can
+	 * end inside one; that piece waits for the next read, so the packets
+	 * stay in step */
+	n += have;
+	rest = n % TS_LEN;
+	if (rest)
+		st_tap_split++;
+	memcpy(dp->carry, buf + n - rest, rest);
+	dp->carry_n = rest;
+	n -= rest;
+	if (!n)
+		return 0;
 	tap_check(dp, (u8 *)buf, n);
 	if (live && live->watch.on)
 		tap_watch(live);
@@ -6343,7 +6365,7 @@ struct stats {
 	u64 scrambled, descrambled, nokey, probes, pes_ok, pes_bad;
 	u64 ioctl, ioctl_known, cw[2];
 	u64 moved, back, carried, stc, restarts, fcc_taken;
-	u64 tap_ovf, tap_cc, tap_again;
+	u64 tap_ovf, tap_cc, tap_again, tap_split;
 	u64 pace_late, pace_rebase, pace_drop, pace_shift, pace_slip;
 };
 
@@ -6372,6 +6394,7 @@ static void stats_take(struct stats *s)
 	s->tap_ovf = st_tap_ovf;
 	s->tap_cc = st_tap_cc;
 	s->tap_again = st_tap_again;
+	s->tap_split = st_tap_split;
 	s->pace_late = st_pace_late;
 	s->pace_rebase = st_pace_rebase;
 	s->pace_drop = st_pace_drop;
@@ -6462,8 +6485,8 @@ static void show_since_load(struct seq_file *m)
 	seq_printf(m, "%llu seen, %llu used, last on ca%d\n", st_ioctl, st_ioctl_known,
 		   last_ca_id);
 	label(m, "tap");
-	seq_printf(m, "%llu overflows, %llu continuity gaps, set up again %llu times",
-		   st_tap_ovf, st_tap_cc, st_tap_again);
+	seq_printf(m, "%llu overflows, %llu continuity gaps, %llu split packets joined,\n" CONT
+		   "set up again %llu times", st_tap_ovf, st_tap_cc, st_tap_split, st_tap_again);
 	if (st_tap_silent)
 		seq_printf(m, ", %llu silent ones set up as a recording", st_tap_silent);
 	seq_putc(m, '\n');
@@ -6564,6 +6587,7 @@ static void show_service(struct seq_file *m, int npaths)
 	d.tap_ovf = now.tap_ovf - zap_base.tap_ovf;
 	d.tap_cc = now.tap_cc - zap_base.tap_cc;
 	d.tap_again = now.tap_again - zap_base.tap_again;
+	d.tap_split = now.tap_split - zap_base.tap_split;
 	d.pace_late = now.pace_late - zap_base.pace_late;
 	d.pace_rebase = now.pace_rebase - zap_base.pace_rebase;
 	d.pace_drop = now.pace_drop - zap_base.pace_drop;
@@ -6636,8 +6660,9 @@ static void show_service(struct seq_file *m, int npaths)
 	seq_puts(m, tap_blocky ? "in blocks" : "evenly");
 	if (st_tap_gap >= 0)
 		seq_printf(m, ", gaps up to %d ms at start", st_tap_gap);
-	seq_printf(m, ", %llu overflows,\n" CONT "%llu continuity gaps, set up again %llu times, pieces %zu KB\n",
-		   d.tap_ovf, d.tap_cc, d.tap_again, piece >> 10);
+	seq_printf(m, ", %llu overflows,\n" CONT "%llu continuity gaps, %llu split packets joined,\n"
+		   CONT "set up again %llu times, pieces %zu KB\n",
+		   d.tap_ovf, d.tap_cc, d.tap_split, d.tap_again, piece >> 10);
 	seq_printf(m, CONT "unread at most %u ms, a read took at most %u ms,\n"
 		   CONT "up to %zu KB waiting\n",
 		   READ_ONCE(st_read_pause_ms), READ_ONCE(st_read_slow_ms),
