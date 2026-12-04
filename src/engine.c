@@ -22,6 +22,8 @@
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/sched.h>
+#include <linux/jhash.h>
+#include <linux/vmalloc.h>
 
 #include "dmxcsa.h"
 
@@ -72,10 +74,114 @@ struct engine {
 	struct dvbcsa_bs_key_s *scratch;	/* for trying a key on one packet */
 	struct dvbcsa_bs_batch_s batch[2][BATCH_MAX + 1];
 	u8 *hdr[2][BATCH_MAX];
+	u32 memo_ref[2][BATCH_MAX];	/* where its result goes, 0 = nowhere */
 	int cnt[2];
 };
 
 static const u8 zero_cw[8];
+
+/*
+ * Two paths that descramble the same packets with the same word - the
+ * picture and a recording, timeshift or stream of the same service - compute
+ * each packet once: the first descrambles it and keeps the result, the other
+ * takes it. Packet and word decide the result, so each gets the very bytes it
+ * would have computed itself; one that comes too late for it, or alone, just
+ * computes. Only while two engines run on one slot.
+ */
+#define MEMO_N		4096		/* packets kept, the oldest give way */
+#define MEMO_SETS	(MEMO_N / 2)
+#define MEMO_WAYS	4
+
+struct memo {
+	u32 seq;			/* when it was kept, 0 = never */
+	u32 hash;
+	bool ready;			/* not until its batch is descrambled */
+	u8 len, mode;
+	u8 cw[8];
+	u8 in[184], out[184];
+};
+
+static struct memo *memo;		/* allocated the first time two paths share */
+static u32 memo_set[MEMO_SETS][MEMO_WAYS];	/* seqs, 0 = none */
+static u32 memo_seq;
+static int memo_users[MAX_SLOTS];	/* engines on each slot */
+u64 st_memo_hit, st_memo_miss;
+
+static bool memo_on(const struct engine *e)
+{
+	return memo && memo_users[e->slot] > 1;
+}
+
+static u32 memo_hash(const u8 *in, int len, const struct parity_state *st)
+{
+	return jhash(st->cw, 8, jhash(in, min(len, 32), len | st->mode << 8));
+}
+
+static struct memo *memo_at(u32 seq)
+{
+	struct memo *m = &memo[seq % MEMO_N];
+
+	return seq && m->seq == seq ? m : NULL;
+}
+
+/* the result another path computed for this payload with this word */
+static bool memo_take(const struct parity_state *st, u8 *data, int len)
+{
+	u32 h = memo_hash(data, len, st);
+	const u32 *set = memo_set[h % MEMO_SETS];
+	int w;
+
+	for (w = 0; w < MEMO_WAYS; w++) {
+		const struct memo *m = memo_at(set[w]);
+
+		if (m && m->ready && m->hash == h && m->len == len && m->mode == st->mode &&
+		    !memcmp(m->cw, st->cw, 8) && !memcmp(m->in, data, len)) {
+			memcpy(data, m->out, len);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* a payload about to be descrambled, kept until its batch is done */
+static u32 memo_keep(const struct parity_state *st, const u8 *data, int len)
+{
+	u32 h = memo_hash(data, len, st), seq, age = 0;
+	u32 *set = memo_set[h % MEMO_SETS];
+	struct memo *m;
+	int w, pick = 0;
+
+	seq = ++memo_seq;
+	if (!seq)
+		seq = ++memo_seq;
+	/* a free way, one whose packet has given way, else the oldest */
+	for (w = 0; w < MEMO_WAYS; w++) {
+		if (!memo_at(set[w])) {
+			pick = w;
+			break;
+		}
+		if (seq - set[w] > age) {
+			age = seq - set[w];
+			pick = w;
+		}
+	}
+	m = &memo[seq % MEMO_N];
+	m->seq = seq;
+	m->hash = h;
+	m->ready = false;
+	m->len = len;
+	m->mode = st->mode;
+	memcpy(m->cw, st->cw, 8);
+	memcpy(m->in, data, len);
+	set[pick] = seq;
+	return seq;
+}
+
+void engine_exit(void)
+{
+	vfree(memo);
+	memo = NULL;
+}
 
 static void parity_reset(struct parity_state *st)
 {
@@ -113,6 +219,9 @@ struct engine *engine_new(int slot)
 	if (!e)
 		return NULL;
 	e->slot = slot;
+	/* a second path on the slot: from now on they share */
+	if (++memo_users[slot] > 1 && !memo)
+		memo = vzalloc(sizeof(*memo) * MEMO_N);
 	e->scratch = dvbcsa_bs_key_alloc();
 	for (p = 0; p < 2; p++) {
 		e->ps[p].key = dvbcsa_bs_key_alloc();
@@ -135,6 +244,7 @@ void engine_free(struct engine *e)
 
 	if (!e)
 		return;
+	memo_users[e->slot]--;
 	for (p = 0; p < 2; p++) {
 		if (e->ps[p].key)
 			dvbcsa_bs_key_free(e->ps[p].key);
@@ -377,6 +487,24 @@ static bool probe_key(const struct dvbcsa_bs_key_s *key, const u8 *pkt, int off)
 	return scratch[0] == 0x00 && scratch[1] == 0x00 && scratch[2] == 0x01;
 }
 
+/* a unit start must now carry a pes start code - the running proof that word
+ * and table are right */
+static void pes_judge(const struct slot *s, int p, const u8 *hdr, const u8 *q)
+{
+	if (!(hdr[1] & 0x40))
+		return;
+	if (q[0] == 0 && q[1] == 0 && q[2] == 1) {
+		st_pes_ok++;
+	} else {
+		st_pes_bad++;
+		if (debug)
+			pr_info("dmxcsa: bad pes start: pid %04x %s, word %u ms old, bytes %02x %02x %02x %02x\n",
+				ts_pid(hdr), p ? "odd" : "even",
+				jiffies_to_msecs(jiffies - s->cw_jif[p]),
+				q[0], q[1], q[2], q[3]);
+	}
+}
+
 /* decrypt what has gathered for one parity, with the register in force */
 static void flush(struct engine *e, struct slot *s, int p)
 {
@@ -396,23 +524,14 @@ static void flush(struct engine *e, struct slot *s, int p)
 	s->pkts_done += n;
 	st_descrambled += n;
 
-	/* a unit start must now carry a pes start code - the running proof
-	 * that word and table are right */
 	for (i = 0; i < n; i++) {
-		const u8 *q = e->batch[p][i].data;
+		struct memo *m = memo ? memo_at(e->memo_ref[p][i]) : NULL;
 
-		if (!(e->hdr[p][i][1] & 0x40))
-			continue;
-		if (q[0] == 0 && q[1] == 0 && q[2] == 1) {
-			st_pes_ok++;
-		} else {
-			st_pes_bad++;
-			if (debug)
-				pr_info("dmxcsa: bad pes start: pid %04x %s, word %u ms old, bytes %02x %02x %02x %02x\n",
-					ts_pid(e->hdr[p][i]), p ? "odd" : "even",
-					jiffies_to_msecs(jiffies - s->cw_jif[p]),
-					q[0], q[1], q[2], q[3]);
+		if (m) {
+			memcpy(m->out, e->batch[p][i].data, m->len);
+			m->ready = true;
 		}
+		pes_judge(s, p, e->hdr[p][i], e->batch[p][i].data);
 	}
 }
 
@@ -648,6 +767,19 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 			discard_payload(pkt);
 		} else {
 			clear_tsc(pkt);
+			if (memo_on(e) && memo_take(st, pkt + off, TS_LEN - off)) {
+				st_memo_hit++;
+				s->pkts_done++;
+				st_descrambled++;
+				pes_judge(s, parity, pkt, pkt + off);
+				continue;
+			}
+			e->memo_ref[parity][e->cnt[parity]] = 0;
+			if (memo_on(e)) {
+				st_memo_miss++;
+				e->memo_ref[parity][e->cnt[parity]] =
+					memo_keep(st, pkt + off, TS_LEN - off);
+			}
 			e->hdr[parity][e->cnt[parity]] = pkt;
 			e->batch[parity][e->cnt[parity]].data = pkt + off;
 			e->batch[parity][e->cnt[parity]].len = TS_LEN - off;

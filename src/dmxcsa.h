@@ -83,6 +83,9 @@ extern struct dvbcsa_bs_pkt_buf *pbuf;	/* under the lock */
 
 extern u64 st_scrambled, st_descrambled, st_nokey, st_probes;
 extern u64 st_pes_ok, st_pes_bad;
+/* packets a path took from another that had descrambled them, and those it
+ * descrambled itself while two shared */
+extern u64 st_memo_hit, st_memo_miss;
 /* where the time went since load, in ns: reading the tap, checking what came
  * and putting it on the line, taking it off, going through the packets, the
  * descrambling itself, the time stamps, the decoder's writes */
@@ -157,6 +160,8 @@ struct engine;
 
 struct engine *engine_new(int slot);
 void engine_free(struct engine *e);
+/* at unload, once no engine is left */
+void engine_exit(void);
 /* keep_unopened: towards a decoder a period nothing opens stays marked as it
  * came, so the decoder skips it; a file wants the hole blanked. */
 void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopened);

@@ -6448,6 +6448,11 @@ static void show_since_load(struct seq_file *m)
 		   st_scrambled, st_descrambled, st_nokey);
 	label(m, "pes starts");
 	seq_printf(m, "%llu ok, %llu bad\n", st_pes_ok, st_pes_bad);
+	if (st_memo_hit || st_memo_miss) {
+		label(m, "two paths");
+		seq_printf(m, "%llu packets descrambled first, %llu taken from the other\n",
+			   st_memo_miss, st_memo_hit);
+	}
 	label(m, "words");
 	seq_printf(m, "even %llu, odd %llu", st_cw[0], st_cw[1]);
 	if (st_cw_halves >= 8)
@@ -7281,6 +7286,7 @@ static void __exit dmxcsa_exit(void)
 		kfree(paths[i].buf);
 		kfree(paths[i].rdbuf);
 	}
+	engine_exit();
 	vfree(rbuf);
 	vfree(cbuf);
 #ifndef HAVE_SET_FS
