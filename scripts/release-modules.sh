@@ -65,7 +65,7 @@ fi
 
 # gh uploads from here, so the modules pass through a folder that is removed again
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'cd /; rm -rf "$work"' EXIT
 $BUILD_SSH "cd '$BUILDENV' && tar -c --transform='s|.*/||' $glob" | tar -x -C "$work"
 for k in "$work"/*.ko; do
 	listed "$(basename "$k")" || { rm -f "$k"; continue; }
@@ -88,7 +88,10 @@ if [ $add = 1 ]; then
 			fi
 		fi
 	done
-	set -- "$work"/*.ko
+	# bare names from inside the folder: 400 full paths go beyond what a
+	# Windows command line takes
+	cd "$work"
+	set -- *.ko
 	[ -e "$1" ] || { echo "nothing to add"; exit 0; }
 	echo "uploading $# modules:"; ls "$work" | sed 's/^/  /'
 	if [ $overwrite = 1 ]; then
@@ -108,5 +111,6 @@ if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
 fi
 flags=(--title "$tag" --notes "$notes")
 [ $publish = 1 ] || flags+=(--draft)
-gh release create "$tag" -R "$REPO" "${flags[@]}" "$work"/*.ko
+cd "$work"
+gh release create "$tag" -R "$REPO" "${flags[@]}" *.ko
 [ $publish = 1 ] || echo "draft created; publish it with: gh release edit $tag -R $REPO --draft=false"
