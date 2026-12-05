@@ -143,7 +143,11 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   goes from the tuner to the decoder without any demux filter. For a csa-alt
   service the module does not pass the hand-over on and starts the picture
   through a filter on the service's node instead; free and plain csa services
-  keep the fast change.
+  keep the fast change. Starting it freezes the picture first, which on a Vu+
+  waits about 1.7 s whatever comes and cannot be broken off. That goes through
+  a file of the module's own, opened for reading next to userspace's: through
+  userspace's file the decoder stayed open all that time, and a channel
+  change in between left userspace unable to open it for the next service.
 - **Some drivers refuse O_NONBLOCK when the dvr is opened** (EINVAL);
   userspace opens it without. There it is set after the open, as fcntl()
   does, so the worker still never waits inside the decoder.

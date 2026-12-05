@@ -6102,27 +6102,54 @@ static struct file *fcc_take(struct fccdev *c, bool driving)
 }
 
 /*
- * Start the picture as userspace does. Freezing it first waits until the
- * decoder has a picture - before the first word that can be a second or
- * two - so it goes without the lock, and the rest only if the entry is
- * still in this taking-over. Called and returns with fcc_mtx held.
+ * Start the picture as userspace does. Freezing it first waits - on a Vu+
+ * about 1.7 s, whatever comes - so it goes without the lock, and the rest
+ * only if the entry is still in this taking-over. The freeze goes through a
+ * file of our own, opened for reading next to userspace's: through that one
+ * the decoder stayed open all the while, and a channel change in between
+ * left userspace unable to open it again for the next service - no picture.
+ * Called and returns with fcc_mtx held.
  */
 static void fcc_play(struct fccdev *c, struct file *vf)
 {
+	struct avdev *a = av_of(vf);
+	struct file *rf = a ? open_dev("video", a->id, O_RDONLY) : NULL;
 	u32 gen = c->gen;
+	long ret;
 
+	if (rf) {
+		fput(vf);
+		vf = NULL;
+	}
 	mutex_unlock(&fcc_mtx);
-	av_ioctl_hook(vf, VIDEO_FREEZE, 0);
+	if (rf) {
+		down_read(&av_sem);
+		ret = a->orig(rf, VIDEO_FREEZE, 0);
+		up_read(&av_sem);
+		if (debug > 1)
+			pr_info("dmxcsa: video%d %p (ours) ioctl %02x -> %ld\n", a->id, rf,
+				_IOC_NR(VIDEO_FREEZE), ret);
+	} else {
+		av_ioctl_hook(vf, VIDEO_FREEZE, 0);
+	}
 	mutex_lock(&fcc_mtx);
 	if (c->taken && c->gen == gen) {
-		av_ioctl_hook(vf, VIDEO_PLAY, 0);
-		av_ioctl_hook(vf, VIDEO_SLOWMOTION, 0);
-		av_ioctl_hook(vf, VIDEO_FAST_FORWARD, 0);
-		av_ioctl_hook(vf, VIDEO_CONTINUE, 0);
-		st_fcc_taken++;
-		say("demux%d: picture pid %04x taken off the fast channel change", c->node, c->vpid);
+		if (!vf)
+			vf = video_user_get();
+		if (vf) {
+			av_ioctl_hook(vf, VIDEO_PLAY, 0);
+			av_ioctl_hook(vf, VIDEO_SLOWMOTION, 0);
+			av_ioctl_hook(vf, VIDEO_FAST_FORWARD, 0);
+			av_ioctl_hook(vf, VIDEO_CONTINUE, 0);
+			st_fcc_taken++;
+			say("demux%d: picture pid %04x taken off the fast channel change",
+			    c->node, c->vpid);
+		}
 	}
-	fput(vf);
+	if (vf)
+		fput(vf);
+	if (rf)
+		fput(rf);
 }
 
 /*
