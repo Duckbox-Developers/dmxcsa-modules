@@ -1,5 +1,40 @@
 # Changelog
 
+## 2.0-preview4
+
+- Vu+ and Gigablue receivers: far fewer short hiccups of picture and sound -
+  at the start after switching channels, on channels with a high bitrate and
+  when the bitrate drops. The module no longer loses step when the driver ends
+  a read inside a packet, paces the blocks the driver hands over by the
+  channel's bitrate, sends out between the pieces of a block and checks every
+  block as it comes; on Vu+ it gives the driver a 256 KB buffer for shorter
+  blocks.
+- Switching channels: on Vu+ with Fast Channel Change a quick switch no longer
+  leaves the next channel without picture, a new channel no longer takes over
+  the playback delay of the one before, and after a short outage of the source
+  the same channel keeps its delay, so a late control word no longer stops
+  picture and sound again.
+- Recordings, timeshift and streams of the channel being watched are no longer
+  descrambled a second time and cost hardly any extra CPU load. Bitrate and
+  audio channel detection get the clear stream under the channel's own pids,
+  and `/sys/module/dmxcsa/shadows` names the node each decoder runs on.
+- Slow receivers (MIPS): faster descrambling, and the stream is read in a
+  thread of its own, so the driver no longer loses data while the module
+  descrambles. The playback delay line grows in blocks instead of copying
+  itself, and a short backlog is worked off instead of dropped.
+- More receivers: Edision, osmini/osminiplus, protek4kx2 and u57 play CSA-ALT
+  channels; Xtrend et9x00/et5x00/et6x00 and older Dreamboxes such as the
+  dm800se v2 play without judder. The recipe passes the box name, so settings
+  for a single box apply.
+- New switches under `/sys/module/dmxcsa/parameters/`: `pace` and `tap_kb`
+  for the playback of drivers that hand over in blocks, `tap_recording` for
+  drivers that feed only a tap set up like a recording's, and `shadow` can be
+  changed while running (also `last`).
+- Diagnostics: `/proc/dmxcsa` is laid out in sections and shows the build, the
+  CPU share and where the time goes, the playback lead and the blocks the
+  driver hands over; `/sys/module/dmxcsa/drops`, `latecw` and `badcw` keep the
+  last dropouts and late or wrong control words.
+
 ## 2.0-preview3
 
 - Much lower CPU load: CSA-ALT now takes a fraction of a core, on a HiSilicon
