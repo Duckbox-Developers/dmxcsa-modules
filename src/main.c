@@ -1734,14 +1734,19 @@ struct pace {
 	int pcrpid;			/* -1 = not known yet, any pcr is taken */
 	u64 base_pcr, base_ns, last_pcr;
 	u64 seg_next, seg_step;		/* the packets up to the next pcr */
-	int lead_ms;			/* how long after it came the first pcr was due */
-	bool late;			/* a block came later than due */
+	int lead_ms;			/* how long after it came the newest pcr in hand was due */
+	int start_ms;			/* the lead it started with */
+	u64 blk_ns;			/* when the last piece came, see pace_push() */
+	size_t blk_bytes;		/* what came of the block so far */
+	bool blk_seen;			/* its first pcr checked against the schedule */
 };
 
-/* the lead the decoder's stream needs behind this driver's tap, learned from
- * the blocks that came late; it shrinks again on a service with none late */
-#define PACE_LEAD_MAX	1000
-static int pace_lead_ms;
+/* what this driver hands the tap over at once, the same on every service: the
+ * middle of the last blocks */
+#define PACE_BLOCKS	8
+static u32 pace_block[PACE_BLOCKS];
+static unsigned int pace_blocks;
+#define PACE_LEAD_MAX	2000
 
 /*
  * A playback path is one way the service's packets leave us: the decoder fed
@@ -1821,8 +1826,6 @@ static void path_free(struct pbpath *p)
 		return;
 	for (i = 0; i < MAX_SLOTS; i++)
 		engine_free(p->eng[i]);
-	if (p->pace.based && !p->pace.late)
-		WRITE_ONCE(pace_lead_ms, READ_ONCE(pace_lead_ms) * 3 / 4);
 	vfree(p->pace.buf);
 	if (p->delayed)
 		line_free(&p->line);
@@ -2122,15 +2125,12 @@ static size_t st_read_waiting;
 #define READ_PAUSE_TELL_MS	300
 #define READ_SLOW_TELL_MS	100
 
-#define PACE_LATE_MS	70	/* a block later than this moves the schedule back */
-#define PACE_SLIP_MS	10	/* one later than this is counted all the same */
-#define PACE_GROW_MS	30	/* by its lateness and this */
+#define PACE_BLOCK_GAP_MS	50	/* a piece this long after the last starts a block */
+#define PACE_SLACK_MS	20	/* a block comes at least this long before it is due */
+#define PACE_START_MS	30	/* the lead starts this much and a quarter over a block */
 #define PACE_MAX	(TS_LEN * 32768)
-static u64 st_pace_late, st_pace_rebase, st_pace_drop;
-static u64 st_pace_slip;	/* blocks a little late: too many for the drops */
+static u64 st_pace_late, st_pace_close, st_pace_rebase, st_pace_drop;
 static u64 st_pace_shift;
-static int st_pace_span = -1;
-#define PACE_SPAN_MARGIN_MS	50	/* over what the first block spans */
 
 static void pace_init(struct pbpath *p)
 {
@@ -3898,15 +3898,21 @@ static void tap_watch(struct pbpath *live)
  * of the stream at once and then nothing; the small buffers of its sound
  * decoder run dry in between. So the stream goes on as the tuner hands it
  * over: each packet when its time has come by the pcr, the packets between two
- * pcrs evenly in between. The first pcr is due the learned lead after it came;
- * a block that comes later than due moves the schedule back by its lateness
- * plus PACE_GROW_MS, and the lead learns that.
+ * pcrs evenly in between.
  *
- * The lead never starts below what the first block spans of the stream: the
- * next block comes about that much later, and with less in hand the decoder ran
- * dry before it, with a short stop of picture and sound - after every zap, and
- * again whenever the learned lead had shrunk below it. The span is the
- * service's own: a slow service fills a block more slowly.
+ * The schedule hangs on the newest pcr in hand when it is set up, the last one
+ * the driver had: the lead is how long after it came it is due. What came with
+ * it is older and due before, what piled up while the path was set up at once.
+ * The next block comes about a block later, as long as the driver takes to
+ * fill one at the service's rate: the lead starts there, by the size learned
+ * from the blocks of any service before and the rate of what is in hand. A
+ * first block that came short, or piled up, changes neither.
+ *
+ * Each block is set against the schedule as it comes, by its first pcr: one
+ * due in less than PACE_SLACK_MS, late already or only close as the rate
+ * drops and a block spans more, moves the schedule back by what it lacks; a
+ * late one by a quarter of the lead more, as the next blocks of a dropping
+ * rate span more still. The lead only grows on a service.
  */
 static bool ts_pcr(const u8 *p, u64 *pcr)
 {
@@ -3916,39 +3922,134 @@ static bool ts_pcr(const u8 *p, u64 *pcr)
 	return true;
 }
 
-/* how much of the stream the packets in hand span by their pcrs, in ms */
-static int pace_span_ms(const struct pace *pc)
+/* when a pcr is due, by the schedule; also one before the one it hangs on */
+static s64 pace_due(const struct pace *pc, u64 pcr)
+{
+	s64 d = (s64)((pcr - pc->base_pcr) & TS_MASK);
+
+	if (d >= (1LL << 32))
+		d -= 1LL << 33;
+	return (s64)pc->base_ns + div_s64(d * 100000, 9);
+}
+
+/* the middle of the last blocks, 0 while too few came */
+static u32 pace_block_size(void)
+{
+	u32 b[PACE_BLOCKS], t;
+	unsigned int n = min_t(unsigned int, pace_blocks, PACE_BLOCKS), i, j;
+
+	if (n < 3)
+		return 0;
+	memcpy(b, pace_block, sizeof(b));
+	for (i = 1; i < n; i++)
+		for (j = i; j && b[j - 1] > b[j]; j--) {
+			t = b[j];
+			b[j] = b[j - 1];
+			b[j - 1] = t;
+		}
+	return b[n / 2];
+}
+
+/* the schedule set up at the pcr at from, on the newest one after it */
+static void pace_anchor(struct pace *pc, size_t from, u64 now)
 {
 	u64 first = 0, last = 0, pcr;
+	size_t n, n0 = 0, n1 = 0;
 	bool any = false;
-	size_t n;
 
-	for (n = 0; n + TS_LEN <= pc->len; n += TS_LEN) {
+	for (n = from; n + TS_LEN <= pc->len; n += TS_LEN) {
 		const u8 *p = pc->buf + (pc->head + n) % PACE_MAX;
 		int pid = ((p[1] & 0x1f) << 8) | p[2];
 
 		if ((pc->pcrpid >= 0 && pid != pc->pcrpid) || !ts_pcr(p, &pcr))
 			continue;
-		if (!any)
+		/* up to where the stream's clock jumps */
+		if (any && ((pcr - last) & TS_MASK) > 90 * 1000)
+			break;
+		if (!any) {
 			first = pcr;
+			n0 = n;
+		}
 		last = pcr;
+		n1 = n;
 		any = true;
 	}
-	if (!any)
-		return 0;
-	return min_t(u64, div_u64((last - first) & TS_MASK, 90), PACE_LEAD_MAX);
+	if (!pc->based) {
+		int span = (int)div_u64((last - first) & TS_MASK, 90), lead = span;
+		u32 block = pace_block_size();
+
+		/* how long a block takes at the rate in hand */
+		if (block && span >= 30 && n1 > n0)
+			lead = (int)div_u64((u64)block * span, n1 - n0);
+		lead += lead / 4 + PACE_START_MS;
+		pc->lead_ms = pc->start_ms = min(lead, PACE_LEAD_MAX);
+	}
+	pc->base_pcr = last;
+	pc->base_ns = now + (u64)pc->lead_ms * NSEC_PER_MSEC;
+	pc->based = true;
 }
 
-static size_t pace_push(struct pace *pc, const u8 *b, size_t m)
+/* a block, as it comes, set against the schedule */
+static void pace_check(struct pbpath *lv, u64 pcr, u64 now)
 {
+	struct pace *pc = &lv->pace;
+	s64 slack = pace_due(pc, pcr) - (s64)now;
+	int ms;
+
+	/* the stream's clock jumped back: pace_out() starts anew there */
+	if (slack >= (s64)PACE_SLACK_MS * NSEC_PER_MSEC ||
+	    slack < -(s64)PACE_LEAD_MAX * NSEC_PER_MSEC)
+		return;
+	ms = (int)div_s64((s64)PACE_SLACK_MS * NSEC_PER_MSEC - slack, NSEC_PER_MSEC);
+	/* a late one: the rate dropped, the next blocks span more still */
+	if (slack < 0)
+		ms += pc->lead_ms / 4;
+	ms = min(ms, max(PACE_LEAD_MAX - pc->lead_ms, 0));
+	pc->base_ns += (u64)ms * NSEC_PER_MSEC;
+	pc->lead_ms += ms;
+	st_pace_shift += ms;
+	if (slack < 0) {
+		st_pace_late++;
+		drop_note(lv->node, DROP_PACE_LATE, 1, 0, (int)div_s64(-slack, NSEC_PER_MSEC),
+			  pc->lead_ms);
+	} else {
+		st_pace_close++;
+	}
+}
+
+/* a piece of the stream for the pace; one more than PACE_BLOCK_GAP_MS after
+ * the last starts a block */
+static size_t pace_push(struct pbpath *lv, const u8 *b, size_t m, u64 now)
+{
+	struct pace *pc = &lv->pace;
 	size_t i;
 
+	if (!pc->blk_ns || now - pc->blk_ns > PACE_BLOCK_GAP_MS * NSEC_PER_MSEC) {
+		if (pc->blk_ns) {
+			pace_block[pace_blocks % PACE_BLOCKS] = pc->blk_bytes;
+			if (++pace_blocks >= 2 * PACE_BLOCKS)
+				pace_blocks -= PACE_BLOCKS;
+		}
+		pc->blk_bytes = 0;
+		pc->blk_seen = false;
+	}
+	pc->blk_ns = now;
+	pc->blk_bytes += m;
 	for (i = 0; i + TS_LEN <= m; i += TS_LEN) {
+		const u8 *p = b + i;
+		u64 pcr;
+
+		if (pc->based && !pc->blk_seen &&
+		    (pc->pcrpid < 0 || (((p[1] & 0x1f) << 8) | p[2]) == pc->pcrpid) &&
+		    ts_pcr(p, &pcr)) {
+			pc->blk_seen = true;
+			pace_check(lv, pcr, now);
+		}
 		if (pc->len + TS_LEN > PACE_MAX) {
 			st_pace_drop++;
 			return m - i;
 		}
-		memcpy(pc->buf + (pc->head + pc->len) % PACE_MAX, b + i, TS_LEN);
+		memcpy(pc->buf + (pc->head + pc->len) % PACE_MAX, p, TS_LEN);
 		pc->len += TS_LEN;
 	}
 	return 0;
@@ -3970,7 +4071,8 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 	while (n + TS_LEN <= pc->len && n < BUFSZ) {
 		const u8 *p = pc->buf + (pc->head + n) % PACE_MAX;
 		int pid = ((p[1] & 0x1f) << 8) | p[2];
-		u64 pcr, due;
+		u64 pcr;
+		s64 due;
 
 		if ((pc->pcrpid < 0 || pid == pc->pcrpid) && ts_pcr(p, &pcr)) {
 			s64 d = pc->based ? (s64)((pcr - pc->last_pcr) & TS_MASK) : 0;
@@ -3981,41 +4083,12 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 			if (!pc->based || d < 0 || d > 90 * 1000) {
 				if (pc->based)
 					st_pace_rebase++;
-				if (!pc->based) {
-					int span = pace_span_ms(pc);
-
-					st_pace_span = span;
-					pc->lead_ms = max(READ_ONCE(pace_lead_ms),
-							  min(span + PACE_SPAN_MARGIN_MS, PACE_LEAD_MAX));
-				}
-				pc->base_pcr = pcr;
-				pc->base_ns = now + (pc->based ? 0 :
-					(u64)pc->lead_ms * NSEC_PER_MSEC);
-				pc->based = true;
+				pace_anchor(pc, n, now);
 			}
 			pc->last_pcr = pcr;
-			due = pc->base_ns + div_u64(((pcr - pc->base_pcr) & TS_MASK) * 100000, 9);
-			if (due > now)
+			due = pace_due(pc, pcr);
+			if (due > (s64)now)
 				break;
-			/* later, but not by enough to move the schedule: the decoder
-			 * waited for it all the same */
-			if (!n && now - due >= PACE_SLIP_MS * NSEC_PER_MSEC &&
-			    now - due <= PACE_LATE_MS * NSEC_PER_MSEC)
-				st_pace_slip++;
-			if (!n && now - due > PACE_LATE_MS * NSEC_PER_MSEC) {
-				u64 late = now - due + PACE_GROW_MS * NSEC_PER_MSEC;
-
-				st_pace_late++;
-				st_pace_shift += div_u64(late, NSEC_PER_MSEC);
-				pc->base_ns += late;
-				pc->late = true;
-				pc->lead_ms += div_u64(late, NSEC_PER_MSEC);
-				drop_note(lv->node, DROP_PACE_LATE, 1, 0,
-					  (int)div_u64(late, NSEC_PER_MSEC), pc->lead_ms);
-				if (pc->lead_ms > READ_ONCE(pace_lead_ms))
-					WRITE_ONCE(pace_lead_ms, min(pc->lead_ms, PACE_LEAD_MAX));
-				break;
-			}
 			/* the packets up to the next pcr come evenly in between */
 			pc->seg_step = 0;
 			for (j = 1; n + (j + 1) * TS_LEN <= pc->len; j++) {
@@ -4029,7 +4102,7 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 					pc->seg_step = div_u64(div_u64(d2 * 100000, 9), j);
 				break;
 			}
-			pc->seg_next = due + pc->seg_step;
+			pc->seg_next = (u64)due + pc->seg_step;
 		} else if (pc->seg_step) {
 			if (pc->seg_next > now)
 				break;
@@ -4503,15 +4576,14 @@ static int worker_fn(void *arg)
 			if (!live->pace.buf) {
 				feed(dp, dp->obuf, m);
 			} else {
-				size_t lost = pace_push(&live->pace, (u8 *)dp->obuf, m);
+				size_t lost = pace_push(live, (u8 *)dp->obuf, m, now_ns());
 
 				if (lost)
 					drop_note(live->node, DROP_PACE_FULL, 1, lost,
 						  live->pace.lead_ms, 0);
 				/* a block the tap handed over at once leaves the line
 				 * at once: what has come due goes out between its
-				 * pieces, not only once all of it is descrambled; the
-				 * first is left whole, its span sets the lead */
+				 * pieces, not only once all of it is descrambled */
 				if (live->pace.based)
 					pace_out(dp, live);
 			}
@@ -6377,7 +6449,7 @@ struct stats {
 	u64 ioctl, ioctl_known, cw[2];
 	u64 moved, back, carried, stc, restarts, fcc_taken;
 	u64 tap_ovf, tap_cc, tap_again, tap_split;
-	u64 pace_late, pace_rebase, pace_drop, pace_shift, pace_slip;
+	u64 pace_late, pace_close, pace_rebase, pace_drop, pace_shift;
 	u64 cpu_worker, cpu_reader;	/* ns our threads ran */
 };
 
@@ -6423,7 +6495,7 @@ static void stats_take(struct stats *s)
 	s->pace_rebase = st_pace_rebase;
 	s->pace_drop = st_pace_drop;
 	s->pace_shift = st_pace_shift;
-	s->pace_slip = st_pace_slip;
+	s->pace_close = st_pace_close;
 	s->cpu_worker = threads_ns(worker);
 	s->cpu_reader = threads_ns(reader);
 }
@@ -6536,10 +6608,10 @@ static void show_since_load(struct seq_file *m)
 	seq_putc(m, '\n');
 	if (st_pace_late || st_pace_rebase || st_pace_drop || tap_blocky) {
 		label(m, "pace");
-		seq_printf(m, "%llu late, moved back %llu ms, %llu rebased, %llu dropped,\n"
-			   CONT "%llu a little late (%d-%d ms)\n",
-			   st_pace_late, st_pace_shift, st_pace_rebase, st_pace_drop,
-			   st_pace_slip, PACE_SLIP_MS, PACE_LATE_MS);
+		seq_printf(m, "%llu late, %llu close, moved back %llu ms, %llu rebased,\n"
+			   CONT "%llu dropped, blocks %u KB\n",
+			   st_pace_late, st_pace_close, st_pace_shift, st_pace_rebase,
+			   st_pace_drop, pace_block_size() >> 10);
 	}
 	label(m, "decoders");
 	seq_printf(m, "%llu filters moved, %llu back, %llu passed, started again ",
@@ -6606,27 +6678,27 @@ static struct slot *slot_main(void)
 	return best;
 }
 
-/* the pace of the service playing: the lead its decoder's stream runs with,
- * and the one learned for the next; under the lock */
+/* the pace of the service playing: the lead its decoder's stream runs with
+ * and the one it started with; under the lock */
 static void show_pace(struct seq_file *m, const struct stats *d)
 {
-	int i, lead = -1;
+	int i, lead = -1, start = 0;
 
 	for (i = 0; i < MAX_PATHS; i++)
 		if (paths[i].node >= 0 && paths[i].live && paths[i].live->pace.based) {
 			lead = READ_ONCE(paths[i].live->pace.lead_ms);
+			start = READ_ONCE(paths[i].live->pace.start_ms);
 			break;
 		}
 	seq_puts(m, "on: lead ");
 	if (lead >= 0)
-		seq_printf(m, "%d ms", lead);
+		seq_printf(m, "%d ms, from %d ms at the start", lead, start);
 	else
 		seq_puts(m, "not set yet");
-	seq_printf(m, " (learned %d ms), first block %d ms,\n"
-		   CONT "%llu late, moved back %llu ms, %llu rebased, %llu dropped,\n"
-		   CONT "%llu a little late (%d-%d ms)\n",
-		   READ_ONCE(pace_lead_ms), st_pace_span, d->pace_late, d->pace_shift,
-		   d->pace_rebase, d->pace_drop, d->pace_slip, PACE_SLIP_MS, PACE_LATE_MS);
+	seq_printf(m, ", blocks %u KB,\n"
+		   CONT "%llu late, %llu close, moved back %llu ms, %llu rebased, %llu dropped\n",
+		   pace_block_size() >> 10, d->pace_late, d->pace_close, d->pace_shift,
+		   d->pace_rebase, d->pace_drop);
 }
 
 /* under the lock */
@@ -6659,7 +6731,7 @@ static void show_service(struct seq_file *m, int npaths)
 	d.pace_rebase = now.pace_rebase - zap_base.pace_rebase;
 	d.pace_drop = now.pace_drop - zap_base.pace_drop;
 	d.pace_shift = now.pace_shift - zap_base.pace_shift;
-	d.pace_slip = now.pace_slip - zap_base.pace_slip;
+	d.pace_close = now.pace_close - zap_base.pace_close;
 
 	seq_puts(m, "\nthis service: ");
 	for (i = 0, first = true; i < MAX_PATHS; i++)

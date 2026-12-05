@@ -201,11 +201,20 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   than by a worker of the kernel later. Drivers tie what a file sets up to the
   process it was set up in: on a Vu+, a restart of enigma2 took the pids off a
   tap of ours that was still open.
-- **The pace lead starts at what the first block spans.** Learned only from
-  blocks that came late, the lead started too small after every zap and shrank
-  again on a clean service: the decoder ran dry before the next block, a short
-  stop of picture and sound, a few times after a zap and now and then later on.
-  It now never starts below the stream time the service's first block covers.
+- **The pace lead starts at what a block spans.** The schedule hangs on the
+  newest pcr in hand; the next block comes about a block later, as long as the
+  driver takes to fill one at the service's rate. The lead starts there: the
+  block size learned from the blocks before, any service's, at the rate of what
+  is in hand, a quarter and 30 ms over. Learned only from blocks that came late,
+  the lead started too small after every zap and shrank again on a clean
+  service: the decoder ran dry before the next block, a short stop of picture
+  and sound, a few times after a zap and now and then later on.
+- **Each block is checked as it comes.** Its first pcr is set against the
+  schedule when the block comes in: one due in less than 20 ms, late already or
+  only close as the rate drops and a block spans more, moves the schedule back
+  by what it lacks, a late one by a quarter of the lead more, as the next blocks
+  of a dropping rate span more still. Checked only as it went out, a block was
+  counted late once the decoder had waited for it, and from 70 ms only.
 - **A pid let go elsewhere sets the tap up again.** Some drivers keep one pid
   channel per pid and hand it to every filter on it: when somebody else's pes
   filter on a pid of our tap was closed, the pid left the tap too, while the
@@ -230,8 +239,8 @@ byte-identical to upstream and can be refreshed without carrying a patch.
 - **Some drivers hand the tap over in blocks.** A second of the stream at once
   and then nothing starves the small buffers of the sound decoder. Behind such
   a tap the decoder's stream goes on paced by its pcr, the packets between two
-  pcrs evenly in between, as the tuner would hand them over. The lead it needs
-  is learned from the blocks that come late. Not every decoder takes it: the
+  pcrs evenly in between, as the tuner would hand them over, a lead behind.
+  Not every decoder takes it: the
   et9x00 hands over in blocks too, but its decoder ran dry on the pace and
   repeated frames, while fed what has come due at once it plays clean. There
   the pace is off, and on the et5x00 and et6x00 with drivers of the same
