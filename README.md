@@ -239,6 +239,13 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   blocks come late too often: each moves the pace back for good, the lead
   grows by seconds until the pace drops packets, so it is off there as well
   (`pace-<box>` in `src/Makefile`).
+- **The tap's buffer sets the block on a Vu+.** The Vu+ driver waits until its
+  record buffer holds 376 KB, at a low bitrate more than a second of the
+  stream, longer than the pace keeps ahead, and then hands over no more than
+  the tap has room for, the rest at the next round. A 256 KB tap gives it
+  shorter blocks. The other drivers hand over all they hold at once and throw
+  away a block the tap has no room for (a Gigablue went silent below about
+  200 KB), so they keep 2048 KB (`tap-kb-<box>` in `src/Makefile`).
 
 ## Building
 
@@ -260,6 +267,7 @@ belong in the build matrix, not in the sources:
 | `DMXCSA_SIMD` | bitslice backend: `neon`, `uint64` or `uint32`, passed as a make variable (the Makefile turns it into the matching `-DDVBCSA_USE_*`). arm64, and 32-bit arm with kernel NEON, use `neon`; 32-bit arm without kernel NEON, and mips, use `uint32`. With nothing passed, `config.h` keeps the generic 64-bit word. |
 | `-DDMXCSA_REBIND=<bits>` | what is replayed on a decoder whose filters moved (see the `rebind` switch). The combination a target needs depends on its decoder driver; `0` (or `64` alone) leaves the decoder hooks out entirely. |
 | `-DDMXCSA_PACE=0` | for boxes whose decoder does not take the pace (see the `pace` switch). |
+| `-DDMXCSA_TAP_KB=<kb>` | the tap's buffer in KB where the driver hands over no more than fits, 256 on the Vu+ boxes (see the `tap_kb` switch). |
 | `-DDMXCSA_SHADOW_LAST` | for boxes whose driver leads only the last demux node to its decoder: the shadow is that node (see the `shadow` switch). |
 | `-DDMXCSA_RELINK=1` | for drivers that leave a freed pid channel on old keys (see the `relink` switch). |
 | `-DDMXCSA_SOFTDEP='"demux …"'` | the dvb driver module(s) to load before this one, as the `MODULE_SOFTDEP` pre-dependency. Default `"demux"`; where the driver is a separate module, name it too so the load order holds. |
@@ -396,6 +404,7 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `adapter` | the dvb adapter, 0 (load time only) |
 | `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence, 64 the path is not set up anew after a dark period (for drivers where stopping the clock filter stops the system time until userspace starts the picture again), 128 with 16 a further decoder (picture in picture, window of a mosaic) still gets its clock reference on its shadow, from the next channel change on; -1 (default) takes the build target's value and adds 32 where the driver has fast channel change devices, whose decoders stay paused after a player paused them; 128 is never set by itself. The decoder hooks are put in at load only when a bit other than 64 is set (writable) |
 | `pace` | 1 paces the decoder's stream by its pcr behind a tap that hands over in blocks, 0 never; from the next channel change. Defaults to 1, set per box at build time where a decoder does not take it (writable) |
+| `tap_kb` | the tap's buffer in KB, 64-8192; from the next channel change. Defaults to 2048, 256 on the Vu+ boxes (`tap-kb-<box>` in `src/Makefile`), whose driver hands over no more than the tap has room for: a smaller buffer gives it shorter blocks. Other drivers throw away a block that does not fit (writable) |
 | `relink` | 1 links csa-alt pids to their slot and takes them back after every filter start, for drivers that leave a freed pid channel on old keys (writable) |
 | `test_cw` | for testing, the next new csa-alt word: a number of ms (100-5000) holds it back that long, `bad` makes it wrong; reading shows what is still waiting (writable) |
 
