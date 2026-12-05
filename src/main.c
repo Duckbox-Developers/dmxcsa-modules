@@ -4480,8 +4480,10 @@ static int worker_fn(void *arg)
 			}
 			dp->shadow_lost = false;
 			dp->stale = false;
-			/* the same service goes on: its numbers and delay stay */
-			zap_keep_until = jiffies + 2 * HZ;
+			/* the same service goes on: its numbers and delay stay;
+			 * not after a zap, where the next comes on the same node */
+			if (want >= 0)
+				zap_keep_until = jiffies + 2 * HZ;
 			path_down(dp);
 			fcc_kick();
 			if (want >= 0)
