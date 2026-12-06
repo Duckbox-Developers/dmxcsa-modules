@@ -60,6 +60,7 @@
 #include <linux/version.h>
 #include <linux/cpumask.h>
 #include <linux/smp.h>
+#include <linux/cpufreq.h>
 #if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
 #include <asm/cputype.h>
 #endif
@@ -308,6 +309,14 @@ MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken ba
 static int pace_on = DMXCSA_PACE;
 module_param_named(pace, pace_on, int, 0644);
 MODULE_PARM_DESC(pace, "1 = pace the decoder's stream by its pcr behind a tap that hands over in blocks, 0 = never; from the next channel change");
+
+/* Whether a block that comes late or close moves the schedule back. Each ms
+ * it moves back the decoder goes without data and keeps that much less in
+ * hand for good; left as set up at the start, a late block goes out at once
+ * and the decoder's own stock bridges it. */
+static int pace_move;
+module_param(pace_move, int, 0644);
+MODULE_PARM_DESC(pace_move, "1 = a late block moves the pace's schedule back, 0 = the schedule stays as set up at the start");
 
 /* The tap's buffer. Most drivers hand the tap over whatever their own buffer
  * holds and need room for it; the Vu+ driver fills its buffer up to 376 KB and
@@ -862,10 +871,12 @@ struct dpath {
 	bool tap_probed;	/* silent, and looked into */
 	unsigned long tap_jif;	/* when it was set up */
 	u64 read_ns;		/* the last read of the tap ended, 0 = none yet */
+	u64 got_ns;		/* the last read that brought something */
 	u8 carry[TS_LEN];	/* the start of a packet the last read broke off */
 	size_t carry_n;
 	size_t waiting;		/* read back to back since it last ran empty */
 	bool feed_held;		/* the owner stopped its decoder filters, see feed() */
+	u64 wrote_ns;		/* the last write to its own decoder, 0 = none yet */
 	bool noclock;		/* its pcr held back on the shadow, see shadow_on() */
 	bool shadow_lost;	/* its dvr went away under us */
 	bool tap_again;		/* a pid of its tap was let go, see pes_note() */
@@ -1085,7 +1096,7 @@ static int node_minor(struct dvb_device *d, const char *kind);
 /* where the stream to the decoder lost data or ran late, for
  * /sys/module/dmxcsa/drops; noted under the lock */
 enum { DROP_TAP_OVF, DROP_TAP_GAP, DROP_LINE_FULL, DROP_LINE_SKIP, DROP_PACE_FULL,
-       DROP_PACE_LATE, DROP_WRITE, DROP_FURTHER, DROP_N };
+       DROP_PACE_LATE, DROP_WRITE, DROP_FURTHER, DROP_UNFED, DROP_N };
 static void drop_note(int node, int kind, u64 count, u64 bytes, int a, int b);
 
 void say(const char *fmt, ...)
@@ -1692,6 +1703,39 @@ static ssize_t kwrite(struct file *f, const char *b, size_t n)
 }
 #endif
 
+/* a small file of a driver as text, trimmed; false if it is missing or empty */
+static bool file_text(const char *path, char *b, size_t size)
+{
+	struct file *f = filp_open(path, O_RDONLY, 0);
+	ssize_t n;
+	char *s;
+
+	b[0] = 0;
+	if (IS_ERR(f))
+		return false;
+	n = kread(f, b, size - 1);
+	filp_close(f, NULL);
+	if (n <= 0) {
+		b[0] = 0;
+		return false;
+	}
+	b[n] = 0;
+	s = strim(b);
+	memmove(b, s, strlen(s) + 1);
+	return b[0];
+}
+
+/* a number from a small file of a driver, 0 if there is none */
+static unsigned int file_uint(const char *path, unsigned int base)
+{
+	char b[16];
+	unsigned int v;
+
+	if (!file_text(path, b, sizeof(b)) || kstrtouint(b, base, &v))
+		return 0;
+	return v;
+}
+
 /* the dvr source numbers do not always start at DMX_SOURCE_DVR0; some boxes
  * offset them. enigma2 learns the base from this file, so the shadow's dvr
  * source matches what the driver expects. Absent or unreadable -> the default,
@@ -1739,6 +1783,9 @@ struct pace {
 	u64 blk_ns;			/* when the last piece came, see pace_push() */
 	size_t blk_bytes;		/* what came of the block so far */
 	bool blk_seen;			/* its first pcr checked against the schedule */
+	u64 blk_pcr;			/* the first pcr of the last block, 0 = none */
+	u64 blk1_ns;			/* when the path's first block came, 0 = none yet */
+	int gap_ms;			/* from the first block to the second, 0 = not yet */
 };
 
 /* what this driver hands the tap over at once, the same on every service: the
@@ -2131,6 +2178,10 @@ static size_t st_read_waiting;
 #define PACE_MAX	(TS_LEN * 32768)
 static u64 st_pace_late, st_pace_close, st_pace_rebase, st_pace_drop;
 static u64 st_pace_shift;
+/* how much of the stream a block spans on this service, by the pcr from the
+ * start of one block to the next: what the lead has to bridge */
+static u64 st_blk_span_sum, st_blk_span_n;
+static unsigned int st_blk_span_max;
 
 static void pace_init(struct pbpath *p)
 {
@@ -2912,6 +2963,45 @@ static void feed_resume(int node)
  */
 static u64 st_xdrop;
 
+/*
+ * The decoder's sound runs dry when nothing comes for longer than the sound
+ * arrives ahead of its time - about 100 ms on some services. So the longest
+ * pause between two writes to the playing service's decoder is kept, and how
+ * many pauses ran over 50 and 100 ms; one of OUT_PAUSE_TELL_MS and more is
+ * told in the kernel log and among the drops, to set beside what the picture
+ * did.
+ */
+#define OUT_PAUSE_TELL_MS	100
+#define OUT_PAUSE_IGNORE_MS	3000	/* longer: a dark period or a hold, not a pause */
+static unsigned int st_out_pause_ms;
+static u64 st_out_pause50, st_out_pause100;
+
+static void out_pause(struct dpath *dp)
+{
+	u64 now = now_ns();
+	unsigned int ms;
+
+	if (dp->wrote_ns && dp->node == zap_node) {
+		ms = (unsigned int)div_u64(now - dp->wrote_ns, NSEC_PER_MSEC);
+		if (ms < OUT_PAUSE_IGNORE_MS) {
+			if (ms > st_out_pause_ms)
+				WRITE_ONCE(st_out_pause_ms, ms);
+			if (ms >= 50)
+				st_out_pause50++;
+			if (ms >= 100)
+				st_out_pause100++;
+			if (debug && ms >= 50 && ms < OUT_PAUSE_TELL_MS)
+				pr_info("dmxcsa: demux%d: decoder unfed for %u ms\n", dp->node, ms);
+			if (ms >= OUT_PAUSE_TELL_MS) {
+				drop_note(dp->node, DROP_UNFED, 1, 0, (int)ms, 0);
+				pr_info_ratelimited("dmxcsa: demux%d: decoder unfed for %u ms\n",
+						    dp->node, ms);
+			}
+		}
+	}
+	dp->wrote_ns = now;
+}
+
 static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b, size_t n,
 		     bool patient)
 {
@@ -2951,6 +3041,8 @@ static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b,
 	}
 	if (done == n) {
 		st_writes++;
+		if (patient)
+			out_pause(dp);
 	} else if (!patient && (w == -EAGAIN || w == 0)) {
 		st_xdrop += n - done;
 		drop_note(dp->node, DROP_FURTHER, 1, n - done, 0, 0);
@@ -3764,7 +3856,7 @@ static void drop_note(int node, int kind, u64 count, u64 bytes, int a, int b)
 	l->count += count;
 	l->bytes += bytes;
 	/* the worst lateness, the latest state of the rest */
-	if (kind != DROP_PACE_LATE || a > l->a)
+	if ((kind != DROP_PACE_LATE && kind != DROP_UNFED) || a > l->a)
 		l->a = a;
 	l->b = b;
 	spin_unlock_irqrestore(&cwlock, flags);
@@ -3776,7 +3868,7 @@ static ssize_t drops_show(MODATTR_CONST struct module_attribute *a, struct modul
 {
 	static const char *const name[DROP_N] = {
 		"tap-overflow", "tap-gap", "line-full", "line-skip", "pace-full",
-		"pace-late", "write-fail", "further",
+		"pace-late", "write-fail", "further", "decoder-unfed",
 	};
 	struct droplog c;
 	struct cwlog t;
@@ -3802,6 +3894,8 @@ static ssize_t drops_show(MODATTR_CONST struct module_attribute *a, struct modul
 			len += scnprintf(buf + len, PAGE_SIZE - len, " lead=%dms", c.a);
 		else if (c.kind == DROP_PACE_LATE)
 			len += scnprintf(buf + len, PAGE_SIZE - len, " late=%dms lead=%dms", c.a, c.b);
+		else if (c.kind == DROP_UNFED)
+			len += scnprintf(buf + len, PAGE_SIZE - len, " longest=%dms", c.a);
 		else if (c.kind == DROP_WRITE)
 			len += scnprintf(buf + len, PAGE_SIZE - len, " error=%d", c.a);
 		t.vpid = c.vpid;
@@ -3910,9 +4004,11 @@ static void tap_watch(struct pbpath *live)
  *
  * Each block is set against the schedule as it comes, by its first pcr: one
  * due in less than PACE_SLACK_MS, late already or only close as the rate
- * drops and a block spans more, moves the schedule back by what it lacks; a
- * late one by a quarter of the lead more, as the next blocks of a dropping
- * rate span more still. The lead only grows on a service.
+ * drops and a block spans more, is counted. With pace_move it moves the
+ * schedule back by what it lacks; each ms it moves back leaves the decoder
+ * without data that long, and the sound comes only about 100 ms ahead on some
+ * services. Without, the schedule stays as set up at the start and a late
+ * block goes out at once.
  */
 static bool ts_pcr(const u8 *p, u64 *pcr)
 {
@@ -3950,11 +4046,17 @@ static u32 pace_block_size(void)
 	return b[n / 2];
 }
 
-/* the schedule set up at the pcr at from, on the newest one after it */
+/*
+ * The schedule set up at the pcr at from, on the newest one after it. The
+ * lead is what the driver takes from one block to the next on this very
+ * service, measured once between its first two blocks, and a quarter over;
+ * it is set when the path starts and stays: nothing in the running stream
+ * moves it.
+ */
 static void pace_anchor(struct pace *pc, size_t from, u64 now)
 {
-	u64 first = 0, last = 0, pcr;
-	size_t n, n0 = 0, n1 = 0;
+	u64 last = 0, pcr;
+	size_t n;
 	bool any = false;
 
 	for (n = from; n + TS_LEN <= pc->len; n += TS_LEN) {
@@ -3966,21 +4068,12 @@ static void pace_anchor(struct pace *pc, size_t from, u64 now)
 		/* up to where the stream's clock jumps */
 		if (any && ((pcr - last) & TS_MASK) > 90 * 1000)
 			break;
-		if (!any) {
-			first = pcr;
-			n0 = n;
-		}
 		last = pcr;
-		n1 = n;
 		any = true;
 	}
-	if (!pc->based) {
-		int span = (int)div_u64((last - first) & TS_MASK, 90), lead = span;
-		u32 block = pace_block_size();
+	if (!pc->lead_ms) {
+		int lead = pc->gap_ms ? pc->gap_ms : PACE_LEAD_MAX;
 
-		/* how long a block takes at the rate in hand */
-		if (block && span >= 30 && n1 > n0)
-			lead = (int)div_u64((u64)block * span, n1 - n0);
 		lead += lead / 4 + PACE_START_MS;
 		pc->lead_ms = pc->start_ms = min(lead, PACE_LEAD_MAX);
 	}
@@ -4001,13 +4094,16 @@ static void pace_check(struct pbpath *lv, u64 pcr, u64 now)
 	    slack < -(s64)PACE_LEAD_MAX * NSEC_PER_MSEC)
 		return;
 	ms = (int)div_s64((s64)PACE_SLACK_MS * NSEC_PER_MSEC - slack, NSEC_PER_MSEC);
-	/* a late one: the rate dropped, the next blocks span more still */
-	if (slack < 0)
-		ms += pc->lead_ms / 4;
 	ms = min(ms, max(PACE_LEAD_MAX - pc->lead_ms, 0));
+	if (!READ_ONCE(pace_move))
+		ms = 0;
 	pc->base_ns += (u64)ms * NSEC_PER_MSEC;
 	pc->lead_ms += ms;
 	st_pace_shift += ms;
+	if (debug)
+		pr_info("dmxcsa: demux%d: pace block %s %lld ms, moved back %d ms, lead %d ms\n",
+			lv->node, slack < 0 ? "late" : "close",
+			div_s64(slack < 0 ? -slack : slack, NSEC_PER_MSEC), ms, pc->lead_ms);
 	if (slack < 0) {
 		st_pace_late++;
 		drop_note(lv->node, DROP_PACE_LATE, 1, 0, (int)div_s64(-slack, NSEC_PER_MSEC),
@@ -4015,6 +4111,23 @@ static void pace_check(struct pbpath *lv, u64 pcr, u64 now)
 	} else {
 		st_pace_close++;
 	}
+}
+
+/* a block's first pcr, against the one of the block before */
+static void pace_span(struct pace *pc, u64 pcr)
+{
+	u64 d = (pcr - pc->blk_pcr) & TS_MASK;
+	unsigned int ms;
+
+	/* none before, or the stream's clock jumped */
+	if (pc->blk_pcr && d && d < (u64)2 * PACE_LEAD_MAX * 90) {
+		ms = (unsigned int)div_u64(d, 90);
+		WRITE_ONCE(st_blk_span_sum, st_blk_span_sum + ms);
+		WRITE_ONCE(st_blk_span_n, st_blk_span_n + 1);
+		if (ms > st_blk_span_max)
+			WRITE_ONCE(st_blk_span_max, ms);
+	}
+	pc->blk_pcr = pcr;
 }
 
 /* a piece of the stream for the pace; one more than PACE_BLOCK_GAP_MS after
@@ -4044,6 +4157,7 @@ static size_t pace_push(struct pbpath *lv, const u8 *b, size_t m, u64 now)
 		    ts_pcr(p, &pcr)) {
 			pc->blk_seen = true;
 			pace_check(lv, pcr, now);
+			pace_span(pc, pcr);
 		}
 		if (pc->len + TS_LEN > PACE_MAX) {
 			st_pace_drop++;
@@ -4061,18 +4175,37 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 	struct pace *pc = &lv->pace;
 	u64 now = now_ns();
 	size_t n = 0, j;
-	int k;
+	int k, pcrpid = -1;
 
-	if (pc->pcrpid < 0)
-		for (k = 0; k < MAX_DEC; k++)
-			if (dec[k].f && dec[k].node == lv->node && dec[k].par.pes_type < 20 &&
-			    dec[k].par.pes_type % 5 == 4)
-				pc->pcrpid = dec[k].par.pid;
+	/* the decoder's clock pid, each time: a fast channel change moves the
+	 * decoder to the next service on the same path, and the pace starts
+	 * anew on its pcr as after a zap */
+	for (k = 0; k < MAX_DEC; k++)
+		if (dec[k].f && dec[k].node == lv->node && dec[k].par.pes_type < 20 &&
+		    dec[k].par.pes_type % 5 == 4)
+			pcrpid = dec[k].par.pid;
+	if (pcrpid >= 0 && pcrpid != pc->pcrpid) {
+		if (pc->pcrpid >= 0) {
+			if (debug)
+				pr_info("dmxcsa: demux%d: pace on pcr pid %04x now, from %04x\n",
+					lv->node, pcrpid, pc->pcrpid);
+			pc->based = false;
+			pc->seg_step = 0;
+			pc->blk_pcr = 0;
+		}
+		pc->pcrpid = pcrpid;
+	}
 	while (n + TS_LEN <= pc->len && n < BUFSZ) {
 		const u8 *p = pc->buf + (pc->head + n) % PACE_MAX;
 		int pid = ((p[1] & 0x1f) << 8) | p[2];
 		u64 pcr;
 		s64 due;
+
+		/* nothing goes out before the lead is measured: the second block
+		 * is there, or none came for as long as the lead may be */
+		if (!pc->based && !pc->gap_ms &&
+		    now - pc->blk1_ns < (u64)PACE_LEAD_MAX * NSEC_PER_MSEC)
+			break;
 
 		if ((pc->pcrpid < 0 || pid == pc->pcrpid) && ts_pcr(p, &pcr)) {
 			s64 d = pc->based ? (s64)((pcr - pc->last_pcr) & TS_MASK) : 0;
@@ -4335,6 +4468,16 @@ static ssize_t tap_read(struct dpath *dp, struct pbpath *live, char *buf)
 	}
 	if (n <= 0)
 		return n;
+	/* the path's first two blocks as they come from the driver give the
+	 * pace its lead, see pace_anchor() */
+	if (live && live->delayed && !READ_ONCE(live->pace.gap_ms)) {
+		if (!live->pace.blk1_ns)
+			WRITE_ONCE(live->pace.blk1_ns, end);
+		else if (end - dp->got_ns > (u64)PACE_BLOCK_GAP_MS * NSEC_PER_MSEC)
+			WRITE_ONCE(live->pace.gap_ms,
+				   max_t(int, (int)div_u64(end - live->pace.blk1_ns, NSEC_PER_MSEC), 1));
+	}
+	dp->got_ns = end;
 	WRITE_ONCE(dp->tap_heard, true);
 	st_reads++;
 	st_bytes += n;
@@ -6556,10 +6699,21 @@ static u64 zap_ns, st_services;
  */
 static void stats_zap(int node)
 {
+	int i;
+
 	stats_take(&zap_base);
 	st_read_pause_ms = 0;
 	st_read_slow_ms = 0;
 	st_read_waiting = 0;
+	st_out_pause_ms = 0;
+	st_out_pause50 = 0;
+	st_out_pause100 = 0;
+	st_blk_span_sum = 0;
+	st_blk_span_n = 0;
+	st_blk_span_max = 0;
+	/* the time over the change of service is no pause */
+	for (i = 0; i < MAX_PATHS; i++)
+		paths[i].wrote_ns = 0;
 	zap_ns = now_ns();
 	zap_node = node;
 	st_services++;
@@ -6571,6 +6725,121 @@ static void stats_zap(int node)
 static void label(struct seq_file *m, const char *l)
 {
 	seq_printf(m, LABEL, l);
+}
+
+/*
+ * How the cores are clocked right now: a governor that keeps them low slows
+ * the descrambler down and leaves the decoder short. Each frequency domain once,
+ * by the first core of it, the governor behind them all - behind each where
+ * they differ.
+ */
+#ifdef CONFIG_CPU_FREQ
+static const char *cpufreq_gov(const struct cpufreq_policy *pol)
+{
+	if (pol->governor)
+		return pol->governor->name;
+	return pol->policy == CPUFREQ_POLICY_PERFORMANCE ? "performance" : "powersave";
+}
+#endif
+
+/* without cpufreq the cores run at one rate; the Broadcom MIPS kernels tell it */
+static void show_fixed_clock(struct seq_file *m)
+{
+	struct file *f = filp_open("/sys/devices/platform/brcmstb/cpu_khz", O_RDONLY, 0);
+	unsigned int khz = 0;
+	char b[16];
+	ssize_t n;
+
+	if (!IS_ERR(f)) {
+		n = kread(f, b, sizeof(b) - 1);
+		filp_close(f, NULL);
+		if (n > 0) {
+			b[n] = 0;
+			if (kstrtouint(strim(b), 10, &khz))
+				khz = 0;
+		}
+	}
+	if (khz)
+		seq_printf(m, "%u MHz (no scaling)", khz / 1000);
+	else
+		seq_puts(m, "no cpu frequency scaling");
+}
+
+static void show_cpufreq(struct seq_file *m)
+{
+	int n = 0;
+#ifdef CONFIG_CPU_FREQ
+	char gov[CPUFREQ_NAME_LEN] = "";
+	bool same = true;
+	int cpu, pass;
+#endif
+
+	label(m, "clock");
+#ifdef CONFIG_CPU_FREQ
+	/* the first pass only finds out whether all domains run one governor */
+	for (pass = 0; pass < 2; pass++) {
+		for_each_online_cpu(cpu) {
+			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+			if (!pol)
+				continue;
+			if (pol->cpu != cpu) {
+				cpufreq_cpu_put(pol);
+				continue;
+			}
+			if (!pass) {
+				if (!gov[0])
+					snprintf(gov, sizeof(gov), "%s", cpufreq_gov(pol));
+				else if (strcmp(gov, cpufreq_gov(pol)))
+					same = false;
+			} else {
+				seq_printf(m, "%scpu%d %u of %u MHz", n++ ? ", " : "", cpu,
+					   pol->cur / 1000, pol->cpuinfo.max_freq / 1000);
+				/* the image may cap the cores below what they can do */
+				if (pol->max < pol->cpuinfo.max_freq)
+					seq_printf(m, " limited to %u", pol->max / 1000);
+				if (!same)
+					seq_printf(m, " (%s)", cpufreq_gov(pol));
+			}
+			cpufreq_cpu_put(pol);
+		}
+	}
+	if (n && same)
+		seq_printf(m, " (%s)", gov);
+#endif
+	if (!n)
+		show_fixed_clock(m);
+	seq_puts(m, "\n");
+}
+
+/*
+ * The picture the service sends, as the first video decoder's driver files
+ * tell: the sizes in hex, on Amlogic in decimal under /sys, the frame rate in
+ * thousandths. Read before the lock, the driver takes its own on the way.
+ */
+static void video_text(char *out, size_t size)
+{
+	unsigned int x, y, fr;
+	int len;
+
+#ifdef CONFIG_AMLOGIC_DRIVER
+	x = file_uint("/sys/class/video/frame_width", 10);
+	y = file_uint("/sys/class/video/frame_height", 10);
+#else
+	x = file_uint("/proc/stb/vmpeg/0/xres", 16);
+	y = file_uint("/proc/stb/vmpeg/0/yres", 16);
+#endif
+	if (!x || !y) {
+		snprintf(out, size, "none");
+		return;
+	}
+	len = scnprintf(out, size, "%ux%u %s", x, y,
+			file_uint("/proc/stb/vmpeg/0/progressive", 16) ? "progressive" : "interlaced");
+	fr = file_uint("/proc/stb/vmpeg/0/framerate", 10);
+	if (fr % 1000)
+		len += scnprintf(out + len, size - len, ", %u.%03u fps", fr / 1000, fr % 1000);
+	else if (fr)
+		scnprintf(out + len, size - len, ", %u fps", fr / 1000);
 }
 
 /* the share of one core the threads ran over a span, to a tenth, for a
@@ -6728,6 +6997,7 @@ static struct slot *slot_main(void)
 static void show_pace(struct seq_file *m, const struct stats *d)
 {
 	int i, lead = -1, start = 0;
+	u64 n;
 
 	for (i = 0; i < MAX_PATHS; i++)
 		if (paths[i].node >= 0 && paths[i].live && paths[i].live->pace.based) {
@@ -6740,19 +7010,24 @@ static void show_pace(struct seq_file *m, const struct stats *d)
 		seq_printf(m, "%d ms, from %d ms at the start", lead, start);
 	else
 		seq_puts(m, "not set yet");
-	seq_printf(m, ", blocks %u KB,\n"
-		   CONT "%llu late, %llu close, moved back %llu ms, %llu rebased, %llu dropped\n",
-		   pace_block_size() >> 10, d->pace_late, d->pace_close, d->pace_shift,
-		   d->pace_rebase, d->pace_drop);
+	seq_printf(m, ", blocks %u KB,\n", pace_block_size() >> 10);
+	n = READ_ONCE(st_blk_span_n);
+	if (n)
+		seq_printf(m, CONT "a block spans %llu ms of the stream, the longest %u ms,\n",
+			   div64_u64(READ_ONCE(st_blk_span_sum), n), READ_ONCE(st_blk_span_max));
+	seq_printf(m, CONT "%llu late, %llu close, moved back %llu ms, %llu rebased, %llu dropped\n",
+		   d->pace_late, d->pace_close, d->pace_shift, d->pace_rebase, d->pace_drop);
 }
 
-/* under the lock */
-static void show_service(struct seq_file *m, int npaths)
+/* under the lock; the picture read before it */
+static void show_service(struct seq_file *m, int npaths, const char *video)
 {
 	struct stats now, d;
 	struct slot *s;
 	bool more = npaths > 1, first;
 	size_t piece = 0;
+	u64 age_ms = div_u64(now_ns() - zap_ns, NSEC_PER_MSEC);
+	u32 kbit;
 	int i;
 
 	stats_take(&now);
@@ -6793,6 +7068,8 @@ static void show_service(struct seq_file *m, int npaths)
 		now_ns() - zap_ns);
 	seq_puts(m, more ? " (numbers of all paths)\n" : "\n");
 
+	label(m, "video");
+	seq_printf(m, "%s\n", video);
 	label(m, "packets");
 	seq_printf(m, "%llu scrambled, %llu descrambled, %llu without key\n",
 		   d.scrambled, d.descrambled, d.nokey);
@@ -6860,9 +7137,14 @@ static void show_service(struct seq_file *m, int npaths)
 		else
 			show_pace(m, &d);
 	}
+	/* the whole stream of the service, all its pids, since it started */
+	kbit = age_ms ? (u32)div64_u64(d.bytes * 8, age_ms) : 0;
 	label(m, "io");
-	seq_printf(m, "%llu reads (%llu MB), %llu writes, %llu write errors\n",
-		   d.reads, d.bytes >> 20, d.writes, d.werrs);
+	seq_printf(m, "%llu reads (%llu MB, %u.%u Mbit/s), %llu writes, %llu write errors\n",
+		   d.reads, d.bytes >> 20, kbit / 1000, kbit % 1000 / 100, d.writes, d.werrs);
+	seq_printf(m, CONT "decoder unfed at most %u ms, %llu times over 50 ms, %llu over 100 ms\n",
+		   READ_ONCE(st_out_pause_ms), READ_ONCE(st_out_pause50),
+		   READ_ONCE(st_out_pause100));
 }
 
 /* under the lock */
@@ -7001,6 +7283,7 @@ static void show_slots(struct seq_file *m)
 
 static int show(struct seq_file *m, void *v)
 {
+	char video[96];
 	int i, n = 0;
 
 	seq_printf(m, "dmxcsa %s%s\n", DMXCSA_VERSION, DMXCSA_BUILD);
@@ -7029,15 +7312,20 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, "%d ms", delay);
 	else
 		seq_puts(m, "off");
-	seq_printf(m, ", rebind %d, relink %d, pace %d, tap %d KB", rebind, relink, pace_on,
-		   clamp(READ_ONCE(tap_kb), 64, 8192));
+	seq_printf(m, ", rebind %d, relink %d, pace %d%s, tap %d KB, feed %zu KB/%d ms", rebind,
+		   relink, pace_on, READ_ONCE(pace_move) ? "" : " fixed",
+		   clamp(READ_ONCE(tap_kb), 64, 8192), feed_min() >> 10,
+		   max(READ_ONCE(feed_wait), 0));
 	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
+	show_cpufreq(m);
 
 	show_since_load(m);
 
+	if (n)
+		video_text(video, sizeof(video));
 	mutex_lock(&lock);
 	if (n)
-		show_service(m, n);
+		show_service(m, n, video);
 	show_decoders(m);
 	show_readers(m);
 	mutex_unlock(&lock);
