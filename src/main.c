@@ -865,6 +865,15 @@ struct dpath {
 	u16 tap_pid[MAX_TAP];
 	u8 tap_cc[MAX_TAP];	/* last continuity counter, TAP_CC_NONE = none yet */
 	int tap_n;
+	/* each pid's packets counted in the tap's own, see tap_gone() */
+	u32 tap_pkts;		/* packets the tap brought since it was set up */
+	u32 tap_last[MAX_TAP];	/* tap_pkts at the pid's last packet */
+	u32 tap_gap[MAX_TAP];	/* the most packets between two of the pid's */
+	u16 tap_seen[MAX_TAP];	/* the pid's packets, counted up to TAP_STEADY */
+	u32 gone_at[MAX_TAP];	/* tap_pkts when another filter on the pid closed */
+	unsigned long gone;	/* bits: pids watched since then */
+	unsigned long lost;	/* bits: pids that stopped coming since then */
+	unsigned long readded;	/* bits: pids set up again once already */
 	size_t tap_size;
 	bool tap_rec;		/* set up the way a recording sets its own up */
 	bool tap_heard;		/* brought something since it was set up */
@@ -2160,7 +2169,7 @@ static struct decf *dec_find(const struct file *f)
 #define TAP_BLOCKY_MS	200	/* a gap this long between handovers */
 #define TAP_WATCH_MS	3000	/* watched this long after the path came up */
 static bool tap_blocky;		/* the driver's way, seen on any tap */
-static u64 st_tap_ovf, st_tap_cc, st_tap_again, st_tap_silent;
+static u64 st_tap_ovf, st_tap_cc, st_tap_again, st_tap_silent, st_tap_readd;
 static u64 st_tap_split;	/* packets a read broke off, joined with the next */
 static int st_tap_gap = -1;	/* the longest gap in the last path's first seconds */
 /* since the service started: the longest time a tap went unread between two
@@ -2192,9 +2201,14 @@ static void pace_init(struct pbpath *p)
 }
 
 #define TAP_CC_NONE	0x10
+#define TAP_STEADY	32	/* a pid's packets before its gaps tell anything */
+#define TAP_LOST_MIN	256	/* packets without a pid before it is gone, at least */
+#define TAP_GONE_PKTS	8192	/* packets a pid is watched for after a close */
 
 /* a packet of the tap that does not follow its pid's last one was lost on the
  * way to us - the driver does not always tell */
+static void tap_gone(struct dpath *dp);
+
 static void tap_check(struct dpath *dp, const u8 *b, size_t n)
 {
 	size_t k;
@@ -2204,11 +2218,19 @@ static void tap_check(struct dpath *dp, const u8 *b, size_t n)
 		const u8 *p = b + k;
 		int pid = ((p[1] & 0x1f) << 8) | p[2], cc = p[3] & 0x0f;
 
-		if (p[0] != 0x47 || !(p[3] & 0x10))
+		if (p[0] != 0x47)
 			continue;
+		dp->tap_pkts++;
 		for (i = 0; i < dp->tap_n && dp->tap_pid[i] != pid; i++)
 			;
 		if (i == dp->tap_n)
+			continue;
+		if (dp->tap_seen[i] && dp->tap_pkts - dp->tap_last[i] > dp->tap_gap[i])
+			dp->tap_gap[i] = dp->tap_pkts - dp->tap_last[i];
+		if (dp->tap_seen[i] < TAP_STEADY)
+			dp->tap_seen[i]++;
+		dp->tap_last[i] = dp->tap_pkts;
+		if (!(p[3] & 0x10))
 			continue;
 		/* a discontinuity the stream announces itself */
 		if ((p[3] & 0x20) && p[4] && (p[5] & 0x80))
@@ -2220,11 +2242,95 @@ static void tap_check(struct dpath *dp, const u8 *b, size_t n)
 		}
 		dp->tap_cc[i] = cc;
 	}
+	if (READ_ONCE(dp->gone))
+		tap_gone(dp);
+}
+
+/*
+ * Whether a pid of the tap still comes after another filter on it closed.
+ * Some drivers give each filter a pid channel of its own and close only that
+ * one - the Vu+ 4K and Gigablue gb7252 ones -, others share one channel per
+ * pid and take it from the tap too - HiSilicon. Setting the tap up again on
+ * every close cost the first all the driver held, a Vu+ restarts its
+ * recording for a pid added. So the pid is watched instead: gone once the
+ * tap brought four times its longest gap, and at least TAP_LOST_MIN
+ * packets, without it - counted in the tap's packets, so a dark period or a
+ * block that comes late does not count. Under rd_lock, from tap_check().
+ */
+static void tap_gone(struct dpath *dp)
+{
+	u32 since;
+	int i;
+
+	for (i = 0; i < dp->tap_n; i++) {
+		if (!test_bit(i, &dp->gone))
+			continue;
+		since = dp->tap_pkts - dp->tap_last[i];
+		if (since > max_t(u32, 4 * dp->tap_gap[i], TAP_LOST_MIN)) {
+			clear_bit(i, &dp->gone);
+			set_bit(i, &dp->lost);
+			if (worker[dp->idx])
+				wake_up_process(worker[dp->idx]);
+		} else if (dp->tap_pkts - dp->gone_at[i] > TAP_GONE_PKTS) {
+			/* still there: the driver kept it */
+			clear_bit(i, &dp->gone);
+			clear_bit(i, &dp->readded);
+		}
+	}
 }
 
 static void tap_cc_reset(struct dpath *dp)
 {
 	memset(dp->tap_cc, TAP_CC_NONE, sizeof(dp->tap_cc));
+}
+
+/* the tap's packets counted afresh, nothing watched */
+static void tap_count_reset(struct dpath *dp)
+{
+	dp->tap_pkts = 0;
+	memset(dp->tap_last, 0, sizeof(dp->tap_last));
+	memset(dp->tap_gap, 0, sizeof(dp->tap_gap));
+	memset(dp->tap_seen, 0, sizeof(dp->tap_seen));
+	WRITE_ONCE(dp->gone, 0);
+	WRITE_ONCE(dp->lost, 0);
+	WRITE_ONCE(dp->readded, 0);
+}
+
+/*
+ * The pids that stopped coming are set up again, each on its own: taken off
+ * the tap and added again. Should that fail, or the pid stop again, the
+ * whole tap is set up again. From the worker.
+ */
+static void tap_readd(struct dpath *dp)
+{
+	bool again = false;
+	u16 pid;
+	int i;
+
+	mutex_lock(&dp->rd_lock);
+	for (i = 0; i < dp->tap_n; i++) {
+		if (!test_and_clear_bit(i, &dp->lost))
+			continue;
+		pid = dp->tap_pid[i];
+		if (test_and_set_bit(i, &dp->readded) || !dp->tap ||
+		    dmx_call(dp->tap, DMX_REMOVE_PID, &pid) ||
+		    dmx_call(dp->tap, DMX_ADD_PID, &pid)) {
+			say("demux%d: pid %04x no longer comes, the tap is set up again",
+			    dp->node, pid);
+			again = true;
+			continue;
+		}
+		dp->tap_cc[i] = TAP_CC_NONE;
+		dp->tap_last[i] = dp->gone_at[i] = dp->tap_pkts;
+		set_bit(i, &dp->gone);
+		st_tap_readd++;
+		say("demux%d: pid %04x no longer came after another filter on it closed, set up again",
+		    dp->node, pid);
+	}
+	WRITE_ONCE(dp->lost, 0);
+	mutex_unlock(&dp->rd_lock);
+	if (again)
+		WRITE_ONCE(dp->tap_again, true);
 }
 
 /* under rd_lock */
@@ -2377,6 +2483,7 @@ static void tap_sync(struct dpath *dp)
 	memcpy(dp->tap_pid, want, sizeof(dp->tap_pid));
 	dp->tap_n = n;
 	tap_cc_reset(dp);
+	tap_count_reset(dp);
 	dp->carry_n = 0;
 	dp->tap_jif = jiffies;
 	WRITE_ONCE(dp->tap_heard, false);
@@ -4606,6 +4713,8 @@ static int worker_fn(void *arg)
 
 		mutex_lock(&lock);
 		node = dp->node;
+		if (READ_ONCE(dp->lost) && node >= 0)
+			tap_readd(dp);
 		if (READ_ONCE(dp->tap_again)) {
 			WRITE_ONCE(dp->tap_again, false);
 			/* also a tap closed while a reader had all its pids */
@@ -5450,18 +5559,13 @@ static void pes_set(struct file *f, int pid)
 	spin_unlock_irqrestore(&pesflock, flags);
 }
 
-/* a pid left on a node: if our tap carries it, it is set up again - not where
- * the driver gives every filter a pid channel of its own, see DMXCSA_PID_OWN
- * in the Makefile: there the tap keeps the pid, and setting it up again only
- * throws away what the driver holds */
+/* a pid left on a node: if our tap carries it, it is watched whether it
+ * still comes, see tap_gone(); one too rare to tell is left as it is */
 static void pes_gone(int node, int pid, const char *how)
 {
 	struct dpath *dp;
 	int i;
 
-#ifdef DMXCSA_PID_OWN
-	return;
-#endif
 	if (pid < 0 || node < 0)
 		return;
 	dp = path_of(node);
@@ -5469,11 +5573,13 @@ static void pes_gone(int node, int pid, const char *how)
 		return;
 	for (i = 0; i < READ_ONCE(dp->tap_n) && i < MAX_TAP; i++)
 		if (dp->tap_pid[i] == pid) {
-			say("demux%d: pid %04x %s by %s, the tap is set up again", node, pid,
-			    how, current->comm);
-			WRITE_ONCE(dp->tap_again, true);
-			if (worker[dp->idx])
-				wake_up_process(worker[dp->idx]);
+			if (READ_ONCE(dp->tap_seen[i]) < TAP_STEADY)
+				return;
+			if (debug)
+				pr_info("dmxcsa: demux%d: pid %04x %s by %s, watched\n", node, pid,
+					how, current->comm);
+			WRITE_ONCE(dp->gone_at[i], READ_ONCE(dp->tap_pkts));
+			set_bit(i, &dp->gone);
 			return;
 		}
 }
@@ -6916,7 +7022,8 @@ static void show_since_load(struct seq_file *m)
 		   last_ca_id);
 	label(m, "tap");
 	seq_printf(m, "%llu overflows, %llu continuity gaps, %llu split packets joined,\n" CONT
-		   "set up again %llu times", st_tap_ovf, st_tap_cc, st_tap_split, st_tap_again);
+		   "set up again %llu times, %llu pids on their own", st_tap_ovf, st_tap_cc,
+		   st_tap_split, st_tap_again, st_tap_readd);
 	if (st_tap_silent)
 		seq_printf(m, ", %llu silent ones set up as a recording", st_tap_silent);
 	seq_putc(m, '\n');

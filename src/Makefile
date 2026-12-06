@@ -91,17 +91,6 @@ tap-kb-vuduo := 256
 tap-kb-vusolo := 256
 tap-kb-vuuno := 256
 tap-kb-vuultimo := 256
-# Drivers that open a pid channel of their own for every filter and close only
-# that one: a filter that enigma2 closes leaves the tap's pid running. Read in
-# the Vu+ 4K drivers (bcm7252s, bcm7444, bcm7278, bcm72604) and the Gigablue
-# gb7252 driver; the others share one channel per pid or are not read yet.
-pid-own-vuuno4k := 1
-pid-own-vuuno4kse := 1
-pid-own-vuultimo4k := 1
-pid-own-vuduo4k := 1
-pid-own-vuduo4kse := 1
-pid-own-vuzero4k := 1
-pid-own-gb7252 := 1
 
 per-box = $(or $($(1)-$(DMXCSA_BOX)),$($(1)-$(DMXCSA_MACHINE)))
 DMXCSA_REBIND ?= $(or $(call per-box,rebind),$(family-rebind))
@@ -119,9 +108,6 @@ endif
 DMXCSA_TAP_KB ?= $(call per-box,tap-kb)
 ifneq ($(DMXCSA_TAP_KB),)
   ccflags-y += -DDMXCSA_TAP_KB=$(DMXCSA_TAP_KB)
-endif
-ifeq ($(call per-box,pid-own),1)
-  ccflags-y += -DDMXCSA_PID_OWN
 endif
 ifeq ($(call per-box,tap-rec),1)
   ccflags-y += -DDMXCSA_TAP_RECORDING
