@@ -5297,12 +5297,18 @@ static void pes_set(struct file *f, int pid)
 	spin_unlock_irqrestore(&pesflock, flags);
 }
 
-/* a pid left on a node: if our tap carries it, it is set up again */
+/* a pid left on a node: if our tap carries it, it is set up again - not where
+ * the driver gives every filter a pid channel of its own, see DMXCSA_PID_OWN
+ * in the Makefile: there the tap keeps the pid, and setting it up again only
+ * throws away what the driver holds */
 static void pes_gone(int node, int pid, const char *how)
 {
 	struct dpath *dp;
 	int i;
 
+#ifdef DMXCSA_PID_OWN
+	return;
+#endif
 	if (pid < 0 || node < 0)
 		return;
 	dp = path_of(node);
