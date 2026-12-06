@@ -4196,7 +4196,15 @@ static bool mosaic_starting(void)
  * sizes are enigma2's SoftCSA ones: 32 KB, and 4 KB while the sound is MPEG,
  * whose decoders there have tiny buffers and run dry on large, rare writes.
  */
-#define FEED_WAIT_MS	100
+#ifndef DMXCSA_FEED_WAIT_MS
+#define DMXCSA_FEED_WAIT_MS	100
+#endif
+static int feed_wait = DMXCSA_FEED_WAIT_MS;
+module_param(feed_wait, int, 0644);
+MODULE_PARM_DESC(feed_wait, "ms what has come due waits at most for more before it goes to the decoder");
+static int feed_kb;
+module_param(feed_kb, int, 0644);
+MODULE_PARM_DESC(feed_kb, "KB that go to the decoder at once at least, 0 = the family's own");
 /* what goes out in one round of the worker at most, in ms of its time */
 #define OUT_BUDGET_MS	20
 #ifndef DMXCSA_FEED_BIG
@@ -4222,6 +4230,8 @@ static bool audio_mpeg(void)
 
 static size_t feed_min(void)
 {
+	if (feed_kb > 0)
+		return min_t(size_t, (size_t)feed_kb << 10, BUFSZ);
 #ifdef DMXCSA_FEED_BIG
 	return BUFSZ;
 #else
@@ -4551,7 +4561,7 @@ static int worker_fn(void *arg)
 
 			mutex_lock(&dp->rd_lock);
 			if (line_ready(&live->line, now_ns(), nd[live->node].ms, feed_min(),
-				       FEED_WAIT_MS))
+				       max(READ_ONCE(feed_wait), 0)))
 				m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
 					      nd[live->node].ms);
 			mutex_unlock(&dp->rd_lock);

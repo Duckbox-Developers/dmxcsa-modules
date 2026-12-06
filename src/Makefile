@@ -41,6 +41,9 @@ else ifneq ($(filter CONFIG_ARCH_HI3% CONFIG_ARCH_S40,$(.VARIABLES)),)
   family-rebind := 55
   family-relink := 0
   family-feed-big := y
+  # the sound comes about 100 ms ahead of its time on some services; what
+  # has come due goes out within 20 ms, not once 64 KB are there
+  family-feed-wait := 20
 else ifneq ($(CONFIG_BRCMSTB)$(CONFIG_ARCH_BRCMSTB)$(CONFIG_BMIPS_GENERIC),)
   family-rebind := 23
   family-relink := 0
@@ -129,6 +132,9 @@ endif
 # decoders that take large writes, see FEED_MIN in main.c
 ifneq ($(family-feed-big),)
   ccflags-y += -DDMXCSA_FEED_BIG
+endif
+ifneq ($(family-feed-wait),)
+  ccflags-y += -DDMXCSA_FEED_WAIT_MS=$(family-feed-wait)
 endif
 
 # What the build was made from, after the version on the status page only:
