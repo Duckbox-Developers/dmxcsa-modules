@@ -2186,7 +2186,7 @@ static size_t st_read_waiting;
 
 #define PACE_BLOCK_GAP_MS	50	/* a piece this long after the last starts a block */
 #define PACE_SLACK_MS	20	/* a block comes at least this long before it is due */
-#define PACE_START_MS	30	/* the lead starts this much and a quarter over a block */
+#define PACE_LEAD_PAD	100	/* floor added to the measured gap before the lead factor */
 #define PACE_MAX	(TS_LEN * 32768)
 static u64 st_pace_late, st_pace_close, st_pace_rebase, st_pace_drop;
 static u64 st_pace_shift;
@@ -4159,9 +4159,9 @@ static u32 pace_block_size(void)
 /*
  * The schedule set up at the pcr at from, on the newest one after it. The
  * lead is what the driver takes from one block to the next on this very
- * service, measured once between its first two blocks, and a quarter over;
- * it is set when the path starts and stays: nothing in the running stream
- * moves it.
+ * service, measured once between its first two blocks, then taken 1.75x
+ * with a 100 ms floor for headroom (capped at PACE_LEAD_MAX); it is set
+ * when the path starts and stays: nothing in the running stream moves it.
  */
 static void pace_anchor(struct pace *pc, size_t from, u64 now)
 {
@@ -4184,7 +4184,12 @@ static void pace_anchor(struct pace *pc, size_t from, u64 now)
 	if (!pc->lead_ms) {
 		int lead = pc->gap_ms ? pc->gap_ms : PACE_LEAD_MAX;
 
-		lead += lead / 4 + PACE_START_MS;
+		/* the gap between the first two blocks is one noisy sample, and a
+		 * block's span over the pcr grows later in the run when the bit
+		 * rate dips; take 1.75x of the gap plus a 100 ms floor so the lead
+		 * still bridges a larger or growing block, capped so an unlucky
+		 * large first block cannot stretch the zap. */
+		lead = (lead + PACE_LEAD_PAD) * 7 / 4;
 		pc->lead_ms = pc->start_ms = min(lead, PACE_LEAD_MAX);
 	}
 	pc->base_pcr = last;
