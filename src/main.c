@@ -1961,8 +1961,11 @@ static void node_late(int node, int late, int parity, const u8 *cw)
 	n->raises++;
 	dmxcsa_event(DMXCSA_EV_RAISED, node);
 	late_note(node, parity, cw, late, was, want, LATE_RAISED);
-	if (live_of(node))
-		live_of(node)->shift_pending += want - was;
+	/* TEST: no timestamp shift on a raise. Holding the data longer already
+	 * delays playback; leaving pcr/pts untouched lets the decoder's clock
+	 * run on behind the wall, as it does at a fixed delay (which plays
+	 * clean), instead of jumping its pcr by the raise, which the decoder's
+	 * clock on the slow mipsel boxes cannot catch and freeze-bursts on. */
 	say("demux%d: control word was %d ms late for a %d ms delay, raised to %d ms",
 	    node, late, was, want);
 	/* the gap moves the periods in flight along with it */
@@ -5170,6 +5173,7 @@ static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
 {
 	struct pbpath *p = NULL;
 	size_t off = 0, out = 0;
+	u64 start;
 	int i, node;
 
 	*pending = false;
@@ -5218,10 +5222,18 @@ static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
 		off += chunk;
 	}
 
+	/* the module lock is held throughout: a catching-up consumer must not
+	 * drain its whole backlog under it, or a live worker on another path is
+	 * starved and its line runs away. What is left goes out on the next
+	 * read, same as the worker's OUT_BUDGET_MS round. */
+	start = now_ns();
 	while (out + TS_LEN <= len) {
-		size_t m = line_take(&p->line, rbuf, min_t(size_t, len - out, RBUFSZ),
-				     now_ns(), nd[node].ms);
+		size_t m;
 
+		if (now_ns() - start > (u64)OUT_BUDGET_MS * NSEC_PER_MSEC)
+			break;
+		m = line_take(&p->line, rbuf, min_t(size_t, len - out, RBUFSZ),
+			      now_ns(), nd[node].ms);
 		if (!m)
 			break;
 		path_run(p, rbuf, m);
