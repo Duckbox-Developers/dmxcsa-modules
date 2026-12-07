@@ -272,17 +272,17 @@ static int shadow = -1;
 
 static int enabled = 1;
 module_param(enabled, int, 0644);
-MODULE_PARM_DESC(enabled, "0 = stay out entirely");
+MODULE_PARM_DESC(enabled, "0 = off");
 
 int debug;
 module_param(debug, int, 0644);
-MODULE_PARM_DESC(debug, "1 = log table probes and bad pes starts, 2 = also every pes filter, 3 = also every ca call");
+MODULE_PARM_DESC(debug, "0-3");
 
 /* -1 automatic: starts small and grows by what a late control word measured;
  * a fixed value is the user's and never grows. Read when a service starts. */
 static int delay = -1;
 module_param(delay, int, 0644);
-MODULE_PARM_DESC(delay, "playback delay for csa-alt in ms: -1 automatic, 0 off, up to 5000 fixed");
+MODULE_PARM_DESC(delay, "ms: -1 auto, 0 off, 1-5000");
 
 /* Some drivers take a pid back only from the one pid channel they
  * last saw for it; a channel freed before that keeps the old service's keys
@@ -293,7 +293,7 @@ MODULE_PARM_DESC(delay, "playback delay for csa-alt in ms: -1 automatic, 0 off, 
 #endif
 static int relink = DMXCSA_RELINK;
 module_param(relink, int, 0644);
-MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken back after every filter start, so a channel the driver left on old keys lets them through");
+MODULE_PARM_DESC(relink, "0/1");
 
 /* Behind a tap that hands over in blocks the decoder's stream is paced by its
  * pcr, see pace_out(). The decoder of the et9x00 ran dry on it and repeated
@@ -308,7 +308,7 @@ MODULE_PARM_DESC(relink, "1 = csa-alt pids are linked to their slot and taken ba
 #endif
 static int pace_on = DMXCSA_PACE;
 module_param_named(pace, pace_on, int, 0644);
-MODULE_PARM_DESC(pace, "1 = pace the decoder's stream by its pcr behind a tap that hands over in blocks, 0 = never; from the next channel change");
+MODULE_PARM_DESC(pace, "0/1");
 
 /* Whether a block that comes late or close moves the schedule back. Each ms
  * it moves back the decoder goes without data and keeps that much less in
@@ -316,7 +316,7 @@ MODULE_PARM_DESC(pace, "1 = pace the decoder's stream by its pcr behind a tap th
  * and the decoder's own stock bridges it. */
 static int pace_move;
 module_param(pace_move, int, 0644);
-MODULE_PARM_DESC(pace_move, "1 = a late block moves the pace's schedule back, 0 = the schedule stays as set up at the start");
+MODULE_PARM_DESC(pace_move, "0/1");
 
 /* The tap's buffer. Most drivers hand the tap over whatever their own buffer
  * holds and need room for it; the Vu+ driver fills its buffer up to 376 KB and
@@ -327,7 +327,7 @@ MODULE_PARM_DESC(pace_move, "1 = a late block moves the pace's schedule back, 0 
 #endif
 static int tap_kb = DMXCSA_TAP_KB;
 module_param(tap_kb, int, 0644);
-MODULE_PARM_DESC(tap_kb, "the tap's buffer in KB (64-8192); from the next channel change");
+MODULE_PARM_DESC(tap_kb, "KB, 64-8192");
 
 #ifndef DMXCSA_REBIND
 #define DMXCSA_REBIND	0
@@ -354,7 +354,7 @@ MODULE_PARM_DESC(tap_kb, "the tap's buffer in KB (64-8192); from the next channe
 static int rebind = -1;
 #define FCC_IOCTL_SYM	"video_primer_ioctl"	/* the driver's fast channel change */
 module_param(rebind, int, 0644);
-MODULE_PARM_DESC(rebind, "decoders whose filters moved: 1 stop/play, 2 + select source, 4 + stream type, 16 no pcr on the shadow, 32 the full start sequence, 64 the path stays after a dark period, 128 further decoders keep their pcr on the shadow; -1 = set per build target, with 32 where the driver has fast channel change devices");
+MODULE_PARM_DESC(rebind, "bitmask; -1 = per target");
 
 /* ---------------------------------------------------------------- state */
 
@@ -1048,7 +1048,7 @@ static const struct kernel_param_ops shadow_ops = {
 	.get = param_get_int,
 };
 module_param_cb(shadow, &shadow_ops, &shadow, 0644);
-MODULE_PARM_DESC(shadow, "demux node the decoder runs on while we descramble, -1 = one nobody else has used, near the middle, last = the last node; from the next channel change");
+MODULE_PARM_DESC(shadow, "node; -1 auto, last = last");
 static atomic_t dmx_inflight = ATOMIC_INIT(0);
 
 static u64 st_reads, st_bytes, st_writes, st_werrs;
@@ -1239,7 +1239,7 @@ static const struct kernel_param_ops test_cw_ops = {
 	.get = test_cw_get,
 };
 module_param_cb(test_cw, &test_cw_ops, NULL, 0644);
-MODULE_PARM_DESC(test_cw, "for testing, the next control word: a number of ms (100-5000) holds it back that long, \"bad\" makes it wrong");
+MODULE_PARM_DESC(test_cw, "testing only");
 
 /* under slotlock; the word is new */
 static void fake_word(const struct slot *s, int p, u8 *cw)
@@ -4449,10 +4449,10 @@ static bool mosaic_starting(void)
 #endif
 static int feed_wait = DMXCSA_FEED_WAIT_MS;
 module_param(feed_wait, int, 0644);
-MODULE_PARM_DESC(feed_wait, "ms what has come due waits at most for more before it goes to the decoder");
+MODULE_PARM_DESC(feed_wait, "ms");
 static int feed_kb;
 module_param(feed_kb, int, 0644);
-MODULE_PARM_DESC(feed_kb, "KB that go to the decoder at once at least, 0 = the family's own");
+MODULE_PARM_DESC(feed_kb, "KB, 0 = default");
 /* what goes out in one round of the worker at most, in ms of its time */
 #define OUT_BUDGET_MS	20
 #ifndef DMXCSA_FEED_BIG
@@ -5055,7 +5055,7 @@ static const struct kernel_param_ops tap_recording_ops = {
 	.get = tap_recording_get,
 };
 module_param_cb(tap_recording, &tap_recording_ops, NULL, 0644);
-MODULE_PARM_DESC(tap_recording, "1 = tap the service the way a recording does (pat first, started on its own), 0 = the usual way; set by hand, running taps are set up anew at once");
+MODULE_PARM_DESC(tap_recording, "0/1");
 
 /* ------------------------------------------------------ foreign readers */
 
@@ -7919,7 +7919,7 @@ module_init(dmxcsa_init);
 module_exit(dmxcsa_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("descramble csa-alt in the kernel, invisibly to userspace");
+MODULE_DESCRIPTION("DVB demux support");
 MODULE_VERSION(DMXCSA_VERSION);
 #ifdef DMXCSA_VFS_NS
 MODULE_INFO(import_ns, "VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");

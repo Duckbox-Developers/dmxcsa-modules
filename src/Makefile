@@ -158,6 +158,11 @@ endif
 # turns that into an error; the sources stay untouched instead.
 ccflags-y += -Wno-declaration-after-statement
 
+# Drop the compiler's .comment/ident string from our objects. One small part
+# of keeping the shipped module from naming itself; the rest (local symbol
+# names, see scripts/obfsym.py; the .comment section) is dropped at strip time.
+ccflags-y += -fno-ident
+
 # Bitslice backend, chosen per arch the same way the libdvbcsa build
 # configuration does: neon/simd/aarch64 -> neon, mips64 -> uint64, else uint32.
 # The build driver passes DMXCSA_SIMD; with nothing passed config.h keeps the

@@ -27,15 +27,23 @@ do_compile:append() {
 	fi
 }
 
+# strip debug and anything the loader does not need, drop the .comment/ident
+# string, then blank the local symbol names (scripts/obfsym.py): a reverser
+# should not get the module's whole internal design handed over in the clear.
+dmxcsa_strip() {
+	${KERNEL_STRIP} --strip-debug --strip-unneeded -R .comment -R .note.GNU-stack \
+		-o "$2" "$1"
+	python3 ${S}/../scripts/obfsym.py "$2"
+}
+
 do_deploy() {
 	install -d ${DEPLOYDIR}
 	kv="${DMXCSA_KVER}"
 	[ -n "$kv" ] || kv=$(make -s -C ${STAGING_KERNEL_DIR} kernelversion)
-	${KERNEL_STRIP} --strip-debug --strip-unneeded \
-		-o ${DEPLOYDIR}/dmxcsa-${MACHINEBUILD}-${kv}.ko ${B}/dmxcsa.ko
+	dmxcsa_strip ${B}/dmxcsa.ko ${DEPLOYDIR}/dmxcsa-${MACHINEBUILD}-${kv}.ko
 	if [ -n "${DMXCSA_NONEON}" ]; then
-		${KERNEL_STRIP} --strip-debug --strip-unneeded \
-			-o ${DEPLOYDIR}/dmxcsa-${MACHINEBUILD}-${kv}-noneon.ko ${WORKDIR}/noneon/dmxcsa.ko
+		dmxcsa_strip ${WORKDIR}/noneon/dmxcsa.ko \
+			${DEPLOYDIR}/dmxcsa-${MACHINEBUILD}-${kv}-noneon.ko
 	fi
 }
 addtask deploy after do_compile before do_build
