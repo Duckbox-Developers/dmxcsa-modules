@@ -88,8 +88,8 @@ extern u64 st_pes_ok, st_pes_bad;
 extern u64 st_memo_hit, st_memo_miss;
 /* where the time went since load, in ns: reading the tap, checking what came
  * and putting it on the line, taking it off, going through the packets, the
- * descrambling itself, the time stamps, the decoder's writes */
-enum { COST_READ, COST_CHECK, COST_TAKE, COST_RUN, COST_CSA, COST_STAMP, COST_FEED, COST_N };
+ * descrambling itself, the decoder's writes */
+enum { COST_READ, COST_CHECK, COST_TAKE, COST_RUN, COST_CSA, COST_FEED, COST_N };
 extern u64 cost_ns[COST_N], cost_batches, cost_lanes;
 
 /* what a viewer should be told, sent on as a uevent of the module */

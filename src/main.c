@@ -868,7 +868,6 @@ struct dpath {
 	struct mutex rd_lock;
 	struct file *tap, *dvr;
 	struct file *stc;	/* the shadow, for clock queries; under stclock */
-	int stc_shift_ms;	/* the decoder's time stamps moved on by this */
 	struct pbpath *live;	/* its delay and descramblers */
 	u16 tap_pid[MAX_TAP];
 	u8 tap_cc[MAX_TAP];	/* last continuity counter, TAP_CC_NONE = none yet */
@@ -1827,7 +1826,6 @@ struct pbpath {
 	bool decoder;			/* the shadow's feed, not a reader */
 	bool delayed;
 	int shift_pending;		/* raised, not yet in the pace's schedule */
-	int shift_ms;			/* what the decoder's timestamps are moved by */
 	struct tapwatch watch;		/* the tap, see tap_watch() */
 	struct pace pace;		/* the decoder's stream, see pace_out() */
 	bool pace_due;			/* its tap turned out to come in blocks */
@@ -2571,82 +2569,8 @@ static void restore(struct decf *d)
 	st_back++;
 }
 
-/*
- * A raise stops the stream to the decoder for as long as it buys, while the
- * box's clock runs on. Past that gap the stream would come back behind the
- * clock: the picture races to catch up and the sound counts as late for good.
- * A userspace descrambler sets the video up again at that point; we are
- * invisible to userspace, so the stream itself carries it instead - every clock
- * reference and every time stamp towards the decoder is moved on by what was
- * raised. To the
- * decoder the gap is then a reception drop-out, and the time line runs on.
- * Recordings keep the times they were sent with.
- */
-static u64 ts_get(const u8 *p)
-{
-	return ((u64)(p[0] & 0x0e) << 29) | ((u64)p[1] << 22) |
-	       ((u64)(p[2] & 0xfe) << 14) | ((u64)p[3] << 7) | (p[4] >> 1);
-}
-
-static void ts_put(u8 *p, u64 ts)
-{
-	p[0] = (p[0] & 0xf0) | ((ts >> 29) & 0x0e) | 1;
-	p[1] = ts >> 22;
-	p[2] = ((ts >> 14) & 0xfe) | 1;
-	p[3] = ts >> 7;
-	p[4] = ((ts << 1) & 0xfe) | 1;
-}
-
+/* a pcr or pes time stamp: 33 bits of 90 kHz */
 #define TS_MASK		((1ULL << 33) - 1)
-
-static void restamp(u8 *data, size_t len, int ms)
-{
-	u64 d = (u64)ms * 90;
-	size_t i;
-
-	for (i = 0; i + TS_LEN <= len; i += TS_LEN) {
-		u8 *pkt = data + i, *q;
-		int off = 4;
-
-		if (pkt[0] != 0x47)
-			continue;
-		if (pkt[3] & 0x20) {
-			u8 aflen = pkt[4];
-
-			/* a pcr: 33 bits of 90 kHz, then the 27 MHz extension */
-			if (aflen >= 7 && aflen <= 183 && (pkt[5] & 0x10)) {
-				u64 base = ((u64)pkt[6] << 25) | (pkt[7] << 17) |
-					   (pkt[8] << 9) | (pkt[9] << 1) | (pkt[10] >> 7);
-
-				base = (base + d) & TS_MASK;
-				pkt[6] = base >> 25;
-				pkt[7] = base >> 17;
-				pkt[8] = base >> 9;
-				pkt[9] = base >> 1;
-				pkt[10] = (pkt[10] & 0x7f) | ((base & 1) << 7);
-			}
-			off = 5 + aflen;
-		}
-		/* a pes header starts here, readable only once descrambled */
-		if (!(pkt[1] & 0x40) || !(pkt[3] & 0x10) || (pkt[3] & 0xc0) ||
-		    off + 14 > TS_LEN)
-			continue;
-		q = pkt + off;
-		if (q[0] || q[1] || q[2] != 1)
-			continue;
-		switch (q[3]) {
-		case 0xbc: case 0xbe: case 0xbf: case 0xf0: case 0xf1:
-		case 0xf2: case 0xf8: case 0xff:
-			continue;	/* streams without that header */
-		}
-		if ((q[6] & 0xc0) != 0x80)
-			continue;
-		if (q[7] & 0x80)
-			ts_put(q + 9, (ts_get(q + 9) + d) & TS_MASK);
-		if ((q[7] & 0xc0) == 0xc0 && off + 19 <= TS_LEN)
-			ts_put(q + 14, (ts_get(q + 14) + d) & TS_MASK);
-	}
-}
 
 /* where the driver will not let a decoder follow its filters, the decoders
  * fed by a node are stopped before the filters move and started after */
@@ -2737,7 +2661,6 @@ static void path_down(struct dpath *dp)
 	dp->live = NULL;
 	mutex_unlock(&dp->rd_lock);
 	path_free(live);
-	WRITE_ONCE(dp->stc_shift_ms, 0);
 	say("demux%d: decoder back on its own node", node);
 	WRITE_ONCE(dp->node, -1);
 	wake_up(&paths_wq);
@@ -4876,13 +4799,6 @@ static int worker_fn(void *arg)
 				live->shift_pending = 0;
 			}
 			path_run(live, (u8 *)dp->obuf, m);
-			if (live->shift_ms) {
-				u64 t = now_ns();
-
-				restamp((u8 *)dp->obuf, m, live->shift_ms);
-				cost_ns[COST_STAMP] += now_ns() - t;
-			}
-			WRITE_ONCE(dp->stc_shift_ms, live->shift_ms);
 			if (!live->pace.buf) {
 				feed(dp, dp->obuf, m);
 			} else {
@@ -5994,7 +5910,6 @@ static bool stc_ioctl(struct file *f, unsigned long arg, long *ret)
 {
 	struct dpath *dp = path_of(node_of(f));
 	struct file *sh = NULL;
-	int shift;
 
 	if (!dp)
 		return false;
@@ -6012,16 +5927,6 @@ static bool stc_ioctl(struct file *f, unsigned long arg, long *ret)
 	fput(sh);
 	if (*ret)
 		return false;
-	shift = READ_ONCE(dp->stc_shift_ms);
-	if (shift) {
-		struct dmx_stc stc;
-
-		if (copy_from_user(&stc, (void __user *)arg, sizeof(stc)))
-			return false;
-		stc.stc -= (u64)shift * 90 * (stc.base ? stc.base : 1);
-		if (copy_to_user((void __user *)arg, &stc, sizeof(stc)))
-			return false;
-	}
 	st_stc++;
 	return true;
 }
@@ -7126,13 +7031,12 @@ static void show_since_load(struct seq_file *m)
 	}
 	label(m, "time");
 	seq_printf(m, "read %llu, checked %llu, taken %llu, packets %llu, csa %llu,\n" CONT
-		   "stamps %llu, written %llu ms, %llu batches, %llu packets\n",
+		   "written %llu ms, %llu batches, %llu packets\n",
 		   div_u64(cost_ns[COST_READ], NSEC_PER_MSEC),
 		   div_u64(cost_ns[COST_CHECK], NSEC_PER_MSEC),
 		   div_u64(cost_ns[COST_TAKE], NSEC_PER_MSEC),
 		   div_u64(cost_ns[COST_RUN] - min(cost_ns[COST_RUN], cost_ns[COST_CSA]), NSEC_PER_MSEC),
 		   div_u64(cost_ns[COST_CSA], NSEC_PER_MSEC),
-		   div_u64(cost_ns[COST_STAMP], NSEC_PER_MSEC),
 		   div_u64(cost_ns[COST_FEED], NSEC_PER_MSEC), cost_batches, cost_lanes);
 	label(m, "readers");
 	seq_printf(m, "%llu reads, %llu bytes", st_rd_reads, st_rd_bytes);
