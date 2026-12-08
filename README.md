@@ -133,6 +133,8 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   full batches, or until it has waited 100 ms past the delay: 64 KB on
   HiSilicon and Amlogic, elsewhere enigma2's SoftCSA sizes, 32 KB and 4 KB
   while the sound is MPEG, whose Broadcom decoders run dry on large writes.
+  Not while the pace runs: the tap's blocks come due whole, and the rest of
+  one kept back came out as a late block of its own.
 - **On big and little cores the workers keep to the big ones.** Left to
   itself, the scheduler put them on the little cores, where a batch took twice
   as long. The little cores are known by their part numbers.
@@ -433,8 +435,8 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `pace_move` | 1 lets a block that comes late or close move the schedule back, so the lead grows for the rest of the service; 0 (default) keeps the lead set at the start; at once (writable) |
 | `tap_kb` | the tap's buffer in KB, 64-8192; from the next channel change. Defaults to 2048 (`tap-kb-<box>` in `src/Makefile` for another per box). A Vu+ driver hands over no more than the tap has room for, other drivers throw away a block that does not fit (writable) |
 | `tap_recording` | 1 sets the tap up the way a recording sets its own up, for drivers that feed only such a tap; a running tap is set up anew at once. Defaults to 0, 1 on u57 boxes (`tap-rec-<box>` in `src/Makefile`) (writable) |
-| `feed_kb` | the least the decoder gets in one write, in KB; 0 (default) is automatic: 32, 4 while the sound is MPEG, 64 where the build sets `DMXCSA_FEED_BIG` (HiSilicon, Amlogic); at most 64; at once (writable) |
-| `feed_wait` | ms what has come due waits for `feed_kb` to fill before it goes on anyway; defaults to 100, 20 on HiSilicon, where the sound comes about 100 ms ahead of its time on some services; at once (writable) |
+| `feed_kb` | the least the decoder gets in one write, in KB; 0 (default) is automatic: 32, 4 while the sound is MPEG, 64 where the build sets `DMXCSA_FEED_BIG` (HiSilicon, Amlogic); at most 64; not while the pace runs, which takes what is due as it comes; at once (writable) |
+| `feed_wait` | ms what has come due waits for `feed_kb` to fill before it goes on anyway; defaults to 100, 20 on HiSilicon, where the sound comes about 100 ms ahead of its time on some services; not while the pace runs; at once (writable) |
 | `relink` | 1 links csa-alt pids to their slot and takes them back after every filter start, for drivers that leave a freed pid channel on old keys. Defaults to 1 on Dreamboxes other than DreamOne and DreamTwo, 0 elsewhere (`relink-<box>` in `src/Makefile`) (writable) |
 | `test_cw` | for testing, the next new csa-alt word: a number of ms (100-5000) holds it back that long, `bad` makes it wrong; reading shows what is still waiting (writable) |
 

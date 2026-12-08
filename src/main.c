@@ -4401,6 +4401,10 @@ static bool mosaic_starting(void)
  * HiSilicon and Amlogic decoders take large pieces. Elsewhere - Broadcom - the
  * sizes are enigma2's SoftCSA ones: 32 KB, and 4 KB while the sound is MPEG,
  * whose decoders there have tiny buffers and run dry on large, rare writes.
+ *
+ * Not while the pace runs: it spreads its writes out in small pieces anyway,
+ * and the rest of a block kept back for the least would come out as a late
+ * block of its own.
  */
 #ifndef DMXCSA_FEED_WAIT_MS
 #define DMXCSA_FEED_WAIT_MS	100
@@ -4778,8 +4782,9 @@ static int worker_fn(void *arg)
 			u64 t = now_ns();
 
 			mutex_lock(&dp->rd_lock);
-			if (line_ready(&live->line, now_ns(), nd[live->node].ms, feed_min(),
-				       max(READ_ONCE(feed_wait), 0)))
+			if (line_ready(&live->line, now_ns(), nd[live->node].ms,
+				       live->pace.buf ? 1 : feed_min(),
+				       live->pace.buf ? 0 : max(READ_ONCE(feed_wait), 0)))
 				m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
 					      nd[live->node].ms);
 			mutex_unlock(&dp->rd_lock);
