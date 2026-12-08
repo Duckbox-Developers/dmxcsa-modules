@@ -318,6 +318,13 @@ static int pace_move;
 module_param(pace_move, int, 0644);
 MODULE_PARM_DESC(pace_move, "0/1");
 
+/* The lead the pace starts a path with, forced for testing. 0 sizes it from
+ * the tap's handover gaps as before, see pace_anchor(); a value sets that many
+ * ms (capped at PACE_LEAD_MAX) and takes effect on the next path, so a zap. */
+static int pace_lead_ms;
+module_param(pace_lead_ms, int, 0644);
+MODULE_PARM_DESC(pace_lead_ms, "ms, 0 = automatic");
+
 /* The tap's buffer. Most drivers hand the tap over whatever their own buffer
  * holds and need room for it; the Vu+ driver fills its buffer up to 376 KB and
  * hands over no more than the tap has room for, so a smaller one gives it
@@ -4158,15 +4165,15 @@ static u32 pace_block_size(void)
 
 /*
  * The schedule set up at the pcr at from, on the newest one after it. The
- * lead is what the driver takes from one block to the next on this very
- * service, measured once between its first two blocks, then taken 1.75x
- * with a 100 ms floor for headroom (capped at PACE_LEAD_MAX); it is set
- * when the path starts and stays: nothing in the running stream moves it.
+ * lead is the time one handover block of bytes plays at the rate in hand,
+ * taken 1.75x with a 100 ms floor for headroom (capped at PACE_LEAD_MAX);
+ * it is set when the path starts and stays: nothing in the running stream
+ * moves it.
  */
 static void pace_anchor(struct pace *pc, size_t from, u64 now)
 {
-	u64 last = 0, pcr;
-	size_t n;
+	u64 first = 0, last = 0, pcr;
+	size_t n, n_first = 0, n_last = 0;
 	bool any = false;
 
 	for (n = from; n + TS_LEN <= pc->len; n += TS_LEN) {
@@ -4178,18 +4185,42 @@ static void pace_anchor(struct pace *pc, size_t from, u64 now)
 		/* up to where the stream's clock jumps */
 		if (any && ((pcr - last) & TS_MASK) > 90 * 1000)
 			break;
+		if (!any) {
+			first = pcr;
+			n_first = n;
+		}
 		last = pcr;
+		n_last = n;
 		any = true;
 	}
 	if (!pc->lead_ms) {
-		int lead = pc->gap_ms ? pc->gap_ms : PACE_LEAD_MAX;
+		int forced = READ_ONCE(pace_lead_ms);
+		int lead;
 
-		/* the gap between the first two blocks is one noisy sample, and a
-		 * block's span over the pcr grows later in the run when the bit
-		 * rate dips; take 1.75x of the gap plus a 100 ms floor so the lead
-		 * still bridges a larger or growing block, capped so an unlucky
-		 * large first block cannot stretch the zap. */
-		lead = (lead + PACE_LEAD_PAD) * 7 / 4;
+		if (forced > 0) {
+			lead = forced;
+		} else {
+			/* The decoder coasts on one handover block, and a block is
+			 * about the same many bytes on every service of a driver -
+			 * only its span in time grows when the bit rate dips. Size
+			 * the lead from the block's bytes and the rate in hand (the
+			 * pcr span of what is buffered over its bytes), not from a
+			 * time gap that shrinks in bytes when the rate drops. 1.75x
+			 * plus a 100 ms floor leaves room for a dip, capped so an
+			 * unlucky measure cannot stretch the zap. */
+			u32 blk = pace_block_size();
+			u64 span = (last - first) & TS_MASK;
+			size_t bytes = n_last - n_first;
+
+			if (blk && any && span && span < 90 * 1000 && bytes) {
+				u64 ns = div_u64(div_u64(span * 100000, 9) * blk, bytes);
+
+				lead = (int)div_u64(ns, NSEC_PER_MSEC);
+			} else {
+				lead = pc->gap_ms ? pc->gap_ms : PACE_LEAD_MAX;
+			}
+			lead = (lead + PACE_LEAD_PAD) * 7 / 4;
+		}
 		pc->lead_ms = pc->start_ms = min(lead, PACE_LEAD_MAX);
 	}
 	pc->base_pcr = last;
