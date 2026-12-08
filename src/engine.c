@@ -4,11 +4,14 @@
  *
  * Two key registers per parity: the one in force, and one a word that came
  * too early waits in. A word that arrives while the output is still inside a
- * period the register in force opens has to wait; the first judgable payload
- * of a period proves the register, and a register that does not open it is
- * either past the period (the waiting word takes over) or has no word for it
- * yet (the period runs on, marked, and the delay it fell short by is
- * measured when a word does open it).
+ * period the register in force opens has to wait, and takes over when the
+ * next period of its parity starts coming out - with a long delay that is
+ * the usual way. So does one that arrives just after the output turned away
+ * from its parity, while stragglers of that period still come out. The
+ * first judgable payload of a period proves the register, and a register
+ * that does not open it is either past the period (the waiting word takes
+ * over) or has no word for it yet (the period runs on, marked, and the delay
+ * it fell short by is measured when a word does open it).
  *
  * What the ca hook sets is taken in at the start of every call, under the
  * module lock - so a word can never change in the middle of a batch.
@@ -31,6 +34,8 @@
 #define PROBE_LIMIT		8
 /* packets of the new parity in a row before the period counts as changed */
 #define PERIOD_MIN_PACKETS	8
+/* a crypto period lasts seconds: one left sooner was the parity flapping */
+#define PERIOD_MIN_MS		1000
 /* pids that have opened with a pes start; only those can condemn a word */
 #define PES_PIDS		8
 
@@ -40,7 +45,10 @@ struct parity_state {
 	u8 cw[8];				/* word in the register in force */
 	u8 cw_waiting[8];
 	u8 cw_judged[8];			/* last word a probe accepted */
-	u8 mode, mode_waiting;			/* the key table each was built with */
+	u8 cw_prev[8];				/* the word the one in force replaced */
+	u8 mode, mode_waiting, mode_prev;	/* the key table each was built with */
+	bool has_prev;
+	u64 cw_ns, cw_waiting_ns;		/* when each came in */
 	u64 period_start_ns;			/* when this period began coming out */
 	u64 word_late_ns;			/* a word came in while this period was out unopened */
 	int late_ms;				/* what this period ran short, until the boundary */
@@ -72,6 +80,8 @@ struct engine {
 	bool after_dark;			/* the last period no word opened */
 
 	struct dvbcsa_bs_key_s *scratch;	/* for trying a key on one packet */
+	u8 *orig;			/* debug: pes start payloads as they came, per batch place */
+	bool dec;			/* debug: the decoder's path, not a reader's */
 	struct dvbcsa_bs_batch_s batch[2][BATCH_MAX + 1];
 	u8 *hdr[2][BATCH_MAX];
 	u32 memo_ref[2][BATCH_MAX];	/* where its result goes, 0 = nowhere */
@@ -189,6 +199,8 @@ static void parity_reset(struct parity_state *st)
 	memset(st->cw_waiting, 0, 8);
 	memset(st->cw_judged, 0, 8);
 	st->mode = st->mode_waiting = 0;
+	st->has_prev = false;
+	st->cw_ns = st->cw_waiting_ns = 0;
 	st->period_start_ns = 0;
 	st->word_late_ns = 0;
 	st->late_ms = 0;
@@ -253,6 +265,7 @@ void engine_free(struct engine *e)
 	}
 	if (e->scratch)
 		dvbcsa_bs_key_free(e->scratch);
+	kfree(e->orig);
 	kfree(e);
 }
 
@@ -297,7 +310,8 @@ void engine_credit(struct engine *e, int ms)
 static void set_key(struct engine *e, int par, u8 mode, const u8 *cw)
 {
 	struct parity_state *st = &e->ps[par];
-	bool missing = false, had_word = st->live;
+	struct parity_state *now_out = &e->ps[par ^ 1];
+	bool missing = false, had_word = st->live, just_left;
 
 	/* an all-zero half is no word for this parity */
 	if (!memcmp(cw, zero_cw, 8))
@@ -311,15 +325,36 @@ static void set_key(struct engine *e, int par, u8 mode, const u8 *cw)
 		return;
 	}
 
+	/* the output has only just turned away from this parity: stragglers of
+	 * the period left still come out and need the word that opened it */
+	just_left = e->cur_parity == (par ^ 1) && now_out->period_start_ns &&
+		    (s64)(ktime_get_ns() - now_out->period_start_ns) < (s64)PERIOD_MIN_MS * NSEC_PER_MSEC;
+
 	/* once the word in force has opened the period coming out, it is still
 	 * needed there and a new one waits; before that, the new one is the
 	 * late word of this very period */
-	if (e->cur_parity == par && st->live && st->opened) {
+	if ((e->cur_parity == par || just_left) && st->live && st->opened) {
 		dmxcsa_key_set_ecm(mode, cw, st->waiting);
 		memcpy(st->cw_waiting, cw, 8);
 		st->mode_waiting = mode;
 		st->has_waiting = true;
+		st->cw_waiting_ns = ktime_get_ns();
+		if (just_left) {
+			missing = now_out->miss_pending;
+			now_out->miss_pending = false;
+		}
+		if (debug)
+			say("%s: %s cw waits for its period, %s",
+			    e->dec ? "decoder" : "reader", par ? "odd" : "even",
+			    just_left ? "stragglers of the one just left still come out" :
+			    "the output is still in the one before");
 	} else {
+		if (st->live) {
+			memcpy(st->cw_prev, st->cw, 8);
+			st->mode_prev = st->mode;
+			st->has_prev = true;
+		}
+		st->cw_ns = ktime_get_ns();
 		dmxcsa_key_set_ecm(mode, cw, st->key);
 		memcpy(st->cw, cw, 8);
 		st->mode = mode;
@@ -335,6 +370,10 @@ static void set_key(struct engine *e, int par, u8 mode, const u8 *cw)
 		 * no delay brings forward */
 		if (e->cur_parity == par && had_word && !st->word_late_ns)
 			st->word_late_ns = ktime_get_ns();
+		if (debug)
+			say("%s: %s cw in force, %s", e->dec ? "decoder" : "reader", par ? "odd" : "even",
+			    e->cur_parity != par ? "the output is in the other parity" :
+			    had_word ? "late for the period coming out" : "the first");
 
 		/* leave the run standing: only a word that opens the packets
 		 * coming out ends it, and the probe is what decides that */
@@ -469,27 +508,91 @@ static int payload_offset(const u8 *pkt)
 	return (pkt[3] & 0x20) ? 5 + pkt[4] : 4;
 }
 
-/* try a key on one payload: does a pes start code come out? */
-static bool probe_key(const struct dvbcsa_bs_key_s *key, const u8 *pkt, int off)
+/* try a key on a scrambled payload: does a pes start code come out? */
+static bool probe_payload(const struct dvbcsa_bs_key_s *key, const u8 *in, int len)
 {
 	struct dvbcsa_bs_batch_s one[2];
 	u8 scratch[TS_LEN];
-	int plen = TS_LEN - off;
 
-	if (off >= TS_LEN || plen < 4)
+	if (len < 4 || len > TS_LEN - 4)
 		return false;
-	memcpy(scratch, pkt + off, plen);
+	memcpy(scratch, in, len);
 	one[0].data = scratch;
-	one[0].len = plen;
+	one[0].len = len;
 	one[1].data = NULL;
 	one[1].len = 0;
 	dmxcsa_decrypt(key, one, 184, pbuf);
 	return scratch[0] == 0x00 && scratch[1] == 0x00 && scratch[2] == 0x01;
 }
 
+/* try a key on one packet's payload */
+static bool probe_key(const struct dvbcsa_bs_key_s *key, const u8 *pkt, int off)
+{
+	if (off >= TS_LEN)
+		return false;
+	return probe_payload(key, pkt + off, TS_LEN - off);
+}
+
+static s64 ms_ago(u64 then, u64 now)
+{
+	return then ? div_s64((s64)(now - then), NSEC_PER_MSEC) : -1;
+}
+
+/* debug: a pes start came out bad - which word would have opened it */
+static void bad_tell(struct engine *e, const struct slot *s, int p, const u8 *hdr,
+		     const u8 *q, const u8 *orig, int len)
+{
+	const struct parity_state *st = &e->ps[p], *ot = &e->ps[p ^ 1];
+	u64 now = ktime_get_ns();
+	char opens[64] = "";
+	unsigned long flags;
+	u8 newest[8], mode;
+	unsigned long jif;
+
+	spin_lock_irqsave(&slotlock, flags);
+	memcpy(newest, s->cw[p], 8);
+	mode = s->ecm_mode;
+	jif = s->cw_jif[p];
+	spin_unlock_irqrestore(&slotlock, flags);
+
+	if (!orig) {
+		snprintf(opens, sizeof(opens), " (not kept)");
+	} else {
+		if (probe_payload(st->key, orig, len))
+			strlcat(opens, " own", sizeof(opens));
+		if (st->has_waiting && probe_payload(st->waiting, orig, len))
+			strlcat(opens, " waiting", sizeof(opens));
+		if (ot->live && probe_payload(ot->key, orig, len))
+			strlcat(opens, " other-parity", sizeof(opens));
+		if (st->has_prev) {
+			dmxcsa_key_set_ecm(st->mode_prev, st->cw_prev, e->scratch);
+			if (probe_payload(e->scratch, orig, len))
+				strlcat(opens, " previous", sizeof(opens));
+		}
+		if (memcmp(newest, st->cw, 8) && memcmp(newest, zero_cw, 8)) {
+			dmxcsa_key_set_ecm(mode, newest, e->scratch);
+			if (probe_payload(e->scratch, orig, len))
+				strlcat(opens, " slot-newest", sizeof(opens));
+		}
+		if (!opens[0])
+			snprintf(opens, sizeof(opens), " none");
+	}
+	pr_info("dmxcsa: %s: bad pes start: pid %04x %s, word in force %lld ms old%s, slot's newest %u ms old%s; output in %s period for %lld ms (this parity's began %lld ms ago), turning %d/%u, opened %d, waiting %d; opens with:%s; bytes %02x %02x %02x %02x\n",
+		e->dec ? "decoder" : "reader", ts_pid(hdr), p ? "odd" : "even",
+		ms_ago(st->cw_ns, now), st->live ? "" : " (none)",
+		jiffies_to_msecs(jiffies - jif),
+		memcmp(newest, st->cw, 8) ? " (another)" : " (the same)",
+		e->cur_parity < 0 ? "no" : e->cur_parity ? "odd" : "even",
+		e->cur_parity < 0 ? -1 : ms_ago(e->ps[e->cur_parity].period_start_ns, now),
+		ms_ago(st->period_start_ns, now),
+		e->turning, e->turn_count, st->opened, st->has_waiting,
+		opens, q[0], q[1], q[2], q[3]);
+}
+
 /* a unit start must now carry a pes start code - the running proof that word
  * and table are right */
-static void pes_judge(const struct slot *s, int p, const u8 *hdr, const u8 *q)
+static void pes_judge(struct engine *e, const struct slot *s, int p, const u8 *hdr,
+		      const u8 *q, const u8 *orig, int len)
 {
 	if (!(hdr[1] & 0x40))
 		return;
@@ -498,10 +601,7 @@ static void pes_judge(const struct slot *s, int p, const u8 *hdr, const u8 *q)
 	} else {
 		st_pes_bad++;
 		if (debug)
-			pr_info("dmxcsa: bad pes start: pid %04x %s, word %u ms old, bytes %02x %02x %02x %02x\n",
-				ts_pid(hdr), p ? "odd" : "even",
-				jiffies_to_msecs(jiffies - s->cw_jif[p]),
-				q[0], q[1], q[2], q[3]);
+			bad_tell(e, s, p, hdr, q, orig, len);
 	}
 }
 
@@ -516,6 +616,13 @@ static void flush(struct engine *e, struct slot *s, int p)
 		return;
 	e->batch[p][n].data = NULL;
 	e->batch[p][n].len = 0;
+	/* debug: keep the pes starts as they came, to try other words on a bad one */
+	if (debug && !e->orig)
+		e->orig = kmalloc(BATCH_MAX * 184, GFP_KERNEL);
+	if (debug && e->orig)
+		for (i = 0; i < n; i++)
+			if (e->hdr[p][i][1] & 0x40)
+				memcpy(e->orig + i * 184, e->batch[p][i].data, e->batch[p][i].len);
 	t = ktime_get_ns();
 	dmxcsa_decrypt(e->ps[p].key, e->batch[p], 184, pbuf);
 	cost_ns[COST_CSA] += ktime_get_ns() - t;
@@ -531,19 +638,41 @@ static void flush(struct engine *e, struct slot *s, int p)
 			memcpy(m->out, e->batch[p][i].data, m->len);
 			m->ready = true;
 		}
-		pes_judge(s, p, e->hdr[p][i], e->batch[p][i].data);
+		pes_judge(e, s, p, e->hdr[p][i], e->batch[p][i].data,
+			  debug && e->orig ? e->orig + i * 184 : NULL, e->batch[p][i].len);
 	}
 }
+
+static void take_waiting(struct engine *e, int parity);
 
 static void enter_period(struct engine *e, int parity)
 {
 	struct parity_state *st = &e->ps[parity];
 	int late;
 
+	u64 now = ktime_get_ns();
+	int left = e->cur_parity;
+
 	/* the period ending went out without a word that opens it */
 	e->after_dark = e->periods && e->ps[e->cur_parity].run_dead;
 	e->cur_parity = parity;
-	st->period_start_ns = ktime_get_ns();
+	/* a word that came while the last period of this parity was still coming
+	 * out waited for this one: it takes over now, before the period's first
+	 * packet is descrambled, not once the probe has found the old word dead.
+	 * Not when the period left had only just begun: that is the parity
+	 * flapping back at a boundary, stragglers of the old period, and the
+	 * probe decides as before */
+	if (left < 0 || !e->ps[left].period_start_ns ||
+	    (s64)(now - e->ps[left].period_start_ns) >= (s64)PERIOD_MIN_MS * NSEC_PER_MSEC) {
+		if (debug && st->has_waiting)
+			say("%s: %s cw that waited takes over as its period starts",
+			    e->dec ? "decoder" : "reader", parity ? "odd" : "even");
+		take_waiting(e, parity);
+	} else if (debug && st->has_waiting) {
+		say("%s: parity flapped back to %s, the waiting word is left",
+		    e->dec ? "decoder" : "reader", parity ? "odd" : "even");
+	}
+	st->period_start_ns = now;
 	st->word_late_ns = 0;
 	st->opened = false;
 	st->probe_armed = true;
@@ -574,6 +703,10 @@ static void take_waiting(struct engine *e, int parity)
 	spare = st->key;
 	st->key = st->waiting;
 	st->waiting = spare;
+	memcpy(st->cw_prev, st->cw, 8);
+	st->mode_prev = st->mode;
+	st->has_prev = st->live;
+	st->cw_ns = st->cw_waiting_ns;
 	memcpy(st->cw, st->cw_waiting, 8);
 	st->mode = st->mode_waiting;
 	st->has_waiting = false;
@@ -689,10 +822,10 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 	}
 
 	if (late > 0 && catching_up)
-		say("%s cw arrived %d ms into its period, the first after a dark one: not counted",
-		    name, late);
+		say("%s: %s cw arrived %d ms into its period, the first after a dark one: not counted",
+		    e->dec ? "decoder" : "reader", name, late);
 	else if (late > 0)
-		say("%s cw arrived %d ms into its period", name, late);
+		say("%s: %s cw arrived %d ms into its period", e->dec ? "decoder" : "reader", name, late);
 	if (bad)
 		dmxcsa_event(DMXCSA_EV_BADCW, s->node);
 	if (bad && (++e->bad_reports <= 20 || !(e->bad_reports % 100)))
@@ -706,6 +839,7 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 
 	if (!s->used || s->algo != ALGO_CSA_ALT)
 		return;
+	e->dec = keep_unopened;
 	take_words(e, s);
 
 	for (i = 0; i + TS_LEN <= len; i += TS_LEN) {
@@ -735,11 +869,10 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 				e->turning = parity;
 				e->turn_count = 0;
 			}
-			if (++e->turn_count >= PERIOD_MIN_PACKETS) {
-				/* flush before the word changes */
-				flush(e, s, parity);
+			/* the packets of the new parity gathered while it turned are
+			 * the new period's own: they go out with its word */
+			if (++e->turn_count >= PERIOD_MIN_PACKETS)
 				enter_period(e, parity);
-			}
 		} else {
 			e->turn_count = 0;
 		}
@@ -771,7 +904,7 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 				st_memo_hit++;
 				s->pkts_done++;
 				st_descrambled++;
-				pes_judge(s, parity, pkt, pkt + off);
+				pes_judge(e, s, parity, pkt, pkt + off, NULL, 0);
 				continue;
 			}
 			e->memo_ref[parity][e->cnt[parity]] = 0;

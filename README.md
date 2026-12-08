@@ -374,7 +374,10 @@ even a late word to be there when they leave.
   same service keeps it; another service starts at 100 ms again.
 - A word for the parity coming out is the next period's once the word in
   force has opened the running one; until then it is the running period's
-  own, late word, takes over at once and is measured.
+  own, late word, takes over at once and is measured. The next period's word
+  waits and takes over as that period starts coming out, before its first
+  packet. So does a word that comes within a second after the output turned
+  away from its parity: stragglers of the period left still need the old one.
 - A raise stops the stream to the decoder for as long as it buys, while the
   box's clock runs on. The clock references and time stamps stay as they
   came: the decoder's clock runs on behind the wall, as at a fixed delay.
