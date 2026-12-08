@@ -319,8 +319,9 @@ module_param(pace_move, int, 0644);
 MODULE_PARM_DESC(pace_move, "0/1");
 
 /* The lead the pace starts a path with, forced for testing. 0 sizes it from
- * the tap's handover gaps as before, see pace_anchor(); a value sets that many
- * ms (capped at PACE_LEAD_MAX) and takes effect on the next path, so a zap. */
+ * the handover block's bytes at the rate in hand, see pace_anchor(); a value
+ * sets that many ms (capped at PACE_LEAD_MAX) and takes effect on the next
+ * path, so a zap. */
 static int pace_lead_ms;
 module_param(pace_lead_ms, int, 0644);
 MODULE_PARM_DESC(pace_lead_ms, "ms, 0 = automatic");
