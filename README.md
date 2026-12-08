@@ -376,13 +376,13 @@ even a late word to be there when they leave.
   force has opened the running one; until then it is the running period's
   own, late word, takes over at once and is measured.
 - A raise stops the stream to the decoder for as long as it buys, while the
-  box's clock runs on. A userspace descrambler sets the video up again at that
-  point; the module is invisible to the player, so it moves every clock
-  reference and time stamp towards the decoder on by what was raised instead.
-  To the decoder the gap is a reception drop-out and the time line runs on.
-  Recordings keep the times they were sent with. The clock the player asks for
-  on the node is moved back by the same amount, for a sound played from the
-  node itself.
+  box's clock runs on. The clock references and time stamps stay as they
+  came: the decoder's clock runs on behind the wall, as at a fixed delay.
+  Moved on by the raise, they were a jump in the time line the decoder's clock
+  on the slow mipsel boxes could not catch; the picture froze and burst. The
+  pace's schedule does move on by the raise, past the gap, so the lead it
+  keeps stays what it was set to at the start; left as it was, every block
+  came that much later than its due, and each raise ate the lead for good.
 
 ## Status and switches
 

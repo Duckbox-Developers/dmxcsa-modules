@@ -1826,7 +1826,7 @@ struct pbpath {
 	int node;
 	bool decoder;			/* the shadow's feed, not a reader */
 	bool delayed;
-	int shift_pending;		/* raised, not yet in the timestamps */
+	int shift_pending;		/* raised, not yet in the pace's schedule */
 	int shift_ms;			/* what the decoder's timestamps are moved by */
 	struct tapwatch watch;		/* the tap, see tap_watch() */
 	struct pace pace;		/* the decoder's stream, see pace_out() */
@@ -1969,11 +1969,14 @@ static void node_late(int node, int late, int parity, const u8 *cw)
 	n->raises++;
 	dmxcsa_event(DMXCSA_EV_RAISED, node);
 	late_note(node, parity, cw, late, was, want, LATE_RAISED);
-	/* TEST: no timestamp shift on a raise. Holding the data longer already
-	 * delays playback; leaving pcr/pts untouched lets the decoder's clock
-	 * run on behind the wall, as it does at a fixed delay (which plays
-	 * clean), instead of jumping its pcr by the raise, which the decoder's
-	 * clock on the slow mipsel boxes cannot catch and freeze-bursts on. */
+	/* No timestamp shift on a raise: leaving pcr/pts untouched lets the
+	 * decoder's clock run on behind the wall, as at a fixed delay, instead
+	 * of jumping its pcr by the raise, which the decoder's clock on the slow
+	 * mipsel boxes cannot catch and freeze-bursts on. The pace's schedule
+	 * does move on by it, past the gap: else every block comes that much
+	 * later than its due and the raise eats the lead for good. */
+	if (live_of(node))
+		live_of(node)->shift_pending += want - was;
 	say("demux%d: control word was %d ms late for a %d ms delay, raised to %d ms",
 	    node, late, was, want);
 	/* the gap moves the periods in flight along with it */
@@ -4860,14 +4863,17 @@ static int worker_fn(void *arg)
 			cost_ns[COST_TAKE] += now_ns() - t;
 			if (!m)
 				break;
-			/* packets past a raise carry it; a raise decided on
-			 * these very packets has its gap still ahead of them */
+			/* packets past a raise come that much later: the pace's
+			 * schedule moves on by it, their stamps stay. A raise
+			 * decided on these very packets has its gap still ahead
+			 * of them */
 			if (live->shift_pending) {
-				live->shift_ms += live->shift_pending;
-				live->shift_pending = 0;
+				if (live->pace.based)
+					live->pace.base_ns += (u64)live->shift_pending * NSEC_PER_MSEC;
 				if (debug)
-					say("demux%d: decoder time stamps moved on by %d ms",
-					    live->node, live->shift_ms);
+					say("demux%d: pace moved on by %d ms with the delay",
+					    live->node, live->shift_pending);
+				live->shift_pending = 0;
 			}
 			path_run(live, (u8 *)dp->obuf, m);
 			if (live->shift_ms) {
