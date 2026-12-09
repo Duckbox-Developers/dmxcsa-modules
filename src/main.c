@@ -1173,6 +1173,7 @@ struct dpath;
 static bool xout_up(struct dpath *dp, int k);
 static void xout_down(struct dpath *dp);
 static int node_minor(struct dvb_device *d, const char *kind);
+static bool dev_file(struct dvb_device *d, const char *kind);
 
 /* where the stream to the decoder lost data or ran late, for
  * /sys/module/dmxcsa/drops; noted under the lock */
@@ -5784,6 +5785,7 @@ static int hook_dmx(void)
 {
 	struct dvb_adapter *adaps[MAX_ADAPTERS];
 	int i, a, n, ret = 0, nodes = 0;
+	u32 reg = 0, nofile = 0;
 
 	for (i = 0; i < MAX_NODES; i++)
 		dmx_minor[i] = -1;
@@ -5824,14 +5826,41 @@ static int hook_dmx(void)
 			if (d->id < MAX_NODES) {
 				dmx_minor[d->id] = node_minor(d, "demux");
 				nodes = max_t(int, nodes, d->id + 1);
+				reg |= 1U << d->id;
+				if (!dev_file(d, "demux"))
+					nofile |= 1U << d->id;
 			}
+		}
+	}
+	/*
+	 * A node the driver registers without a device file cannot be opened,
+	 * by userspace nor by us: a static /dev may hold fewer nodes than the
+	 * driver has (the ufs910's Titan image has demux0 and 1 of 4). Without
+	 * any file /dev is not filled yet, and the nodes are taken as they are.
+	 */
+	if (nofile && nofile != reg) {
+		for (i = 0; i < nodes; i++) {
+			if (!(nofile & (1U << i)))
+				continue;
+			dmx_minor[i] = -1;
+			say("demux%d has no device file, it is left out", i);
 		}
 	}
 	/* "last", given at load or built in for a box whose driver leads only
 	 * the last node to its decoder */
 	if (shadow == SHADOW_LAST) {
-		shadow = nodes > 1 ? nodes - 1 : -1;
+		for (shadow = nodes - 1; shadow > 0 && dmx_minor[shadow] < 0; shadow--)
+			;
+		if (shadow < 1)
+			shadow = -1;
 		shadow_fixed = shadow >= 0;
+	}
+	/* the middle, or the node next to it that has a file */
+	for (i = 0; shadow < 0 && i < nodes; i++) {
+		int m = nodes / 2 + ((i & 1) ? (i + 1) / 2 : -(i / 2));
+
+		if (m >= 1 && m < nodes && dmx_minor[m] >= 0)
+			shadow = m;
 	}
 	if (shadow < 0)
 		shadow = nodes / 2;
@@ -7133,6 +7162,19 @@ static int node_minor(struct dvb_device *d, const char *kind)
 	if (minor != d->minor)
 		pr_info("dmxcsa: %s %d has minor %d, its device says %d\n", kind, d->id, minor, d->minor);
 	return minor;
+}
+
+/* whether the device has its file under /dev */
+static bool dev_file(struct dvb_device *d, const char *kind)
+{
+	char name[64];
+	struct path p;
+
+	snprintf(name, sizeof(name), "/dev/dvb/adapter%d/%s%d", d->adapter->num, kind, d->id);
+	if (kern_path(name, LOOKUP_FOLLOW, &p))
+		return false;
+	path_put(&p);
+	return true;
 }
 
 static struct file *open_dev(const char *kind, int nr, int flags)
