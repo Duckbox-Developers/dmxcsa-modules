@@ -3050,17 +3050,16 @@ static void feed_resume(int node)
 static u64 st_xdrop;
 
 /*
- * The decoder's sound runs dry when nothing comes for longer than the sound
- * arrives ahead of its time - about 100 ms on some services. So the longest
- * pause between two writes to the playing service's decoder is kept, and how
- * many pauses ran over 50 and 100 ms; one of OUT_PAUSE_TELL_MS and more is
- * told in the kernel log and among the drops, to set beside what the picture
- * did.
+ * A pause between two writes is not what is heard: the decoder holds what
+ * came ahead of its time and plays on from that. Hundreds of pauses over 50
+ * and 100 ms went unheard on a gbquad4kpro and a Spark7162. So only the
+ * longest pause to the playing service's decoder is kept, and one of
+ * OUT_PAUSE_TELL_MS and more, which no decoder bridges, is told in the kernel
+ * log and among the drops.
  */
-#define OUT_PAUSE_TELL_MS	100
+#define OUT_PAUSE_TELL_MS	500
 #define OUT_PAUSE_IGNORE_MS	3000	/* longer: a dark period or a hold, not a pause */
 static unsigned int st_out_pause_ms;
-static u64 st_out_pause50, st_out_pause100;
 
 static void out_pause(struct dpath *dp)
 {
@@ -3072,11 +3071,7 @@ static void out_pause(struct dpath *dp)
 		if (ms < OUT_PAUSE_IGNORE_MS) {
 			if (ms > st_out_pause_ms)
 				WRITE_ONCE(st_out_pause_ms, ms);
-			if (ms >= 50)
-				st_out_pause50++;
-			if (ms >= 100)
-				st_out_pause100++;
-			if (debug && ms >= 50 && ms < OUT_PAUSE_TELL_MS)
+			if (debug && ms >= 100 && ms < OUT_PAUSE_TELL_MS)
 				pr_info("dmxcsa: demux%d: decoder unfed for %u ms\n", dp->node, ms);
 			if (ms >= OUT_PAUSE_TELL_MS) {
 				drop_note(dp->node, DROP_UNFED, 1, 0, (int)ms, 0);
@@ -6508,8 +6503,6 @@ static void stats_zap(int node)
 	st_read_slow_ms = 0;
 	st_read_waiting = 0;
 	st_out_pause_ms = 0;
-	st_out_pause50 = 0;
-	st_out_pause100 = 0;
 	/* the time over the change of service is no pause */
 	for (i = 0; i < MAX_PATHS; i++)
 		paths[i].wrote_ns = 0;
@@ -6926,9 +6919,7 @@ static void show_service(struct seq_file *m, int npaths, const char *video)
 	label(m, "io");
 	seq_printf(m, "%llu reads (%llu MB, %u.%u Mbit/s), %llu writes, %llu write errors\n",
 		   d.reads, d.bytes >> 20, kbit / 1000, kbit % 1000 / 100, d.writes, d.werrs);
-	seq_printf(m, CONT "decoder unfed at most %u ms, %llu times over 50 ms, %llu over 100 ms\n",
-		   READ_ONCE(st_out_pause_ms), READ_ONCE(st_out_pause50),
-		   READ_ONCE(st_out_pause100));
+	seq_printf(m, CONT "longest pause to the decoder %u ms\n", READ_ONCE(st_out_pause_ms));
 }
 
 /* under the lock */
