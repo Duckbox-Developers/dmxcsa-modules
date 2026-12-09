@@ -248,6 +248,30 @@ struct stm_mark {
 	unsigned int lag_ms;		/* how far the stream runs behind */
 };
 
+unsigned long dmxcsa_ksym(const char *name);
+
+/* the tap from a nexus recpump of our own, see nexus_tap.c */
+struct nxtap;
+#ifndef __sh__
+int nx_init(void);
+void nx_exit(void);
+bool nx_usable(void);
+int nx_band(int node, int src, int dvr_base);
+struct nxtap *nx_open(int band);
+void nx_close(struct nxtap *t);
+int nx_pids(struct nxtap *t, const u16 *want, int n);
+ssize_t nx_read(struct nxtap *t, char *buf, size_t len);
+#else
+static inline int nx_init(void) { return 0; }
+static inline void nx_exit(void) { }
+static inline bool nx_usable(void) { return false; }
+static inline int nx_band(int node, int src, int dvr_base) { return -1; }
+static inline struct nxtap *nx_open(int band) { return NULL; }
+static inline void nx_close(struct nxtap *t) { }
+static inline int nx_pids(struct nxtap *t, const u16 *want, int n) { return -ENODEV; }
+static inline ssize_t nx_read(struct nxtap *t, char *buf, size_t len) { return -ENODEV; }
+#endif
+
 #ifdef __sh__
 int stm_pti_init(void);
 void stm_pti_exit(void);

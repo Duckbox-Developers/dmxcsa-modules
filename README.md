@@ -133,8 +133,6 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   full batches, or until it has waited 100 ms past the delay: 64 KB on
   HiSilicon and Amlogic, elsewhere enigma2's SoftCSA sizes, 32 KB and 4 KB
   while the sound is MPEG, whose Broadcom decoders run dry on large writes.
-  Not while the pace runs: the tap's blocks come due whole, and the rest of
-  one kept back came out as a late block of its own.
 - **On big and little cores the workers keep to the big ones.** Left to
   itself, the scheduler put them on the little cores, where a batch took twice
   as long. The little cores are known by their part numbers.
@@ -178,9 +176,9 @@ byte-identical to upstream and can be refreshed without carrying a patch.
 - **A mosaic is fed once all its windows run.** On a Broadcom driver a window
   of a mosaic started on its tuner while the playpump fed the others took the
   box down. While the decoders are in a mosaic, no dvr is written until four
-  of them play and none runs on the scrambled packets of its tuner; the pace
-  then starts anew. A mosaic whose pictures userspace feeds from the readers,
-  with only the sound on a decoder, is not held.
+  of them play and none runs on the scrambled packets of its tuner. A mosaic
+  whose pictures userspace feeds from the readers, with only the sound on a
+  decoder, is not held.
 - **A further decoder can keep its clock on its shadow.** Where the clock
   filter is held off the shadow, the path's own decoder runs by its sound; on
   one driver the windows of a mosaic have none and stuttered without their
@@ -207,24 +205,6 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   than by a worker of the kernel later. Drivers tie what a file sets up to the
   process it was set up in: on a Vu+, a restart of enigma2 took the pids off a
   tap of ours that was still open.
-- **The pace lead is one block's bytes at the rate in hand.** The schedule
-  hangs on the newest pcr in hand; the next block comes about a block later, as
-  long as the driver takes to fill one at the service's rate. A block is about
-  the same many bytes on every service of a driver, only its span in time grows
-  when the rate drops. So the lead is the time one block - its size learned
-  from the blocks before, any service's - plays at the rate in hand (the pcr
-  span of what is buffered over its bytes), 1.75x with 100 ms on top, at most
-  2000 ms, set when the path starts and kept. Taken from the gap between the
-  first two blocks, it was one noisy sample: the same service got another lead
-  on every zap, and a gap in ms shrinks in bytes when the rate drops. The first
-  picture after a zap comes about a lead later.
-- **Each block is checked as it comes.** Its first pcr is set against the
-  schedule when the block comes in; one due in less than 20 ms, late already or
-  only close, is counted. The schedule stays as set up at the start: a late
-  block goes out at once and the decoder's own stock bridges it. Moved back by
-  what a block lacked, the decoder went without data that long and kept that
-  much less in hand for good. Checked only as it went out, a block was
-  counted late once the decoder had waited for it, and from 70 ms only.
 - **A pid let go elsewhere sets the tap up again.** Some drivers keep one pid
   channel per pid and hand it to every filter on it: when somebody else's pes
   filter on a pid of our tap was closed, the pid left the tap too, while the
@@ -246,27 +226,21 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   plain csa service that shares a pid with it must stay on the hardware: a
   decoder counts as ours only where its other filters, the sound beside the
   picture, are in the same slot.
-- **Some drivers hand the tap over in blocks.** A second of the stream at once
-  and then nothing starves the small buffers of the sound decoder. Behind such
-  a tap the decoder's stream goes on paced by its pcr, the packets between two
-  pcrs evenly in between, as the tuner would hand them over, a lead behind.
-  Not every decoder takes it: the
-  et9x00 hands over in blocks too, but its decoder ran dry on the pace and
-  repeated frames, while fed what has come due at once it plays clean. There
-  the pace is off, and on the et5x00 and et6x00 with drivers of the same
-  Xtrend release. On the bcm7405 Dreamboxes (dm800sev2 and its siblings) the
-  blocks come late too often: each moves the pace back for good, the lead
-  grows by seconds until the pace drops packets, so it is off there as well
-  (`pace-<box>` in `src/Makefile`).
-- **The tap's buffer stays at 2048 KB on a Vu+ too.** The Vu+ driver waits
-  until its record buffer holds 376 KB and then hands over no more than the
-  tap has room for, the rest at the next round. A smaller tap gives shorter
-  blocks, but what stays behind in the driver grows older as the bitrate
-  falls: on a vuuno4k with a 256 KB tap the blocks came 600-850 ms late
-  against a lead of 558 ms, with 2048 KB none came late. Other drivers throw
-  away a block the tap has no room for (a Gigablue went silent below about
-  200 KB). `tap-kb-<box>` in `src/Makefile` is left for a box that needs
-  another size.
+- **On the Broadcom Nexus boxes the tap is a recpump of our own.** The Vu+
+  and Gigablue drivers record a tap through a Nexus recpump that hands over
+  only once 376 KB (Vu+) or 188 KB (Gigablue) piled up: made for a disk, a
+  second of the stream at once and then nothing, which starved the small
+  buffers of the sound decoder. Both export the Nexus api, Gigablue from a
+  module of its own: a recpump of our own on the parser band of the service's
+  demux, read every few ms, brings the same packets in pieces of a few KB. The
+  Vu+ driver has a parser band per tuner (the tuner's number plus 4),
+  Gigablue's one per demux node, of its number. Nothing of the driver is
+  changed. On a vuuno4k the first packets after a zap came 61 ms after the
+  video decoder stopped instead of 444 ms, the first write to the decoder
+  204 ms after instead of 725 ms.
+- **The tap's buffer stays at 2048 KB.** Some drivers throw away a block the
+  tap has no room for (a Gigablue went silent below about 200 KB).
+  `tap-kb-<box>` in `src/Makefile` is left for a box that needs another size.
 
 ## Building
 
@@ -287,7 +261,6 @@ belong in the build matrix, not in the sources:
 |---|---|
 | `DMXCSA_SIMD` | bitslice backend: `neon`, `uint64` or `uint32`, passed as a make variable (the Makefile turns it into the matching `-DDVBCSA_USE_*`). arm64, and 32-bit arm with kernel NEON, use `neon`; 32-bit arm without kernel NEON, and mips, use `uint32`. With nothing passed, `config.h` keeps the generic 64-bit word. |
 | `-DDMXCSA_REBIND=<bits>` | what is replayed on a decoder whose filters moved (see the `rebind` switch). The combination a target needs depends on its decoder driver; `0` (or `64` alone) leaves the decoder hooks out entirely. |
-| `-DDMXCSA_PACE=0` | for boxes whose decoder does not take the pace (see the `pace` switch). |
 | `-DDMXCSA_TAP_KB=<kb>` | the tap's buffer in KB, for a box that needs another than 2048 (see the `tap_kb` switch). |
 | `-DDMXCSA_SHADOW_LAST` | for boxes whose driver leads only the last demux node to its decoder: the shadow is that node (see the `shadow` switch). |
 | `-DDMXCSA_RELINK=1` | for drivers that leave a freed pid channel on old keys (see the `relink` switch). |
@@ -384,17 +357,14 @@ even a late word to be there when they leave.
   box's clock runs on. The clock references and time stamps stay as they
   came: the decoder's clock runs on behind the wall, as at a fixed delay.
   Moved on by the raise, they were a jump in the time line the decoder's clock
-  on the slow mipsel boxes could not catch; the picture froze and burst. The
-  pace's schedule does move on by the raise, past the gap, so the lead it
-  keeps stays what it was set to at the start; left as it was, every block
-  came that much later than its due, and each raise ate the lead for good.
+  on the slow mipsel boxes could not catch; the picture froze and burst.
 
 ## Status and switches
 
 `/proc/dmxcsa` is laid out in sections, a label and its value on each line:
 the state and the settings in force; the counters since the module was
 loaded; the same counters for the service now playing, since it came up, with
-its delay, line, tap and pace; the decoder filters; the readers (recordings,
+its delay, line and tap; the decoder filters; the readers (recordings,
 timeshift, streams); and the slots with their keys, key table (`wait` until
 the first pes start has shown it), pids and packets. `bad` pes starts should
 stay 0. A path set up anew for the same service - after a dark period, or when
@@ -408,7 +378,7 @@ For userspace, under `/sys/module/dmxcsa/`:
 | `shadows` | for each node whose decoder runs on a shadow `<node>:<shadow>`, e.g. `0:10`; there the stream is clear, for readers such as bitrate or audio channel detection. Only the node's own decoder, not further ones |
 | `latecw` | the last 16 control words that came late, a line each, oldest first: the local time the softcam's log has, the date as ISO (`2026-12-01 21:55:49`, the zone of `/etc/localtime`), the word as `cw=` in upper case hex as in that log, `late=<ms>ms`, `delay=<ms>ms` or `<before>><after>ms`, `result=raised\|limit\|max\|fixed` (raised; more than the delay can take; at its ceiling; set by hand), `buffer=<used>/<size>KB` of the delay line then, and the service's `video=` and `audio=` pids |
 | `badcw` | the last 16 control words that came but did not open their period, as in `latecw`: the time, `cw=` and the service's `video=` and `audio=` pids. A word that only came late is in `latecw` |
-| `drops` | the last 16 times the stream to the decoder lost data or ran late, one line per kind and second: the time, `kind=` with `count=` and `kb=`, and `video=` `audio=`. Kinds: `tap-overflow` (the driver's tap buffer ran over), `tap-gap` (packets missing from the driver already), `line-full` (the delay line full, with `buffer=<used>/<size>KB`), `line-skip` (its head too old, skipped), `pace-full` (the pace buffer full, with `lead=`), `pace-late` (a block later than its pace, with `late=` `lead=`; nothing lost, but a stall), `write-fail` (the decoder took nothing, with `error=`), `further` (a further decoder's dvr full), `decoder-unfed` (nothing written to the decoder for 100 ms up to 3 s, with `longest=`; longer counts as a dark period) |
+| `drops` | the last 16 times the stream to the decoder lost data or ran late, one line per kind and second: the time, `kind=` with `count=` and `kb=`, and `video=` `audio=`. Kinds: `tap-overflow` (the driver's tap buffer ran over), `tap-gap` (packets missing from the driver already), `line-full` (the delay line full, with `buffer=<used>/<size>KB`), `line-skip` (its head too old, skipped), `write-fail` (the decoder took nothing, with `error=`), `further` (a further decoder's dvr full), `decoder-unfed` (nothing written to the decoder for 100 ms up to 3 s, with `longest=`; longer counts as a dark period) |
 
 All five wake whoever waits on them (`POLLPRI`) when they change; read them
 again from the start then. The `shadow` parameter reads the node asked for or,
@@ -426,16 +396,14 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 |---|---|
 | `enabled` | 0 keeps the module out entirely; default 1 (writable) |
 | `delay` | playback delay in ms: -1 automatic (default), 0 off, up to 5000 fixed; read when a service starts (writable) |
-| `debug` | 1 logs table probes, bad pes starts, delay details, late pace blocks and decoder pauses from 50 ms (from 100 ms they are always logged), 2 also every pes filter, every command to the audio and video decoder and every demux start, stop and source, 3 also every ca call; default 0 (writable) |
+| `debug` | 1 logs table probes, bad pes starts, delay details and decoder pauses from 50 ms (from 100 ms they are always logged), 2 also every pes filter, every command to the audio and video decoder and every demux start, stop and source, 3 also every ca call; default 0 (writable) |
 | `shadow` | the demux node the decoder runs on; -1 (default) takes one nobody else has set a source on, near the middle, and gets its dvr as source each time; on boxes whose driver leads only the last node to the decoder (`shadow-<box> := last` in `src/Makefile`: osmini, osminiplus) that one. A node set while running is taken from the next channel change on, to try one a driver leads to its decoder; -1 picks again, `last` takes the last node, also at load (`modprobe dmxcsa shadow=last`) (writable) |
 | `adapter` | the dvb adapter, 0 (load time only) |
 | `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence, 64 the path is not set up anew after a dark period (for drivers where stopping the clock filter stops the system time until userspace starts the picture again), 128 with 16 a further decoder (picture in picture, window of a mosaic) still gets its clock reference on its shadow, from the next channel change on; -1 (default) takes the build target's value - 23 Broadcom, 55 HiSilicon, 17 the other Dreamboxes, 64 Amlogic, 0 others - and adds 32 where the driver has fast channel change devices, whose decoders stay paused after a player paused them (55 on the Vu+ Uno 4K); reading gives the value in force; 128 is never set by itself. The decoder hooks are put in at load only when a bit other than 64 is set (writable) |
-| `pace` | 1 paces the decoder's stream by its pcr behind a tap that hands over in blocks, 0 never; from the next channel change. Defaults to 1, 0 where a decoder does not take it (`pace-<box>` in `src/Makefile`: et5x00, et6x00, et9x00, dm500hd, dm500hdv2, dm7020hd, dm7020hdv2, dm800se, dm800sev2) (writable) |
-| `pace_lead_ms` | how far ahead the pace feeds the decoder, in ms; 0 (default) sizes it from one handover block's bytes at the rate in hand, 1.75x with 100 ms on top, at most 2000; a number fixes it, at most 2000. The first picture after a channel change comes about that much later; from the next channel change (writable) |
 | `tap_kb` | the tap's buffer in KB, 64-8192; from the next channel change. Defaults to 2048 (`tap-kb-<box>` in `src/Makefile` for another per box). A Vu+ driver hands over no more than the tap has room for, other drivers throw away a block that does not fit (writable) |
 | `tap_recording` | 1 sets the tap up the way a recording sets its own up, for drivers that feed only such a tap; a running tap is set up anew at once. Defaults to 0, 1 on u57 boxes (`tap-rec-<box>` in `src/Makefile`) (writable) |
-| `feed_kb` | the least the decoder gets in one write, in KB; 0 (default) is automatic: 32, 4 while the sound is MPEG, 64 where the build sets `DMXCSA_FEED_BIG` (HiSilicon, Amlogic); at most 64; not while the pace runs, which takes what is due as it comes; at once (writable) |
-| `feed_wait` | ms what has come due waits for `feed_kb` to fill before it goes on anyway; defaults to 100, 20 on HiSilicon, where the sound comes about 100 ms ahead of its time on some services; not while the pace runs; at once (writable) |
+| `feed_kb` | the least the decoder gets in one write, in KB; 0 (default) is automatic: 32, 4 while the sound is MPEG, 64 where the build sets `DMXCSA_FEED_BIG` (HiSilicon, Amlogic); at most 64; at once (writable) |
+| `feed_wait` | ms what has come due waits for `feed_kb` to fill before it goes on anyway; defaults to 100, 20 on HiSilicon, where the sound comes about 100 ms ahead of its time on some services; at once (writable) |
 | `relink` | 1 links csa-alt pids to their slot and takes them back after every filter start, for drivers that leave a freed pid channel on old keys. Defaults to 1 on Dreamboxes other than DreamOne and DreamTwo, 0 elsewhere (`relink-<box>` in `src/Makefile`) (writable) |
 | `test_cw` | for testing, the next new csa-alt word: a number of ms (100-5000) holds it back that long, `bad` makes it wrong; reading shows what is still waiting (writable) |
 
