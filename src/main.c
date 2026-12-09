@@ -1283,16 +1283,16 @@ static struct {
 
 static int test_cw_set(const char *val, const struct kernel_param *kp)
 {
-	char buf[16];
+	char buf[16], *s;
 	int ms;
 
 	strlcpy(buf, val, sizeof(buf));
-	strim(buf);
-	if (!strcmp(buf, "bad")) {
+	s = strim(buf);
+	if (!strcmp(s, "bad")) {
 		WRITE_ONCE(test_bad, true);
 		return 0;
 	}
-	if (kstrtoint(buf, 10, &ms) || ms < 100 || ms > MAX_DELAY_MS)
+	if (kstrtoint(s, 10, &ms) || ms < 100 || ms > MAX_DELAY_MS)
 		return -EINVAL;
 	WRITE_ONCE(test_hold_ms, ms);
 	return 0;
