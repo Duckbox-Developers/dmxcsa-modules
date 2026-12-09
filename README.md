@@ -317,6 +317,40 @@ modules repo set it up as well and remove `/etc/modules-load.d/*dmxcsa*.conf`
 and `/etc/modprobe.d/dmxcsa.conf`: a second way to load would race the dvb
 driver.
 
+The SH4 images of the Neutrino and Titan world have no such init scripts;
+there the module goes where their own boot loads extra modules, after the
+STM drivers (`pti`, `stmdvb`, `player2`) and before the softcam and the
+player. The module of the box (`ufs910`, `ufs912`, `ufs913`, `ufs922`, ...)
+is copied to the box as `dmxcsa.ko` first:
+
+- **Neutrino** (DDT, BPanther): rcS loads every line of
+  `/var/etc/modules.extra` with `insmod` right after `player2`:
+
+  ```sh
+  mkdir -p /var/etc/dmxcsa
+  cp /tmp/dmxcsa-<version>-<box>.ko /var/etc/dmxcsa/dmxcsa.ko
+  grep -qx /var/etc/dmxcsa/dmxcsa.ko /var/etc/modules.extra 2>/dev/null ||
+  	echo /var/etc/dmxcsa/dmxcsa.ko >> /var/etc/modules.extra
+  ```
+
+- **Titan:** `/var/etc/autostart/start.sh` loads the drivers in
+  `startPlayer`; the module is loaded on the line after it. `/mnt/config`
+  outlasts a restart, `/tmp` does not:
+
+  ```sh
+  mkdir -p /mnt/config/dmxcsa
+  cp /tmp/dmxcsa-<version>-<box>.ko /mnt/config/dmxcsa/dmxcsa.ko
+  grep -q mnt/config/dmxcsa /var/etc/autostart/start.sh ||
+  	sed -i '/^[[:space:]]*startPlayer[[:space:]]*$/a insmod /mnt/config/dmxcsa/dmxcsa.ko' /var/etc/autostart/start.sh
+  ```
+
+  Where `startPlayer` is called with arguments the `sed` finds no line; the
+  `insmod` line then goes after it by hand. The ufs910 restarts with
+  `init 6` (`reboot` only halts it).
+
+An update replaces `dmxcsa.ko` and restarts the box; to remove it, the line
+goes from `modules.extra` or `start.sh` and the directory with it.
+
 Module options are not set in `/etc/modprobe.d`. The defaults are worked out
 per build target and at load; to try another value, write it to
 `/sys/module/dmxcsa/parameters/` (until the next restart).
