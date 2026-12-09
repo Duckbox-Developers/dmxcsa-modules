@@ -3349,7 +3349,9 @@ static bool dec_keyed(const struct decf *d)
  * Learns ca_off: a decoder whose pid no ca node of its own number holds, while
  * the next ca node holds it and no decoder runs on the demux of that number,
  * belongs to a ca client counting its ca nodes from 1. Once set it stays, the
- * ca client does not change its count while it runs.
+ * ca client does not change its count while it runs. Only the STM boxes have
+ * such a client (oscam's ufs910, duckbox and dbox2 box types); elsewhere a
+ * recording of the service on the next demux could look the same.
  */
 int ca_off;
 
@@ -3359,7 +3361,7 @@ static void learn_ca_off(void)
 	int i, j, k, node;
 	bool found = false;
 
-	if (ca_off)
+	if (ca_off || !stm_pti_active())
 		return;
 	spin_lock_irqsave(&slotlock, flags);
 	for (i = 0; i < MAX_DEC && !found; i++) {
