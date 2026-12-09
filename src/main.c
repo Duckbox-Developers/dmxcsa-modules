@@ -1251,7 +1251,7 @@ static struct slot *slot_for_pid(int node, u16 pid)
 	int i, j;
 
 	for (i = 0; i < MAX_SLOTS; i++) {
-		if (!slots[i].used || slots[i].node != node || !ours(&slots[i]))
+		if (!slots[i].used || slot_dmx(&slots[i]) != node || !ours(&slots[i]))
 			continue;
 		for (j = 0; j < slots[i].npid; j++)
 			if (slots[i].pid[j] == pid)
@@ -1266,7 +1266,7 @@ static bool node_has_alt(int node)
 	int i;
 
 	for (i = 0; i < MAX_SLOTS; i++)
-		if (slots[i].used && slots[i].node == node &&
+		if (slots[i].used && slot_dmx(&slots[i]) == node &&
 		    slots[i].npid && ours(&slots[i]))
 			return true;
 	return false;
@@ -1579,7 +1579,7 @@ static void relink_node(int node)
 		return;
 	spin_lock_irqsave(&slotlock, flags);
 	for (i = 0; i < MAX_SLOTS; i++) {
-		if (!slots[i].used || slots[i].node != node || !ours(&slots[i]))
+		if (!slots[i].used || slot_dmx(&slots[i]) != node || !ours(&slots[i]))
 			continue;
 		for (j = 0; j < slots[i].npid && n < ARRAY_SIZE(on); j++) {
 			on[n].pid = slots[i].pid[j];
@@ -1591,7 +1591,7 @@ static void relink_node(int node)
 	if (!n)
 		return;
 
-	f = open_dev("ca", node, O_RDWR | O_NONBLOCK);
+	f = open_dev("ca", node + ca_off, O_RDWR | O_NONBLOCK);
 	if (!f)
 		return;
 	for (i = 0; i < ncah; i++)
@@ -1606,7 +1606,7 @@ static void relink_node(int node)
 	own_close(f);
 	st_relinks += n;
 	if (debug >= 3)
-		say("ca%d: %d pids relinked", node, n);
+		say("ca%d: %d pids relinked", node + ca_off, n);
 }
 
 /*
@@ -2068,7 +2068,7 @@ static void path_run(struct pbpath *p, u8 *data, size_t len)
 	for (i = 0; i < MAX_SLOTS; i++) {
 		struct slot *s = &slots[i];
 
-		if (!s->used || s->node != p->node || s->algo != ALGO_CSA_ALT)
+		if (!s->used || slot_dmx(s) != p->node || s->algo != ALGO_CSA_ALT)
 			continue;
 		if (!p->eng[i]) {
 			p->eng[i] = engine_new(i);
@@ -2675,7 +2675,7 @@ static bool node_has_pids(int node)
 
 	spin_lock_irqsave(&slotlock, flags);
 	for (i = 0; i < MAX_SLOTS; i++)
-		if (slots[i].used && slots[i].node == node && slots[i].npid)
+		if (slots[i].used && slot_dmx(&slots[i]) == node && slots[i].npid)
 			has = true;
 	spin_unlock_irqrestore(&slotlock, flags);
 	return has;
@@ -3275,7 +3275,7 @@ static struct slot *slot_any_pid(int node, u16 pid)
 	int i, j;
 
 	for (i = 0; i < MAX_SLOTS; i++) {
-		if (!slots[i].used || slots[i].node != node)
+		if (!slots[i].used || slot_dmx(&slots[i]) != node)
 			continue;
 		for (j = 0; j < slots[i].npid; j++)
 			if (slots[i].pid[j] == pid)
@@ -3344,10 +3344,52 @@ static bool dec_keyed(const struct decf *d)
 	return s && (s->have_cw[0] || s->have_cw[1]);
 }
 
+/*
+ * Learns ca_off: a decoder whose pid no ca node of its own number holds, while
+ * the next ca node holds it and no decoder runs on the demux of that number,
+ * belongs to a ca client counting its ca nodes from 1. Once set it stays, the
+ * ca client does not change its count while it runs.
+ */
+int ca_off;
+
+static void learn_ca_off(void)
+{
+	unsigned long flags;
+	int i, j, k, node;
+	bool found = false;
+
+	if (ca_off)
+		return;
+	spin_lock_irqsave(&slotlock, flags);
+	for (i = 0; i < MAX_DEC && !found; i++) {
+		node = dec[i].node;
+		if (!dec[i].f || dec[i].gone || node < 0 || slot_any_pid(node, dec[i].par.pid))
+			continue;
+		for (j = 0; j < MAX_DEC; j++)
+			if (dec[j].f && !dec[j].gone && dec[j].node == node + 1)
+				break;
+		if (j < MAX_DEC)
+			continue;
+		for (j = 0; j < MAX_SLOTS && !found; j++) {
+			if (!slots[j].used || slots[j].node != node + 1 || !ours(&slots[j]))
+				continue;
+			for (k = 0; k < slots[j].npid; k++)
+				if (slots[j].pid[k] == dec[i].par.pid)
+					found = true;
+		}
+	}
+	if (found)
+		ca_off = 1;
+	spin_unlock_irqrestore(&slotlock, flags);
+	if (found)
+		say("ca%d serves demux%d: the ca client counts its ca nodes from 1", node + 1, node);
+}
+
 static int node_unserved(void)
 {
 	int i;
 
+	learn_ca_off();
 	for (i = 0; i < MAX_DEC; i++)
 		if (dec[i].f && dec[i].node >= 0 && !path_of(dec[i].node) &&
 		    dec_keyed(&dec[i]) && node_wanted(dec[i].node))
@@ -3385,8 +3427,8 @@ static u32 active_nodes(void)
 	spin_lock_irqsave(&slotlock, flags);
 	for (i = 0; i < MAX_SLOTS; i++)
 		if (slots[i].used && slots[i].npid && ours(&slots[i]) &&
-		    slots[i].node >= 0 && slots[i].node < 32)
-			m |= 1u << slots[i].node;
+		    slot_dmx(&slots[i]) >= 0 && slot_dmx(&slots[i]) < 32)
+			m |= 1u << slot_dmx(&slots[i]);
 	spin_unlock_irqrestore(&slotlock, flags);
 	return m;
 }

@@ -124,6 +124,19 @@ struct slot {
 extern struct slot slots[MAX_SLOTS];
 extern spinlock_t slotlock;		/* the ca hook runs in another context */
 
+/*
+ * caN serves demuxN - except where the ca client counts its ca nodes from 1
+ * (oscam's boxtypes ufs910, duckbox, dbox2: ca0 is the ci there), then
+ * ca(N+1) serves demuxN. Learned from the first decoder whose pids show up
+ * one ca node further on, see learn_ca_off().
+ */
+extern int ca_off;
+
+static inline int slot_dmx(const struct slot *s)
+{
+	return s->node - ca_off;
+}
+
 extern int debug;
 extern struct dvbcsa_bs_pkt_buf *pbuf;	/* under the lock */
 

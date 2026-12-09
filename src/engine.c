@@ -791,7 +791,7 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 		/* after a dark period the decoder has lost its time line */
 		if (e->after_dark) {
 			e->after_dark = false;
-			dmxcsa_resync(s->node);
+			dmxcsa_resync(slot_dmx(s));
 		}
 	} else if (!known_pes_pid(e, pid)) {
 		/* no payload of this pid ever opened, so the miss says nothing */
@@ -827,7 +827,7 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 	else if (late > 0)
 		say("%s: %s cw arrived %d ms into its period", e->dec ? "decoder" : "reader", name, late);
 	if (bad)
-		dmxcsa_event(DMXCSA_EV_BADCW, s->node);
+		dmxcsa_event(DMXCSA_EV_BADCW, slot_dmx(s));
 	if (bad && (++e->bad_reports <= 20 || !(e->bad_reports % 100)))
 		say("%s cw does not open this period, pid %04x", name, pid);
 }
