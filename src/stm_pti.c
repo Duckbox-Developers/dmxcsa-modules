@@ -65,24 +65,6 @@
 #define RECENT		(4 * HZ)	/* how far the stream may run behind */
 #define OVERDUE		(HZ / 2)	/* a turn not found by then is taken as passed */
 
-/*
- * a18, after the first instruction, which loads tc_params into r2:
- * r1 = index * 20, r2 = tc_params[6] + r1, return the halfword there
- */
-static const u8 a18_code[] = {
-	0x43, 0x61, 0x08, 0x41, 0x4c, 0x31, 0x26, 0x52, 0x08, 0x41,
-	0x1c, 0x32, 0x21, 0x60, 0x0b, 0x00, 0x0d, 0x60,
-};
-
-/*
- * secure lite 2: r1 = 24, macl = index * 24, then tc_params into r1, and
- * after it r1 = tc_params[6], return the halfword at r1 + macl
- */
-static const u8 sl2_head[] = { 0x18, 0xe1, 0x17, 0x04 };
-static const u8 sl2_tail[] = {
-	0x1a, 0x00, 0x16, 0x51, 0x1d, 0x01, 0x0b, 0x00, 0x1d, 0x60,
-};
-
 enum { FAM_NONE, FAM_A18, FAM_SL2 };
 static const char *const fam_name[] = { "", "a18", "secure lite 2" };
 
@@ -139,42 +121,6 @@ static int n_now;
 
 static u64 st_rec, st_no_ring, st_found, st_skipped, st_overdue, st_rec_bad, st_rec_full;
 
-/* tc_params from the driver's code; NULL when the driver is not one we know */
-static u32 *find_tc_params(struct module *mod, int *fam)
-{
-	u8 *core = mod->module_core;
-	u8 *text_end = core + mod->core_text_size;
-	u8 *p;
-
-	for (p = core; p + 32 <= text_end; p += 2) {
-		u8 *ins, *lit;
-		u32 *tc;
-		int f;
-
-		if (p[1] == 0xd2 && !memcmp(p + 2, a18_code, sizeof(a18_code))) {
-			/* mov.l @(disp,pc),r2 */
-			ins = p;
-			f = FAM_A18;
-		} else if (!memcmp(p, sl2_head, sizeof(sl2_head)) && p[5] == 0xd1 &&
-			   !memcmp(p + 6, sl2_tail, sizeof(sl2_tail))) {
-			/* mov.l @(disp,pc),r1 after mov #24,r1; mul.l r1,r4 */
-			ins = p + 4;
-			f = FAM_SL2;
-		} else {
-			continue;
-		}
-		lit = (u8 *)(((unsigned long)ins & ~3UL) + 4 + ins[0] * 4);
-		if (lit + 4 > text_end)
-			continue;
-		tc = *(u32 **)lit;
-		if ((u8 *)tc < core || (u8 *)(tc + 26) > core + mod->core_size)
-			continue;
-		*fam = f;
-		return tc;
-	}
-	return NULL;
-}
-
 /* the slot count, when the table looks as it should */
 static int table_slots(const u32 *tc, int ent)
 {
@@ -189,6 +135,42 @@ static int table_slots(const u32 *tc, int ent)
 	if (n > MAX_PTI_SLOTS || n != ((const u16 *)tc)[47])
 		return 0;
 	return n;
+}
+
+/*
+ * tc_params from the driver's code: of the addresses its pc relative loads
+ * take (mov.l @(disp,pc),rn), the one with a slot table behind it. The
+ * entry size tells the family. NULL when the driver is not one we know.
+ */
+static u32 *find_tc_params(struct module *mod, int *fam)
+{
+	u8 *core = mod->module_core;
+	u8 *text_end = core + mod->core_text_size;
+	u8 *p;
+
+	for (p = core; p + 2 <= text_end; p += 2) {
+		u8 *lit;
+		u32 *tc;
+
+		if ((p[1] & 0xf0) != 0xd0)
+			continue;
+		lit = (u8 *)(((unsigned long)p & ~3UL) + 4 + p[0] * 4);
+		if (lit + 4 > text_end)
+			continue;
+		tc = *(u32 **)lit;
+		if ((u8 *)tc < core || (u8 *)(tc + 26) > core + mod->core_size ||
+		    ((unsigned long)tc & 3))
+			continue;
+		if (table_slots(tc, 24)) {
+			*fam = FAM_SL2;
+			return tc;
+		}
+		if (table_slots(tc, 20)) {
+			*fam = FAM_A18;
+			return tc;
+		}
+	}
+	return NULL;
 }
 
 static bool listed(u16 pid, const u16 *pids, int n)
