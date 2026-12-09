@@ -31,6 +31,52 @@ static inline struct inode *file_inode(const struct file *f)
 	return f->f_path.dentry->d_inode;
 }
 #endif
+/* and what 2.6.32 (the SH4 boxes) does not have either */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 39)
+#include <linux/kernel.h>
+static inline int kstrtoint(const char *s, unsigned int base, int *res)
+{
+	long v;
+	int ret = strict_strtol(s, base, &v);
+
+	if (!ret && v != (int)v)
+		ret = -ERANGE;
+	if (!ret)
+		*res = v;
+	return ret;
+}
+
+static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+	unsigned long v;
+	int ret = strict_strtoul(s, base, &v);
+
+	if (!ret && v != (unsigned int)v)
+		ret = -ERANGE;
+	if (!ret)
+		*res = v;
+	return ret;
+}
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 37)
+#include <linux/string.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+#define pr_warn			pr_warning
+#define INIT_WORK_ONSTACK(w, f)	INIT_WORK(w, f)
+#define destroy_work_on_stack(w)	do { } while (0)
+static inline void *vzalloc(unsigned long size)
+{
+	void *p = vmalloc(size);
+
+	if (p)
+		memset(p, 0, size);
+	return p;
+}
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 33)
+#define strim			strstrip
+#endif
 
 #include "dvbcsa/dvbcsa.h"
 
@@ -175,5 +221,32 @@ int engine_slot(const struct engine *e);
 int engine_late_parity(const struct engine *e);
 /* the word in force for a parity */
 void engine_cw(const struct engine *e, int parity, u8 *cw);
+
+/* the PTI of the STM SH4 boxes, see stm_pti.c */
+struct seq_file;
+
+/* how far a path's stream got with the parity turns of each pid */
+#define STM_MARK_PIDS	8
+struct stm_mark {
+	u16 pid[STM_MARK_PIDS];
+	s8 par[STM_MARK_PIDS];
+	u32 next[STM_MARK_PIDS];	/* the first turn not reached yet */
+	int n;
+};
+
+#ifdef __sh__
+int stm_pti_init(void);
+void stm_pti_exit(void);
+bool stm_pti_active(void);
+void stm_pti_show(struct seq_file *m);
+/* puts back the scrambling bits the controller cleared */
+void stm_pti_mark(struct stm_mark *m, u8 *data, size_t len);
+#else
+static inline int stm_pti_init(void) { return 0; }
+static inline void stm_pti_exit(void) { }
+static inline bool stm_pti_active(void) { return false; }
+static inline void stm_pti_show(struct seq_file *m) { }
+static inline void stm_pti_mark(struct stm_mark *m, u8 *data, size_t len) { }
+#endif
 
 #endif

@@ -52,6 +52,7 @@
 #include <linux/ratelimit.h>
 #include <linux/hrtimer.h>
 #include <linux/vmalloc.h>
+#include <linux/mm.h>
 #include <linux/ktime.h>
 #include <linux/sched.h>
 #include <linux/dvb/dmx.h>
@@ -61,6 +62,9 @@
 #include <linux/cpumask.h>
 #include <linux/smp.h>
 #include <linux/cpufreq.h>
+#ifdef __sh__
+#include <linux/clk.h>
+#endif
 #if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
 #include <asm/cputype.h>
 #endif
@@ -78,7 +82,6 @@
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0) || defined(CONFIG_SET_FS)
 #define HAVE_SET_FS
 #else
-#include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/sched/mm.h>
 #endif
@@ -104,6 +107,69 @@
 #define MODATTR_CONST	const
 #else
 #define MODATTR_CONST
+#endif
+/* and before 3.2 they are handed the module, not its kobject */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0)
+#define MODATTR_OWNER	struct module_kobject
+#else
+#define MODATTR_OWNER	struct module
+#endif
+
+/*
+ * Before 2.6.36 a parameter with its own set and get takes the two functions
+ * straight, with a kernel_param that is not const, and there are no system
+ * workqueues to queue on: our own stands in for system_long_wq.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 36)
+struct kernel_param_ops {
+	int (*set)(const char *val, const struct kernel_param *kp);
+	int (*get)(char *buf, const struct kernel_param *kp);
+};
+
+#define module_param_cb(name, ops, arg, perm)				\
+	static int name##_set_old(const char *val, struct kernel_param *kp)	\
+	{								\
+		return (ops)->set(val, kp);				\
+	}								\
+	static int name##_get_old(char *buf, struct kernel_param *kp)	\
+	{								\
+		return (ops)->get(buf, kp);				\
+	}								\
+	module_param_call(name, name##_set_old, name##_get_old, arg, perm)
+
+static inline int param_get_int_const(char *buf, const struct kernel_param *kp)
+{
+	return param_get_int(buf, (struct kernel_param *)kp);
+}
+#define PARAM_GET_INT		param_get_int_const
+
+static struct workqueue_struct *old_long_wq;
+#define system_long_wq		old_long_wq
+#else
+#define PARAM_GET_INT		param_get_int
+#endif
+
+/*
+ * Before 2.6.36 the dvb nodes have the old ioctl, called under the big kernel
+ * lock. An unlocked_ioctl beside it is called first, so the hooks go there as
+ * everywhere else, and what they hand on goes to the old one, which stays.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 36)
+#include <linux/smp_lock.h>
+static long old_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	long ret;
+
+	lock_kernel();
+	ret = f->f_op->ioctl(file_inode(f), f, cmd, arg);
+	unlock_kernel();
+	return ret;
+}
+#define fops_ioctl(fo)		((fo)->unlocked_ioctl ?: (fo)->ioctl ? old_ioctl : NULL)
+#define fops_unhooked(fn)	((fn) == old_ioctl ? NULL : (fn))
+#else
+#define fops_ioctl(fo)		((fo)->unlocked_ioctl)
+#define fops_unhooked(fn)	(fn)
 #endif
 
 /* a reference on a file that may be on its way out: from 6.13 on the count is
@@ -156,6 +222,25 @@ static int ksym_init(void)
 #define RBUFSZ		(TS_LEN * 1024)
 #define MAX_PATHS	4	/* decoders fed at once: a picture in picture, four windows */
 #define MAX_XOUT	4	/* decoders of one node fed apart, see struct dpath */
+
+/* a path buffer, from vmalloc once memory is too split up for 64 KB in one
+ * piece, as on the SH4 boxes with half their RAM held by the player */
+static void *buf_alloc(size_t size)
+{
+	void *p = kmalloc(size, GFP_KERNEL | __GFP_NOWARN);
+
+	if (!p)
+		p = vmalloc(size);
+	return p;
+}
+
+static void buf_free(const void *p)
+{
+	if (is_vmalloc_addr(p))
+		vfree(p);
+	else
+		kfree(p);
+}
 
 static struct task_struct *worker[MAX_PATHS];	/* one per path */
 static struct task_struct *reader[MAX_PATHS];	/* its tap's, see reader_fn() */
@@ -1044,7 +1129,7 @@ static int shadow_set(const char *val, const struct kernel_param *kp)
 
 static const struct kernel_param_ops shadow_ops = {
 	.set = shadow_set,
-	.get = param_get_int,
+	.get = PARAM_GET_INT,
 };
 module_param_cb(shadow, &shadow_ops, &shadow, 0644);
 MODULE_PARM_DESC(shadow, "node; -1 auto, last = last");
@@ -1822,6 +1907,7 @@ struct pbpath {
 	bool pace_due;			/* its tap turned out to come in blocks */
 	struct line line;
 	struct engine *eng[MAX_SLOTS];
+	struct stm_mark mark;		/* sh4 only, see stm_pti_mark() */
 };
 
 struct nodedelay {
@@ -1978,6 +2064,7 @@ static void path_run(struct pbpath *p, u8 *data, size_t len)
 	u64 t = ktime_get_ns();
 	int i, late;
 
+	stm_pti_mark(&p->mark, data, len);
 	for (i = 0; i < MAX_SLOTS; i++) {
 		struct slot *s = &slots[i];
 
@@ -3304,7 +3391,7 @@ static u32 active_nodes(void)
 	return m;
 }
 
-static ssize_t active_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+static ssize_t active_show(MODATTR_CONST struct module_attribute *a, MODATTR_OWNER *k,
 			   char *buf)
 {
 	u32 m = active_nodes();
@@ -3350,7 +3437,7 @@ static void shadows_now(int s[MAX_PATHS][2])
 	}
 }
 
-static ssize_t shadows_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+static ssize_t shadows_show(MODATTR_CONST struct module_attribute *a, MODATTR_OWNER *k,
 			    char *buf)
 {
 	int s[MAX_PATHS][2];
@@ -3768,7 +3855,7 @@ static int cwlog_head(char *b, size_t n, const struct cwlog *c)
 	return len;
 }
 
-static ssize_t latecw_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+static ssize_t latecw_show(MODATTR_CONST struct module_attribute *a, MODATTR_OWNER *k,
 			   char *buf)
 {
 	static const char *const result[] = { "raised", "limit", "max", "fixed" };
@@ -3798,7 +3885,7 @@ static ssize_t latecw_show(MODATTR_CONST struct module_attribute *a, struct modu
 	return len;
 }
 
-static ssize_t badcw_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+static ssize_t badcw_show(MODATTR_CONST struct module_attribute *a, MODATTR_OWNER *k,
 			  char *buf)
 {
 	struct cwlog c;
@@ -3897,7 +3984,7 @@ static void drop_note(int node, int kind, u64 count, u64 bytes, int a, int b)
 	set_bit(2, &cwlog_new);
 }
 
-static ssize_t drops_show(MODATTR_CONST struct module_attribute *a, struct module_kobject *k,
+static ssize_t drops_show(MODATTR_CONST struct module_attribute *a, MODATTR_OWNER *k,
 			 char *buf)
 {
 	static const char *const name[DROP_N] = {
@@ -6076,14 +6163,14 @@ static int hook_dmx(void)
 		list_for_each_entry(d, &adap->device_list, list_head) {
 			struct file_operations *fo = (struct file_operations *)d->fops;
 
-			if (d->type != DVB_DEVICE_DEMUX || !fo || !fo->unlocked_ioctl ||
+			if (d->type != DVB_DEVICE_DEMUX || !fo || !fops_ioctl(fo) ||
 			    !fo->release || !fo->read)
 				continue;
 			if (!dmx_orig) {
-				dmx_orig = fo->unlocked_ioctl;
+				dmx_orig = fops_ioctl(fo);
 				dmx_release_orig = fo->release;
 				dmx_read_orig = fo->read;
-			} else if (fo->unlocked_ioctl != dmx_orig ||
+			} else if (fops_ioctl(fo) != dmx_orig ||
 				   fo->release != dmx_release_orig ||
 				   fo->read != dmx_read_orig) {
 				ret = -EINVAL;	/* not all the same demux */
@@ -6136,7 +6223,7 @@ static void unhook_dmx(void)
 
 		if (fo->unlocked_ioctl == dmx_ioctl_hook &&
 		    fo->release == dmx_release_hook && fo->read == dmx_read_hook) {
-			fo->unlocked_ioctl = dmx_orig;
+			fo->unlocked_ioctl = fops_unhooked(dmx_orig);
 			fo->release = dmx_release_orig;
 			fo->read = dmx_read_orig;
 		} else {
@@ -6794,14 +6881,28 @@ static const char *cpufreq_gov(const struct cpufreq_policy *pol)
 }
 #endif
 
-/* without cpufreq the cores run at one rate; the Broadcom MIPS kernels tell it */
+/* without cpufreq the cores run at one rate; the Broadcom MIPS kernels tell it,
+ * on the STM SH4 boxes it is the kernel's cpu clock */
 static void show_fixed_clock(struct seq_file *m)
 {
-	struct file *f = filp_open("/sys/devices/platform/brcmstb/cpu_khz", O_RDONLY, 0);
+	struct file *f;
 	unsigned int khz = 0;
 	char b[16];
 	ssize_t n;
 
+#ifdef __sh__
+	struct clk *c = clk_get(NULL, "cpu_clk");
+
+	if (!IS_ERR(c)) {
+		khz = clk_get_rate(c) / 1000;
+		clk_put(c);
+	}
+	if (khz) {
+		seq_printf(m, "%u MHz (no scaling)", khz / 1000);
+		return;
+	}
+#endif
+	f = filp_open("/sys/devices/platform/brcmstb/cpu_khz", O_RDONLY, 0);
 	if (!IS_ERR(f)) {
 		n = kread(f, b, sizeof(b) - 1);
 		filp_close(f, NULL);
@@ -6992,6 +7093,10 @@ static void show_since_load(struct seq_file *m)
 		seq_printf(m, ", %llu fcc picture%s taken over", st_fcc_taken,
 			   st_fcc_taken == 1 ? "" : "s");
 	seq_putc(m, '\n');
+	if (stm_pti_active()) {
+		label(m, "pti");
+		stm_pti_show(m);
+	}
 	if (relink) {
 		label(m, "relinked");
 		seq_printf(m, "%llu pids\n", st_relinks);
@@ -7495,7 +7600,7 @@ static int hook_ca_nodes(void)
 
 			if (d->type != DVB_DEVICE_CA || !d->fops)
 				continue;
-			if (!d->fops->unlocked_ioctl || ncah >= MAX_CA)
+			if (!fops_ioctl(d->fops) || ncah >= MAX_CA)
 				continue;
 
 			/* never install twice on one fops - that cost us
@@ -7507,7 +7612,7 @@ static int hook_ca_nodes(void)
 				continue;
 
 			cah[ncah].fops = (struct file_operations *)d->fops;
-			cah[ncah].orig = d->fops->unlocked_ioctl;
+			cah[ncah].orig = fops_ioctl(d->fops);
 			cah[ncah].minor = node_minor(d, "ca");
 			cah[ncah].id = d->id;
 			cah[ncah].fops->unlocked_ioctl = ca_hook;
@@ -7535,13 +7640,13 @@ static int hook_av_nodes(void)
 			struct avdev *same = NULL;
 
 			if ((d->type != DVB_DEVICE_VIDEO && d->type != DVB_DEVICE_AUDIO) ||
-			    !fo || !fo->unlocked_ioctl || nav >= MAX_AV)
+			    !fo || !fops_ioctl(fo) || nav >= MAX_AV)
 				continue;
 			for (i = 0; i < nav; i++)
 				if (av[i].fops == fo)
 					same = &av[i];
 			av[nav].fops = fo;
-			av[nav].orig = same ? same->orig : fo->unlocked_ioctl;
+			av[nav].orig = same ? same->orig : fops_ioctl(fo);
 			av[nav].release_orig = same ? same->release_orig : fo->release;
 			av[nav].minor = node_minor(d, d->type == DVB_DEVICE_VIDEO ? "video" : "audio");
 			av[nav].id = d->id;
@@ -7571,7 +7676,7 @@ static void unhook_av_nodes(void)
 		if (j < i)
 			continue;
 		if (fo->unlocked_ioctl == av_ioctl_hook) {
-			fo->unlocked_ioctl = av[i].orig;
+			fo->unlocked_ioctl = fops_unhooked(av[i].orig);
 			fo->release = av[i].release_orig;
 		} else {
 			pr_err("dmxcsa: decoder hook %d is no longer ours\n", i);
@@ -7589,7 +7694,7 @@ static void unhook_ca_nodes(void)
 		if (!cah[i].fops)
 			continue;
 		if (cah[i].fops->unlocked_ioctl == ca_hook)
-			cah[i].fops->unlocked_ioctl = cah[i].orig;
+			cah[i].fops->unlocked_ioctl = fops_unhooked(cah[i].orig);
 		else
 			pr_err("dmxcsa: ca hook %d is no longer ours\n", i);
 	}
@@ -7617,12 +7722,17 @@ static int __init dmxcsa_init(void)
 		pr_err("dmxcsa: kallsyms_lookup_name not found (%d)\n", ret);
 		return ret;
 	}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 36)
+	old_long_wq = create_singlethread_workqueue("dmxcsa-wq");
+	if (!old_long_wq)
+		return -ENOMEM;
+#endif
 #ifndef HAVE_SET_FS
 	ret = uinit();
 	if (ret)
 		return ret;
-	ret = -ENOMEM;
 #endif
+	ret = -ENOMEM;
 	if (rebind < 0) {
 		rebind = DMXCSA_REBIND;
 		if (kallsyms_lookup_name(FCC_IOCTL_SYM))
@@ -7648,10 +7758,10 @@ static int __init dmxcsa_init(void)
 		 * long sees as before 0 */
 		dp->retry_jif = jiffies;
 		mutex_init(&dp->rd_lock);
-		dp->buf = kmalloc(BUFSZ, GFP_KERNEL);
-		dp->obuf = kmalloc(BUFSZ, GFP_KERNEL);
-		dp->xbuf = kmalloc(BUFSZ, GFP_KERNEL);
-		dp->rdbuf = kmalloc(BUFSZ, GFP_KERNEL);
+		dp->buf = buf_alloc(BUFSZ);
+		dp->obuf = buf_alloc(BUFSZ);
+		dp->xbuf = buf_alloc(BUFSZ);
+		dp->rdbuf = buf_alloc(BUFSZ);
 		if (!dp->buf || !dp->obuf)
 			goto fail;
 	}
@@ -7706,6 +7816,7 @@ static int __init dmxcsa_init(void)
 		pr_warn("dmxcsa: no decoder nodes found, decoders are not started again\n");
 	hook_fcc();
 
+	stm_pti_init();
 	proc_create("dmxcsa", 0444, NULL, &pops);
 	if (sysfs_create_file(&THIS_MODULE->mkobj.kobj, &active_attr.attr))
 		pr_warn("dmxcsa: /sys/module/dmxcsa/active is missing\n");
@@ -7779,15 +7890,18 @@ fail:
 	if (pbuf)
 		dmxcsa_buf_free(pbuf);
 	for (i = 0; i < MAX_PATHS; i++) {
-		kfree(paths[i].obuf);
-		kfree(paths[i].xbuf);
-		kfree(paths[i].buf);
-		kfree(paths[i].rdbuf);
+		buf_free(paths[i].obuf);
+		buf_free(paths[i].xbuf);
+		buf_free(paths[i].buf);
+		buf_free(paths[i].rdbuf);
 	}
 	vfree(rbuf);
 	vfree(cbuf);
 #ifndef HAVE_SET_FS
 	uexit();
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 36)
+	destroy_workqueue(old_long_wq);
 #endif
 	return ret;
 }
@@ -7801,6 +7915,7 @@ static void __exit dmxcsa_exit(void)
 {
 	int i;
 
+	stm_pti_exit();
 	unhook_ca_nodes();
 	unhook_fcc();
 	for (i = MAX_PATHS - 1; i >= 0; i--)
@@ -7827,16 +7942,19 @@ static void __exit dmxcsa_exit(void)
 	}
 	dmxcsa_buf_free(pbuf);
 	for (i = 0; i < MAX_PATHS; i++) {
-		kfree(paths[i].obuf);
-		kfree(paths[i].xbuf);
-		kfree(paths[i].buf);
-		kfree(paths[i].rdbuf);
+		buf_free(paths[i].obuf);
+		buf_free(paths[i].xbuf);
+		buf_free(paths[i].buf);
+		buf_free(paths[i].rdbuf);
 	}
 	engine_exit();
 	vfree(rbuf);
 	vfree(cbuf);
 #ifndef HAVE_SET_FS
 	uexit();
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 36)
+	destroy_workqueue(old_long_wq);
 #endif
 	pr_info("dmxcsa: unloaded\n");
 }

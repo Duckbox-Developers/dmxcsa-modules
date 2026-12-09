@@ -38,9 +38,9 @@
 #undef dvbcsa_bs_block_encrypt_batch
 #include "dvbcsa_bs_stream_kernel.inc"
 
-#if defined(DVBCSA_USE_UINT32) && defined(__mips__)
+#if defined(DVBCSA_USE_UINT32) && (defined(__mips__) || defined(__sh__))
 /*
- * Block decrypt for the 32-bit word, for the old MIPS boxes: there it takes
+ * Block decrypt for the 32-bit word, for the old MIPS and SH4 boxes: there it takes
  * about half the time of upstream's dvbcsa_bs_block_decrypt_register(), with
  * the same results.
  *
