@@ -23,14 +23,12 @@
  * - secure lite 2 (spark, ufs912, ufs913, atevio7500, hs7810a, hs7110 and the
  *   other stx7105/7111): slots of 24 bytes. The controller clears the
  *   scrambling bits of every packet, taken off or not, so the parity is lost
- *   on the way. It still keeps the bits of the packet in hand in the slot's
- *   state, next to the slot's packet count, and it writes the state before it
- *   counts: the state turning while the count stands names the packet the
- *   period starts with. A broadcaster turns at a fixed beat, so a look every
- *   tick finds the beat and a close watch around the next turn catches it to
- *   the packet. The packet is then read out of the driver's dma ring, where it
- *   lands once counted, and its bytes are what the stream is searched for:
- *   from that packet on the pid is marked with the new parity.
+ *   on the way. Its code can also copy a slot's packets into a record buffer,
+ *   as they came in and with the bits still set, and the driver never uses
+ *   that: each csa-alt slot is given a buffer of ours, on a dma entry the
+ *   driver left free. A look at it every tick finds each turn to the packet,
+ *   and the bytes of the turn's first packet are what the stream is searched
+ *   for: from that packet on the pid is marked with the new parity.
  *
  * A driver without either code is left alone, and it descrambles csa-alt pids
  * as before.
@@ -46,7 +44,6 @@
 #include <linux/math64.h>
 #include <linux/spinlock.h>
 #include <linux/dma-mapping.h>
-#include <linux/mm.h>
 #include <asm/io.h>
 
 #include "dmxcsa.h"
@@ -54,11 +51,16 @@
 #define PTI_SYM		"pti_hal_descrambler_unlink"
 #define MAX_PTI_SLOTS	256
 #define NO_DESCRAMBLER	0xf000
+#define TC_SIGNAL_DISABLE 0x1
 #define DMA_ENTRY	32		/* a dma's config, secure lite 2 */
 #define TURNS		16		/* turns kept for the stream to reach */
 #define NOW_PIDS	16
-#define CLOSE_MS	8		/* the close watch, each side of a turn */
-#define RING_WALK	4096		/* packets looked back in the dma ring */
+#define REC_RINGS	16		/* a pid each, two services with all their pids */
+#define REC_PKTS	348		/* 64 kb, about 30 ms of a busy pid */
+#define REC_SIZE	(REC_PKTS * TS_LEN)
+#define REC_ORDER	4
+#define REC_ENABLE	0x0100		/* the slot's record buffer mode */
+#define NO_REC		0xff
 #define FP_LEN		20		/* bytes 1..20 of a packet */
 #define RECENT		(4 * HZ)	/* how far the stream may run behind */
 #define OVERDUE		(HZ / 2)	/* a turn not found by then is taken as passed */
@@ -106,20 +108,18 @@ static u64 st_off, st_back, st_ticks, st_ns;
 static bool watched[MAX_PTI_SLOTS];
 static u16 watched_pid[MAX_PTI_SLOTS];
 static s8 last_par[MAX_PTI_SLOTS];	/* -1: none seen yet */
-static u16 last_cnt[MAX_PTI_SLOTS];
-static unsigned long last_turn[MAX_PTI_SLOTS];
-/* a turn caught to the packet whose first packet has not landed yet: it is
- * the one counted pend_cnt, with continuity counter pend_cc */
-static bool pend[MAX_PTI_SLOTS];
-static s8 pend_par[MAX_PTI_SLOTS];
-static u16 pend_cnt[MAX_PTI_SLOTS];
-static u8 pend_cc[MAX_PTI_SLOTS];
-static unsigned long pend_at[MAX_PTI_SLOTS];
+static s8 slot_rec[MAX_PTI_SLOTS];	/* its record ring, -1 none */
 
-/* the beat, in jiffies: where the next turn is looked for, and the period */
-static unsigned long anchor;
-static bool anchored;
-static unsigned long period, period_try;
+/* the record buffers, each on a dma entry of its own */
+struct rec_ring {
+	u8 *buf;
+	u32 phys;
+	int dma;
+	int slot;		/* -1: free */
+	u32 rd;
+};
+static struct rec_ring rings[REC_RINGS];
+static int nrings, ndma;
 
 struct turn {
 	u32 seq;		/* 0 = none */
@@ -137,7 +137,7 @@ static u16 now_pid[NOW_PIDS];
 static s8 now_par[NOW_PIDS];
 static int n_now;
 
-static u64 st_exact, st_coarse, st_lost, st_found, st_skipped, st_overdue, st_close_ns, st_close;
+static u64 st_rec, st_no_ring, st_found, st_skipped, st_overdue, st_rec_bad, st_rec_full;
 
 /* tc_params from the driver's code; NULL when the driver is not one we know */
 static u32 *find_tc_params(struct module *mod, int *fam)
@@ -201,6 +201,70 @@ static bool listed(u16 pid, const u16 *pids, int n)
 	return false;
 }
 
+static volatile u32 *dma_entry(int dma)
+{
+	return (volatile u32 *)((u8 *)tcp[7] + dma * DMA_ENTRY);
+}
+
+/* a record ring for slot i, and the slot set to copy into it; again when the
+ * driver has set the slot up anew */
+static void rec_on(int i)
+{
+	volatile u32 *e = (volatile u32 *)(table + i * entry);
+	volatile u32 *d;
+	struct rec_ring *r;
+	unsigned long flags;
+	int k = slot_rec[i];
+
+	if (k < 0) {
+		if ((e[2] & 0xff) >= ndma)
+			return;		/* no dma of its own yet */
+		for (k = 0; k < nrings && rings[k].slot >= 0; k++)
+			;
+		if (k == nrings) {
+			st_no_ring++;	/* all taken: the pid goes unmarked */
+			return;
+		}
+		r = &rings[k];
+		d = dma_entry(r->dma);
+		d[0] = r->phys;
+		d[1] = r->phys + REC_SIZE - 16;
+		d[2] = r->phys;
+		d[3] = r->phys;
+		d[4] = r->phys;
+		d[5] = 0;
+		/* as the slot's own dma, but never a signal to the driver */
+		d[6] = dma_entry(e[2] & 0xff)[6] | TC_SIGNAL_DISABLE;
+		r->rd = r->phys;
+		r->slot = i;
+		slot_rec[i] = k;
+	}
+	r = &rings[k];
+	local_irq_save(flags);
+	if (((e[2] >> 8) & 0xff) != r->dma || !(e[4] & (u32)REC_ENABLE << 16)) {
+		e[2] = (e[2] & ~0xff00) | r->dma << 8;
+		e[4] |= (u32)REC_ENABLE << 16;
+	}
+	local_irq_restore(flags);
+}
+
+static void rec_off(int i)
+{
+	volatile u32 *e = (volatile u32 *)(table + i * entry);
+	struct rec_ring *r = &rings[slot_rec[i]];
+	unsigned long flags;
+
+	local_irq_save(flags);
+	/* the driver may have set the slot up for another pid since */
+	if (((e[2] >> 8) & 0xff) == r->dma) {
+		e[2] |= NO_REC << 8;
+		e[4] &= ~((u32)REC_ENABLE << 16);
+	}
+	local_irq_restore(flags);
+	r->slot = -1;
+	slot_rec[i] = -1;
+}
+
 /* takes the listed pids off their descrambler and gives back the others */
 static void scan(const u16 *pids, int n)
 {
@@ -242,65 +306,16 @@ static void scan(const u16 *pids, int n)
 		}
 		local_irq_restore(flags);
 
+		if (slot_rec[i] >= 0 && (!want || watched_pid[i] != pid))
+			rec_off(i);
 		if (want && (!watched[i] || watched_pid[i] != pid)) {
 			watched_pid[i] = pid;
 			last_par[i] = -1;
-			last_turn[i] = jiffies - HZ;
-			pend[i] = false;
 		}
 		watched[i] = want;
+		if (want && family == FAM_SL2)
+			rec_on(i);
 	}
-}
-
-/*
- * The newest packets of a slot's pid in its dma ring, walking back: the one
- * back packets behind the newest, or with want_cc >= 0 the newest with that
- * continuity counter. Its bytes 1.. go to fp, its counter to *cc.
- */
-static bool ring_packet(int i, int back, int want_cc, u8 *fp, int *cc)
-{
-	volatile u32 *e = (volatile u32 *)(table + i * entry);
-	u16 pid = e[3] >> 16;
-	volatile u32 *d;
-	u32 base, top, wr, size, off;
-	u8 *ring;
-	int walked, seen = 0;
-
-	d = (volatile u32 *)((u8 *)tcp[7] + (e[2] & 0xff) * DMA_ENTRY);
-	base = d[0];
-	top = d[1];
-	wr = d[2];
-	if (top <= base || wr < base || wr > top + 16)
-		return false;
-	size = top - base + 16;
-	if (size % TS_LEN || !pfn_valid(base >> PAGE_SHIFT) ||
-	    !pfn_valid((top + 15) >> PAGE_SHIFT))
-		return false;
-	ring = phys_to_virt(base);
-	off = wr - base;
-	for (walked = 0; walked < RING_WALK; walked++) {
-		u8 *p;
-
-		off = off >= TS_LEN ? off - TS_LEN : off + size - TS_LEN;
-		p = ring + off;
-		/* the controller wrote it, not this cpu */
-		dma_cache_sync(NULL, p, TS_LEN, DMA_FROM_DEVICE);
-		if (p[0] != 0x47 || (((p[1] & 0x1f) << 8) | p[2]) != pid)
-			continue;
-		if (want_cc >= 0 ? (p[3] & 0xf) != want_cc : back-- > 0) {
-			/* a counter is only unique among the last sixteen */
-			if (want_cc >= 0 && ++seen >= 16)
-				return false;
-			continue;
-		}
-		if (fp) {
-			memcpy(fp, p + 1, FP_LEN);
-			fp[2] &= 0x3f;
-		}
-		*cc = p[3] & 0xf;
-		return true;
-	}
-	return false;
 }
 
 static void set_now(u16 pid, int parity)
@@ -337,187 +352,52 @@ static void add_turn(int i, int parity, const u8 *fp)
 	set_now(watched_pid[i], parity);
 }
 
-/* the beat from the turns as they come; the first of a turn's pids counts */
-static void note_beat(unsigned long at)
-{
-	static unsigned long prev;
-	static bool have_prev;
-	unsigned long d = at - prev;
-
-	if (have_prev && d < HZ / 2)
-		return;			/* another pid of the same turn */
-	if (have_prev && d <= 30 * HZ) {
-		if (period_try && d + 2 >= period_try && d <= period_try + 2)
-			period = d;
-		period_try = d;
-	}
-	prev = at;
-	have_prev = true;
-	/* a turn seen at a tick is at most one late: anchored there the next
-	 * window still holds it, while a beat carried on from the last exact
-	 * one drifts out of its window by a tick every turn the period is off */
-	anchor = at;
-	anchored = true;
-}
-
-/* the slot's state now: the parity of the packet in hand, -1 for clear */
-static int look(int i, u16 *cnt)
-{
-	u32 w0 = ((volatile u32 *)(table + i * entry))[0];
-
-	*cnt = w0 >> 16;
-	return (w0 & 4) ? (w0 & 1) : -1;
-}
-
-/* a turn somewhere in the packets counted since the last look: its first
- * packet is taken as the period's start */
-static void coarse_turn(int i, int parity, u16 cnt)
-{
-	u8 fp[FP_LEN];
-	int cc;
-
-	if (ring_packet(i, (u16)(cnt - last_cnt[i]) - 1, -1, fp, &cc)) {
-		add_turn(i, parity, fp);
-		st_coarse++;
-	} else {
-		set_now(watched_pid[i], parity);
-		st_lost++;
-	}
-	note_beat(jiffies);
-}
-
-static void tick_turns(void)
-{
-	int i, par;
-	u16 cnt;
-
-	for (i = 0; i < nslots; i++) {
-		if (!watched[i])
-			continue;
-		par = look(i, &cnt);
-		if (par >= 0 && par != last_par[i]) {
-			if (last_par[i] < 0) {
-				set_now(watched_pid[i], par);
-			} else {
-				coarse_turn(i, par, cnt);
-				last_turn[i] = jiffies;
-			}
-			last_par[i] = par;
-		}
-		last_cnt[i] = cnt;
-	}
-}
-
 /*
- * The state turned while the count stood at cnt: packet cnt is the newest
- * in the ring and the next one counted opens the period. Its counter is the
- * newest's plus one; the packet itself is taken once it has landed, see
- * pend_turns(), so a pid of few packets costs no waiting here.
+ * The packets copied since the last look, scrambling bits and all. The copy
+ * keeps every byte but the low one of the pid, which the controller writes
+ * over; the pid is the slot's anyway.
  */
-static bool exact_turn(int i, int parity, u16 cnt)
+static void read_rec(struct rec_ring *r)
 {
-	int cc0;
-
-	if (!ring_packet(i, 0, -1, NULL, &cc0))
-		return false;
-	pend[i] = true;
-	pend_par[i] = parity;
-	pend_cnt[i] = cnt + 1;
-	pend_cc[i] = (cc0 + 1) & 0xf;
-	pend_at[i] = jiffies;
-	return true;
-}
-
-/* the first packets of the turns caught to the packet, once they are in */
-static void pend_turns(void)
-{
+	volatile u32 *d = dma_entry(r->dma);
+	int i = r->slot;
+	u32 wr = d[2], top = r->phys + REC_SIZE - TS_LEN;
 	u8 fp[FP_LEN];
-	int i, cc;
-	u16 cnt, back;
+	int par;
 
-	for (i = 0; i < nslots; i++) {
-		if (!pend[i])
-			continue;
-		look(i, &cnt);
-		back = cnt - pend_cnt[i];
-		if (back >= 0x8000) {
-			/* not counted yet */
-			if (time_after(jiffies, pend_at[i] + HZ / 2)) {
-				pend[i] = false;
-				set_now(watched_pid[i], pend_par[i]);
-				st_lost++;
-			}
+	if (wr < r->phys || wr > top + TS_LEN || (wr - r->phys) % TS_LEN)
+		return;
+	if (wr > top)
+		wr = r->phys;	/* just past the end, about to wrap */
+	if ((wr >= r->rd ? wr - r->rd : wr + REC_SIZE - r->rd) > REC_SIZE * 3 / 4)
+		st_rec_full++;
+	while (r->rd != wr) {
+		u8 *p = r->buf + (r->rd - r->phys);
+
+		/* the controller wrote it, not this cpu */
+		dma_cache_sync(NULL, p, FP_LEN + 1, DMA_FROM_DEVICE);
+		r->rd = r->rd >= top ? r->phys : r->rd + TS_LEN;
+		if (p[0] != 0x47) {
+			st_rec_bad++;
 			continue;
 		}
-		pend[i] = false;
-		/* counted before it is written: the counter says which it is */
-		if ((ring_packet(i, back, -1, fp, &cc) && cc == pend_cc[i]) ||
-		    (back < 16 && ring_packet(i, 0, pend_cc[i], fp, &cc))) {
-			add_turn(i, pend_par[i], fp);
-			st_exact++;
+		if (!(p[3] & 0x80))
+			continue;	/* clear */
+		par = (p[3] >> 6) & 1;
+		if (par == last_par[i])
+			continue;
+		if (last_par[i] < 0) {
+			set_now(watched_pid[i], par);
 		} else {
-			set_now(watched_pid[i], pend_par[i]);
-			st_lost++;
+			memcpy(fp, p + 1, FP_LEN);
+			fp[1] = watched_pid[i] & 0xff;
+			fp[2] &= 0x3f;
+			add_turn(i, par, fp);
+			st_rec++;
 		}
+		last_par[i] = par;
 	}
-}
-
-/* the close watch: every slot until it turns or the window ends; true when
- * a turn was seen at all, to the packet or not */
-static bool close_watch(unsigned long until)
-{
-	ktime_t t0 = ktime_get();
-	bool open[MAX_PTI_SLOTS], seen = false;
-	int i, left = 0, par;
-	u16 cnt;
-
-	for (i = 0; i < nslots; i++) {
-		open[i] = watched[i] && last_par[i] >= 0 &&
-			  time_after(jiffies, last_turn[i] + HZ / 2);
-		left += open[i];
-	}
-	while (left && time_before_eq(jiffies, until)) {
-		for (i = 0; i < nslots; i++) {
-			if (!open[i])
-				continue;
-			par = look(i, &cnt);
-			if (par >= 0 && par != last_par[i]) {
-				if (cnt == last_cnt[i] && exact_turn(i, par, cnt)) {
-					note_beat(jiffies);
-				} else {
-					coarse_turn(i, par, cnt);
-				}
-				seen = true;
-				last_turn[i] = jiffies;
-				last_par[i] = par;
-				open[i] = false;
-				left--;
-			}
-			last_cnt[i] = cnt;
-		}
-		cpu_relax();
-	}
-	st_close++;
-	st_close_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
-	return seen;
-}
-
-static void follow(void)
-{
-	unsigned long now = jiffies, due, margin = msecs_to_jiffies(CLOSE_MS);
-
-	if (anchored && period) {
-		due = anchor + period;
-		while (time_after(now, due + margin))
-			due += period;
-		if (time_after_eq(now + margin, due)) {
-			/* a window missed keeps the beat where it was due */
-			if (!close_watch(due + margin))
-				anchor = due;
-			return;
-		}
-	}
-	tick_turns();
+	d[3] = r->rd;
 }
 
 static void pti_tick(unsigned long data)
@@ -537,8 +417,9 @@ static void pti_tick(unsigned long data)
 	if (n || nsaved) {
 		scan(pids, n);
 		if (family == FAM_SL2 && n) {
-			pend_turns();
-			follow();
+			for (i = 0; i < nrings; i++)
+				if (rings[i].slot >= 0)
+					read_rec(&rings[i]);
 		}
 		st_ticks++;
 		st_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
@@ -641,6 +522,47 @@ void stm_pti_mark(struct stm_mark *m, u8 *data, size_t len)
 
 /* ------------------------------------------------- set up */
 
+/* the rings, on dma entries the driver never set up, from the top down */
+static void rec_init(void)
+{
+	int dma, k;
+
+	ndma = ((const u16 *)tcp)[44];
+
+	for (dma = ndma - 1; dma >= 0 && nrings < REC_RINGS; dma--) {
+		volatile u32 *d = dma_entry(dma);
+		struct rec_ring *r = &rings[nrings];
+		unsigned long pages;
+
+		for (k = 0; k < DMA_ENTRY / 4 && !d[k]; k++)
+			;
+		if (k < DMA_ENTRY / 4)
+			continue;	/* the driver's */
+		pages = __get_free_pages(GFP_KERNEL, REC_ORDER);
+		if (!pages)
+			break;
+		r->buf = (u8 *)pages;
+		memset(r->buf, 0, REC_SIZE);
+		dma_cache_sync(NULL, r->buf, REC_SIZE, DMA_TO_DEVICE);
+		r->phys = virt_to_phys(r->buf);
+		r->dma = dma;
+		r->slot = -1;
+		nrings++;
+	}
+}
+
+static void rec_free(void)
+{
+	int k, w;
+
+	for (k = 0; k < nrings; k++) {
+		for (w = 0; w < DMA_ENTRY / 4; w++)
+			dma_entry(rings[k].dma)[w] = 0;
+		free_pages((unsigned long)rings[k].buf, REC_ORDER);
+	}
+	nrings = 0;
+}
+
 int stm_pti_init(void)
 {
 	struct module *mod;
@@ -667,6 +589,9 @@ int stm_pti_init(void)
 	}
 	tcp = tc;
 	table = (u8 *)tc[6];
+	memset(slot_rec, -1, sizeof(slot_rec));
+	if (family == FAM_SL2)
+		rec_init();
 	setup_timer(&tick, pti_tick, 0);
 	mod_timer(&tick, jiffies + 1);
 	pr_info("dmxcsa: pti slot table found (%s), %d slots\n", fam_name[family], nslots);
@@ -680,6 +605,7 @@ void stm_pti_exit(void)
 	stopping = true;
 	del_timer_sync(&tick);
 	scan(NULL, 0);			/* every slot back as the driver set it */
+	rec_free();
 	__symbol_put(PTI_SYM);
 	pti_ref = NULL;
 }
@@ -697,10 +623,10 @@ void stm_pti_show(struct seq_file *m)
 		   st_ticks ? div64_u64(st_ns, st_ticks) : 0);
 	if (family != FAM_SL2)
 		return;
-	seq_printf(m, "              parity turns: %llu to the packet, %llu to a tick, %llu not in the ring,\n"
-		   "              %llu found in the stream, %llu passed unseen, %llu taken by time,\n"
-		   "              beat %u ms, close watch %llu us a turn\n",
-		   st_exact, st_coarse, st_lost, st_found, st_skipped, st_overdue,
-		   jiffies_to_msecs(period),
-		   st_close ? div64_u64(st_close_ns, st_close * 1000) : 0);
+	seq_printf(m, "              parity turns: %llu read from a record copy, %llu found in the stream,\n"
+		   "              %llu passed unseen, %llu taken by time,\n"
+		   "              %d record rings, %llu times none free, %llu packets out of sync there,\n"
+		   "              %llu looks at a ring 3/4 full\n",
+		   st_rec, st_found, st_skipped, st_overdue,
+		   nrings, st_no_ring, st_rec_bad, st_rec_full);
 }
