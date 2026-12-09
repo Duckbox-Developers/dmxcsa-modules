@@ -245,6 +245,7 @@ struct stm_mark {
 	s8 par[STM_MARK_PIDS];
 	u32 next[STM_MARK_PIDS];	/* the first turn not reached yet */
 	int n;
+	unsigned int lag_ms;		/* how far the stream runs behind */
 };
 
 #ifdef __sh__

@@ -61,6 +61,7 @@
 #define RING_WALK	4096		/* packets looked back in the dma ring */
 #define FP_LEN		20		/* bytes 1..20 of a packet */
 #define RECENT		(4 * HZ)	/* how far the stream may run behind */
+#define OVERDUE		(HZ / 2)	/* a turn not found by then is taken as passed */
 
 /*
  * a18, after the first instruction, which loads tc_params into r2:
@@ -107,6 +108,13 @@ static u16 watched_pid[MAX_PTI_SLOTS];
 static s8 last_par[MAX_PTI_SLOTS];	/* -1: none seen yet */
 static u16 last_cnt[MAX_PTI_SLOTS];
 static unsigned long last_turn[MAX_PTI_SLOTS];
+/* a turn caught to the packet whose first packet has not landed yet: it is
+ * the one counted pend_cnt, with continuity counter pend_cc */
+static bool pend[MAX_PTI_SLOTS];
+static s8 pend_par[MAX_PTI_SLOTS];
+static u16 pend_cnt[MAX_PTI_SLOTS];
+static u8 pend_cc[MAX_PTI_SLOTS];
+static unsigned long pend_at[MAX_PTI_SLOTS];
 
 /* the beat, in jiffies: where the next turn is looked for, and the period */
 static unsigned long anchor;
@@ -129,7 +137,7 @@ static u16 now_pid[NOW_PIDS];
 static s8 now_par[NOW_PIDS];
 static int n_now;
 
-static u64 st_exact, st_coarse, st_lost, st_found, st_skipped, st_close_ns, st_close;
+static u64 st_exact, st_coarse, st_lost, st_found, st_skipped, st_overdue, st_close_ns, st_close;
 
 /* tc_params from the driver's code; NULL when the driver is not one we know */
 static u32 *find_tc_params(struct module *mod, int *fam)
@@ -238,6 +246,7 @@ static void scan(const u16 *pids, int n)
 			watched_pid[i] = pid;
 			last_par[i] = -1;
 			last_turn[i] = jiffies - HZ;
+			pend[i] = false;
 		}
 		watched[i] = want;
 	}
@@ -329,7 +338,7 @@ static void add_turn(int i, int parity, const u8 *fp)
 }
 
 /* the beat from the turns as they come; the first of a turn's pids counts */
-static void note_beat(unsigned long at, bool exact)
+static void note_beat(unsigned long at)
 {
 	static unsigned long prev;
 	static bool have_prev;
@@ -344,10 +353,10 @@ static void note_beat(unsigned long at, bool exact)
 	}
 	prev = at;
 	have_prev = true;
-	/* a turn only seen at a tick sets the beat when there is none yet:
-	 * one seen late would shift the watch off the next */
-	if (exact || !anchored)
-		anchor = at;
+	/* a turn seen at a tick is at most one late: anchored there the next
+	 * window still holds it, while a beat carried on from the last exact
+	 * one drifts out of its window by a tick every turn the period is off */
+	anchor = at;
 	anchored = true;
 }
 
@@ -374,7 +383,7 @@ static void coarse_turn(int i, int parity, u16 cnt)
 		set_now(watched_pid[i], parity);
 		st_lost++;
 	}
-	note_beat(jiffies, false);
+	note_beat(jiffies);
 }
 
 static void tick_turns(void)
@@ -401,34 +410,64 @@ static void tick_turns(void)
 
 /*
  * The state turned while the count stood at cnt: packet cnt is the newest
- * in the ring and the next one counted opens the period. Wait for it to land
- * and take it; false when it does not show in time.
+ * in the ring and the next one counted opens the period. Its counter is the
+ * newest's plus one; the packet itself is taken once it has landed, see
+ * pend_turns(), so a pid of few packets costs no waiting here.
  */
 static bool exact_turn(int i, int parity, u16 cnt)
 {
-	unsigned long end = jiffies + 2;
-	u8 fp[FP_LEN];
-	int cc, cc0;
+	int cc0;
 
 	if (!ring_packet(i, 0, -1, NULL, &cc0))
 		return false;
-	while (time_before_eq(jiffies, end)) {
-		if (ring_packet(i, 0, -1, NULL, &cc) && cc != cc0) {
-			if (!ring_packet(i, 0, (cc0 + 1) & 0xf, fp, &cc))
-				return false;
-			add_turn(i, parity, fp);
-			return true;
-		}
-		cpu_relax();
-	}
-	return false;
+	pend[i] = true;
+	pend_par[i] = parity;
+	pend_cnt[i] = cnt + 1;
+	pend_cc[i] = (cc0 + 1) & 0xf;
+	pend_at[i] = jiffies;
+	return true;
 }
 
-/* the close watch: every slot until it turns or the window ends */
+/* the first packets of the turns caught to the packet, once they are in */
+static void pend_turns(void)
+{
+	u8 fp[FP_LEN];
+	int i, cc;
+	u16 cnt, back;
+
+	for (i = 0; i < nslots; i++) {
+		if (!pend[i])
+			continue;
+		look(i, &cnt);
+		back = cnt - pend_cnt[i];
+		if (back >= 0x8000) {
+			/* not counted yet */
+			if (time_after(jiffies, pend_at[i] + HZ / 2)) {
+				pend[i] = false;
+				set_now(watched_pid[i], pend_par[i]);
+				st_lost++;
+			}
+			continue;
+		}
+		pend[i] = false;
+		/* counted before it is written: the counter says which it is */
+		if ((ring_packet(i, back, -1, fp, &cc) && cc == pend_cc[i]) ||
+		    (back < 16 && ring_packet(i, 0, pend_cc[i], fp, &cc))) {
+			add_turn(i, pend_par[i], fp);
+			st_exact++;
+		} else {
+			set_now(watched_pid[i], pend_par[i]);
+			st_lost++;
+		}
+	}
+}
+
+/* the close watch: every slot until it turns or the window ends; true when
+ * a turn was seen at all, to the packet or not */
 static bool close_watch(unsigned long until)
 {
 	ktime_t t0 = ktime_get();
-	bool open[MAX_PTI_SLOTS], caught = false;
+	bool open[MAX_PTI_SLOTS], seen = false;
 	int i, left = 0, par;
 	u16 cnt;
 
@@ -444,12 +483,11 @@ static bool close_watch(unsigned long until)
 			par = look(i, &cnt);
 			if (par >= 0 && par != last_par[i]) {
 				if (cnt == last_cnt[i] && exact_turn(i, par, cnt)) {
-					st_exact++;
-					note_beat(jiffies, true);
-					caught = true;
+					note_beat(jiffies);
 				} else {
 					coarse_turn(i, par, cnt);
 				}
+				seen = true;
 				last_turn[i] = jiffies;
 				last_par[i] = par;
 				open[i] = false;
@@ -461,7 +499,7 @@ static bool close_watch(unsigned long until)
 	}
 	st_close++;
 	st_close_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
-	return caught;
+	return seen;
 }
 
 static void follow(void)
@@ -498,8 +536,10 @@ static void pti_tick(unsigned long data)
 
 	if (n || nsaved) {
 		scan(pids, n);
-		if (family == FAM_SL2 && n)
+		if (family == FAM_SL2 && n) {
+			pend_turns();
 			follow();
+		}
 		st_ticks++;
 		st_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
 	}
@@ -520,7 +560,7 @@ void stm_pti_mark(struct stm_mark *m, u8 *data, size_t len)
 	struct turn t[TURNS];
 	u16 npid[NOW_PIDS];
 	s8 npar[NOW_PIDS];
-	unsigned long flags;
+	unsigned long flags, lag = msecs_to_jiffies(m->lag_ms);
 	int nt = 0, nn, k, x;
 	u32 seq_now;
 	size_t i;
@@ -575,10 +615,25 @@ void stm_pti_mark(struct stm_mark *m, u8 *data, size_t len)
 				found = k;
 			}
 		if (found >= 0) {
-			st_skipped += best - m->next[x];
+			for (k = 0; k < nt; k++)
+				if (t[k].pid == pid && t[k].seq >= m->next[x] && t[k].seq < best)
+					st_skipped++;
 			st_found++;
+		} else {
+			/* its first packet never came by, lost in a gap: rather
+			 * the new parity from about then than the old one for a
+			 * whole period */
+			for (k = 0; k < nt; k++)
+				if (t[k].pid == pid && t[k].seq >= m->next[x] &&
+				    (found < 0 || t[k].seq < t[found].seq) &&
+				    time_after(jiffies, t[k].at + lag + OVERDUE))
+					found = k;
+			if (found >= 0)
+				st_overdue++;
+		}
+		if (found >= 0) {
 			m->par[x] = t[found].parity;
-			m->next[x] = best + 1;
+			m->next[x] = t[found].seq + 1;
 		}
 		pkt[3] |= (2 + m->par[x]) << 6;
 	}
@@ -643,9 +698,9 @@ void stm_pti_show(struct seq_file *m)
 	if (family != FAM_SL2)
 		return;
 	seq_printf(m, "              parity turns: %llu to the packet, %llu to a tick, %llu not in the ring,\n"
-		   "              %llu found in the stream, %llu passed unseen,\n"
+		   "              %llu found in the stream, %llu passed unseen, %llu taken by time,\n"
 		   "              beat %u ms, close watch %llu us a turn\n",
-		   st_exact, st_coarse, st_lost, st_found, st_skipped,
+		   st_exact, st_coarse, st_lost, st_found, st_skipped, st_overdue,
 		   jiffies_to_msecs(period),
 		   st_close ? div64_u64(st_close_ns, st_close * 1000) : 0);
 }

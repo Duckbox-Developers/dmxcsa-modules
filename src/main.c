@@ -2064,6 +2064,7 @@ static void path_run(struct pbpath *p, u8 *data, size_t len)
 	u64 t = ktime_get_ns();
 	int i, late;
 
+	p->mark.lag_ms = p->delayed ? nd[p->node].ms : 0;
 	stm_pti_mark(&p->mark, data, len);
 	for (i = 0; i < MAX_SLOTS; i++) {
 		struct slot *s = &slots[i];
