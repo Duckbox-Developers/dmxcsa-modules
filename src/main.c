@@ -416,14 +416,6 @@ static int pace_on = DMXCSA_PACE;
 module_param_named(pace, pace_on, int, 0644);
 MODULE_PARM_DESC(pace, "0/1");
 
-/* The lead the pace starts a path with, forced for testing. 0 sizes it from
- * the handover block's bytes at the rate in hand, see pace_anchor(); a value
- * sets that many ms (capped at PACE_LEAD_MAX) and takes effect on the next
- * path, so a zap. */
-static int pace_lead_ms;
-module_param(pace_lead_ms, int, 0644);
-MODULE_PARM_DESC(pace_lead_ms, "ms, 0 = automatic");
-
 /* The tap's buffer. Most drivers hand the tap over whatever their own buffer
  * holds and need room for it; the Vu+ driver fills its buffer up to 376 KB and
  * hands over no more than the tap has room for, so a smaller one gives it
@@ -4320,33 +4312,28 @@ static void pace_anchor(struct pace *pc, size_t from, u64 now)
 		any = true;
 	}
 	if (!pc->lead_ms) {
-		int forced = READ_ONCE(pace_lead_ms);
 		int lead;
 
-		if (forced > 0) {
-			lead = forced;
+		/* The decoder coasts on one handover block, and a block is
+		 * about the same many bytes on every service of a driver -
+		 * only its span in time grows when the bit rate dips. Size
+		 * the lead from the block's bytes and the rate in hand (the
+		 * pcr span of what is buffered over its bytes), not from a
+		 * time gap that shrinks in bytes when the rate drops. 1.75x
+		 * plus a 100 ms floor leaves room for a dip, capped so an
+		 * unlucky measure cannot stretch the zap. */
+		u32 blk = pace_block_size();
+		u64 span = (last - first) & TS_MASK;
+		size_t bytes = n_last - n_first;
+
+		if (blk && any && span && span < 90 * 1000 && bytes) {
+			u64 ns = div_u64(div_u64(span * 100000, 9) * blk, bytes);
+
+			lead = (int)div_u64(ns, NSEC_PER_MSEC);
 		} else {
-			/* The decoder coasts on one handover block, and a block is
-			 * about the same many bytes on every service of a driver -
-			 * only its span in time grows when the bit rate dips. Size
-			 * the lead from the block's bytes and the rate in hand (the
-			 * pcr span of what is buffered over its bytes), not from a
-			 * time gap that shrinks in bytes when the rate drops. 1.75x
-			 * plus a 100 ms floor leaves room for a dip, capped so an
-			 * unlucky measure cannot stretch the zap. */
-			u32 blk = pace_block_size();
-			u64 span = (last - first) & TS_MASK;
-			size_t bytes = n_last - n_first;
-
-			if (blk && any && span && span < 90 * 1000 && bytes) {
-				u64 ns = div_u64(div_u64(span * 100000, 9) * blk, bytes);
-
-				lead = (int)div_u64(ns, NSEC_PER_MSEC);
-			} else {
-				lead = pc->gap_ms ? pc->gap_ms : PACE_LEAD_MAX;
-			}
-			lead = (lead + PACE_LEAD_PAD) * 7 / 4;
+			lead = pc->gap_ms ? pc->gap_ms : PACE_LEAD_MAX;
 		}
+		lead = (lead + PACE_LEAD_PAD) * 7 / 4;
 		pc->lead_ms = min(lead, PACE_LEAD_MAX);
 	}
 	pc->base_pcr = last;
@@ -4600,12 +4587,6 @@ static bool mosaic_starting(void)
 #ifndef DMXCSA_FEED_WAIT_MS
 #define DMXCSA_FEED_WAIT_MS	100
 #endif
-static int feed_wait = DMXCSA_FEED_WAIT_MS;
-module_param(feed_wait, int, 0644);
-MODULE_PARM_DESC(feed_wait, "ms");
-static int feed_kb;
-module_param(feed_kb, int, 0644);
-MODULE_PARM_DESC(feed_kb, "KB, 0 = default");
 /* what goes out in one round of the worker at most, in ms of its time */
 #define OUT_BUDGET_MS	20
 #ifndef DMXCSA_FEED_BIG
@@ -4631,8 +4612,6 @@ static bool audio_mpeg(void)
 
 static size_t feed_min(void)
 {
-	if (feed_kb > 0)
-		return min_t(size_t, (size_t)feed_kb << 10, BUFSZ);
 #ifdef DMXCSA_FEED_BIG
 	return BUFSZ;
 #else
@@ -4977,7 +4956,7 @@ static int worker_fn(void *arg)
 			mutex_lock(&dp->rd_lock);
 			if (line_ready(&live->line, now_ns(), nd[live->node].ms,
 				       live->pace.buf ? 1 : feed_min(),
-				       live->pace.buf ? 0 : max(READ_ONCE(feed_wait), 0)))
+				       live->pace.buf ? 0 : DMXCSA_FEED_WAIT_MS))
 				m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
 					      nd[live->node].ms);
 			mutex_unlock(&dp->rd_lock);
@@ -7684,7 +7663,7 @@ static int show(struct seq_file *m, void *v)
 	seq_printf(m, ", rebind %d, relink %d, pace %d, tap %d KB, feed %zu KB/%d ms", rebind,
 		   relink, pace_on,
 		   clamp(READ_ONCE(tap_kb), 64, 8192), feed_min() >> 10,
-		   max(READ_ONCE(feed_wait), 0));
+		   DMXCSA_FEED_WAIT_MS);
 	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
 	show_cpufreq(m);
 
