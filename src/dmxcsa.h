@@ -249,10 +249,18 @@ struct stm_mark {
 };
 
 unsigned long dmxcsa_ksym(const char *name);
+struct module *dmxcsa_module_at(unsigned long addr);
 
 /* the tap from a nexus recpump of our own, see nexus_tap.c */
 struct nxtap;
 #ifndef __sh__
+/* the api's functions the tap calls, see nexus_find.c */
+enum nx_fn {
+	NXF_GETDEFOPEN, NXF_OPEN, NXF_GETSETTINGS, NXF_SETSETTINGS, NXF_PCGETDEF,
+	NXF_PCOPEN, NXF_PCCLOSE, NXF_ADDPC, NXF_RMPC, NXF_START, NXF_STOP,
+	NXF_REMOVEALL, NXF_CLOSE, NXF_GETBUF, NXF_READCOMPLETE, NXF_N
+};
+struct module *nx_find(unsigned long *fn, bool tell);
 int nx_init(void);
 void nx_exit(void);
 bool nx_usable(void);

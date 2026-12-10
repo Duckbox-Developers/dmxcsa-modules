@@ -269,9 +269,15 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   Gigablue's one per demux node, of its number. Nothing of the driver is
   changed. On a vuuno4k the first packets after a zap came 61 ms after the
   video decoder stopped instead of 444 ms, the first write to the decoder
-  204 ms after instead of 725 ms. There the pace does not run. A driver that
-  keeps the api to itself hands the tap over in blocks as before, and the pace
-  spreads them out.
+  204 ms after instead of 725 ms. There the pace does not run. The gfutures
+  drivers (e4hd, hd51 and their kin) build Nexus in with every name hashed
+  and export none of it: there the recpump's functions are found by their
+  shape (`src/nexus_find.c`), against the same Nexus of the vuuno4k that
+  names them, and the parser band is again the demux node's number. On an
+  E4HD Ultra the tap came in blocks of 188 KB up to 331 ms apart before, now
+  evenly with at most 11 KB waiting. Where the functions are not found, the
+  driver hands the tap over in blocks as before, and the pace spreads them
+  out.
 - **The tap's buffer stays at 2048 KB.** Some drivers throw away a block the
   tap has no room for (a Gigablue went silent below about 200 KB).
   `tap-kb-<box>` in `src/Makefile` is left for a box that needs another size.
@@ -474,7 +480,7 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence, 64 the path is not set up anew after a dark period (for drivers where stopping the clock filter stops the system time until userspace starts the picture again), 128 with 16 a further decoder (picture in picture, window of a mosaic) still gets its clock reference on its shadow, from the next channel change on; -1 (default) takes the build target's value - 23 Broadcom, 55 HiSilicon, 17 the other Dreamboxes, 64 Amlogic, 0 others - and adds 32 where the driver has fast channel change devices, whose decoders stay paused after a player paused them (55 on the Vu+ Uno 4K); reading gives the value in force; 128 is never set by itself. The decoder hooks are put in at load only when a bit other than 64 is set (writable) |
 | `pace` | 1 paces the decoder's stream by its pcr behind a tap that hands over in blocks, 0 never; from the next channel change. Defaults to 1, 0 where a decoder does not take it (`pace-<box>` in `src/Makefile`: et5x00, et6x00, et9x00, dm500hd, dm500hdv2, dm7020hd, dm7020hdv2, dm800se, dm800sev2) (writable) |
 | `pace_lead_ms` | how far ahead the pace feeds the decoder, in ms; 0 (default) sizes it from one handover block's bytes at the rate in hand, 1.75x with 100 ms on top, at most 2000; a number fixes it, at most 2000. The first picture after a channel change comes about that much later; from the next channel change (writable) |
-| `recpump` | 1 reads the tap from a recpump of our own where the driver exports the Nexus api, 0 leaves it to the driver as on a box that does not, for testing; from the next channel change. Defaults to 1 (writable) |
+| `recpump` | 1 reads the tap from a recpump of our own where the driver has the Nexus api, exported or found by its shape, 0 leaves it to the driver as on a box that has not, for testing; from the next channel change. Defaults to 1 (writable) |
 | `tap_kb` | the tap's buffer in KB, 64-8192; from the next channel change. Defaults to 2048 (`tap-kb-<box>` in `src/Makefile` for another per box). A Vu+ driver hands over no more than the tap has room for, other drivers throw away a block that does not fit (writable) |
 | `tap_recording` | 1 sets the tap up the way a recording sets its own up, for drivers that feed only such a tap; a running tap is set up anew at once. Defaults to 0, 1 on u57 boxes (`tap-rec-<box>` in `src/Makefile`) (writable) |
 | `feed_kb` | the least the decoder gets in one write, in KB; 0 (default) is automatic: 32, 4 while the sound is MPEG, 64 where the build sets `DMXCSA_FEED_BIG` (HiSilicon, Amlogic); at most 64; not while the pace runs, which takes what is due as it comes; at once (writable) |

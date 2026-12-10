@@ -41,7 +41,7 @@ static int (*p_vuband)(void *);
 static struct module *vuband_mod;
 
 /* whose api it is, which decides the parser band, see nx_band() */
-enum { NX_NONE, NX_VUPLUS, NX_GIGABLUE };
+enum { NX_NONE, NX_VUPLUS, NX_GIGABLUE, NX_HIDDEN };
 
 struct nxtap {
 	void *rp;
@@ -71,6 +71,7 @@ static int (*p_readcomplete)(void *, size_t);
 static const char *got[16];
 static int ngot;
 static int driver;
+static struct module *hidden_mod;
 
 static void *nx_get(const char *name)
 {
@@ -99,7 +100,7 @@ static int nx_driver(void *sym)
 	int d = NX_NONE;
 
 	preempt_disable();
-	mod = __module_text_address((unsigned long)sym);
+	mod = dmxcsa_module_at((unsigned long)sym);
 	if (mod && !strcmp(mod->name, "dvb_base"))
 		d = NX_VUPLUS;
 	else if (mod && !strcmp(mod->name, "nexus"))
@@ -117,7 +118,7 @@ static bool vuband_get(void)
 	if (!a)
 		return false;
 	preempt_disable();
-	mod = __module_text_address(a);
+	mod = dmxcsa_module_at(a);
 	if (mod && !try_module_get(mod))
 		mod = NULL;
 	preempt_enable();
@@ -166,6 +167,31 @@ int nx_init(void)
 	p_readcomplete = nx_get("NEXUS_Recpump_DataReadComplete");
 	if (ngot == 15)
 		driver = nx_driver(p_open);
+	if (!ngot) {
+		/* a driver that hides its names: found by their shape, its
+		 * module held for as long as they are used */
+		unsigned long fn[NXF_N];
+
+		hidden_mod = nx_find(fn, true);
+		if (hidden_mod) {
+			p_getdefopen = (void *)fn[NXF_GETDEFOPEN];
+			p_open = (void *)fn[NXF_OPEN];
+			p_getsettings = (void *)fn[NXF_GETSETTINGS];
+			p_setsettings = (void *)fn[NXF_SETSETTINGS];
+			p_pcgetdef = (void *)fn[NXF_PCGETDEF];
+			p_pcopen = (void *)fn[NXF_PCOPEN];
+			p_pcclose = (void *)fn[NXF_PCCLOSE];
+			p_addpc = (void *)fn[NXF_ADDPC];
+			p_rmpc = (void *)fn[NXF_RMPC];
+			p_start = (void *)fn[NXF_START];
+			p_stop = (void *)fn[NXF_STOP];
+			p_removeall = (void *)fn[NXF_REMOVEALL];
+			p_close = (void *)fn[NXF_CLOSE];
+			p_getbuf = (void *)fn[NXF_GETBUF];
+			p_readcomplete = (void *)fn[NXF_READCOMPLETE];
+			driver = NX_HIDDEN;
+		}
+	}
 	if (driver == NX_VUPLUS && !vuband_get()) {
 		pr_info("dmxcsa: the Vu+ driver tells no parser band, the tap stays its own\n");
 		driver = NX_NONE;
@@ -174,7 +200,11 @@ int nx_init(void)
 		nx_put_all();
 		return 0;
 	}
-	pr_info("dmxcsa: the tap comes from a recpump of our own\n");
+	if (driver == NX_HIDDEN)
+		pr_info("dmxcsa: the tap comes from a recpump of our own, its api found in %s by its shape\n",
+			hidden_mod->name);
+	else
+		pr_info("dmxcsa: the tap comes from a recpump of our own\n");
 	return 0;
 }
 
@@ -183,13 +213,18 @@ void nx_exit(void)
 	driver = NX_NONE;
 	nx_put_all();
 	vuband_put();
+	if (hidden_mod)
+		module_put(hidden_mod);
+	hidden_mod = NULL;
 }
 
 /*
  * The parser band a node's tuner feeds, -1 = none: the Vu+ driver has one per
  * tuner, as its chip module counts it (see vuband), Gigablue's one per demux
  * node, of the same number, that it points at the tuner the node is set to
- * (dev_dmx_feed_start, dev_dmx_set_source).
+ * (dev_dmx_feed_start, dev_dmx_set_source). The driver that hides its names
+ * (gfutures) does the same: DMX_SET_SOURCE on demux N switches parser band N,
+ * and only that one, to the tuner.
  */
 int nx_band(int node, int src, int dvr_base)
 {
@@ -197,7 +232,7 @@ int nx_band(int node, int src, int dvr_base)
 		return -1;
 	if (driver == NX_VUPLUS)
 		return vuband(src);
-	if (driver == NX_GIGABLUE)
+	if (driver == NX_GIGABLUE || driver == NX_HIDDEN)
 		return node;
 	return -1;
 }

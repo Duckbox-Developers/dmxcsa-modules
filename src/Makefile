@@ -145,7 +145,7 @@ dmxcsa-objs := main.o engine.o line.o csa_kernel.o csa_neon.o \
 ifeq ($(ARCH),sh)
   dmxcsa-objs += stm_pti.o
 else
-  dmxcsa-objs += nexus_tap.o
+  dmxcsa-objs += nexus_tap.o nexus_find.o
 endif
 
 ccflags-y += -I$(src) -I$(src)/libdvbcsa/src \
@@ -157,6 +157,18 @@ ccflags-y += -I$(src) -I$(src)/libdvbcsa/src \
 # Android kernels keep the file calls we make behind a symbol namespace
 ifneq ($(shell grep -qs VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver $(objtree)/Module.symvers && echo y),)
   ccflags-y += -DDMXCSA_VFS_NS
+endif
+
+# __module_address is no longer exported on newer kernels (5.15 on the
+# Edision and GTMedia boxes); there it is looked up by kallsyms
+ifneq ($(shell grep -qsw __module_address $(objtree)/Module.symvers && echo y),)
+  ccflags-y += -DDMXCSA_MODULE_ADDRESS
+endif
+
+# a module's symbols moved into struct mod_kallsyms in 4.6; some older
+# kernels (the Dreambox 3.14) carry that change too
+ifneq ($(shell grep -qs "struct mod_kallsyms" $(srctree)/include/linux/module.h && echo y),)
+  ccflags-y += -DDMXCSA_MOD_KALLSYMS
 endif
 
 # libdvbcsa is userspace C99 and declares variables mid-block. The kernel

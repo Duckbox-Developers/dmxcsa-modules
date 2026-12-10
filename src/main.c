@@ -217,6 +217,21 @@ unsigned long dmxcsa_ksym(const char *name)
 	return kallsyms_lookup_name(name);
 }
 
+/* the module an address lies in, with preemption off; NULL without kallsyms
+ * where the kernel no longer exports __module_address */
+struct module *dmxcsa_module_at(unsigned long addr)
+{
+#ifdef DMXCSA_MODULE_ADDRESS
+	return __module_address(addr);
+#else
+	static struct module *(*module_address)(unsigned long);
+
+	if (!module_address)
+		module_address = (void *)kallsyms_lookup_name("__module_address");
+	return module_address ? module_address(addr) : NULL;
+#endif
+}
+
 #define BUFSZ		(TS_LEN * 348)
 #define TAP_BUFFER	((size_t)clamp(READ_ONCE(tap_kb), 64, 8192) * 1024)
 #define TAP_RECORDING	(1024 * 1024)	/* what a recording asks for */
@@ -6836,17 +6851,14 @@ static void hook_fcc(void)
 {
 	unsigned long ioc = kallsyms_lookup_name(FCC_IOCTL_SYM);
 	unsigned long rel = kallsyms_lookup_name("video_primer_release");
-	/* no longer exported on newer kernels */
-	struct module *(*module_address)(unsigned long) =
-		(void *)kallsyms_lookup_name("__module_address");
 	unsigned long base, size, a;
 	struct module *mod;
 	int i;
 
-	if (!ioc || !rel || !nav || !module_address)
+	if (!ioc || !rel || !nav)
 		return;
 	preempt_disable();
-	mod = module_address(ioc);
+	mod = dmxcsa_module_at(ioc);
 	preempt_enable();
 	if (!mod)
 		return;
