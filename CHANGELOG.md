@@ -1,5 +1,44 @@
 # Changelog
 
+## 2.0-preview5
+
+- Vu+ and Gigablue receivers: the stream no longer comes from the driver in
+  blocks of 376 KB (Vu+) or 188 KB (Gigablue) but from a recorder of the
+  module's own, evenly in pieces of a few KB. Picture and sound start sooner
+  after a channel change (on a vuuno4k the first packets arrive 61 ms after
+  the switch instead of 444 ms), and there are no more short hangs when the
+  bitrate drops.
+- AXAS E4HD Ultra and the other gfutures receivers (e4hd, hd51 drivers): the
+  same even stream. Their driver hides the names of its functions; the module
+  finds them by their shape when it loads. Where it does not find them, it
+  falls back to the driver's blocks and spreads them out as before, and the
+  kernel log says why, down to the functions it missed.
+- New: SH4 receivers with the STM PTI (STx7100, STx7105, STx7111) on the
+  2.6.32 kernels of Neutrino, Titan and the other SH4 images, also with
+  oscam's box types ufs910, duckbox and dbox2. The README explains how to load
+  the module on Neutrino and Titan.
+- Late control words: when the playback delay rises, picture and sound play on
+  clean after a short freeze at the raise. Slow receivers (MIPS) no longer
+  break up until the next channel change.
+- Higher delays: from about 4.4 s on, channels with long control word periods
+  no longer show garbage or a short hang at the start of a period.
+- Receivers whose driver hands the stream over in blocks: the start cushion
+  is sized from the blocks and is the same on every channel change.
+- Closing teletext or another filter on a channel's pid no longer interrupts
+  picture and sound. The module watches whether the driver keeps the pid
+  instead of going by a list of boxes.
+- HiSilicon receivers: the sound no longer runs about 100 ms ahead of the
+  picture on some channels.
+- New switch `recpump` under `/sys/module/dmxcsa/parameters/` to leave the
+  stream to the driver for testing. The README names every parameter with
+  its default.
+- Diagnostics: `/proc/dmxcsa` names where each channel's stream comes from
+  (recpump, demux, recording or paced), and shows the longest pause to the
+  decoder, what a block spans, the CPU clock and the picture size. A pause
+  of 500 ms and more, which no decoder bridges, is logged as a dropout.
+  `debug=1` logs every late block.
+- The module file is smaller.
+
 ## 2.0-preview4
 
 - Vu+ and Gigablue receivers: far fewer short hiccups of picture and sound -
