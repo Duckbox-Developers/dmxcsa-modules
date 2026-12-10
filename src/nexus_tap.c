@@ -329,7 +329,13 @@ ssize_t nx_read(struct nxtap *t, char *buf, size_t len)
 	return got ? (ssize_t)got : -EAGAIN;
 }
 
+/* 0 leaves the tap to the driver, as on a box whose api is not exported; on
+ * the next path set up, so a zap */
+static int recpump = 1;
+module_param(recpump, int, 0644);
+MODULE_PARM_DESC(recpump, "0/1");
+
 bool nx_usable(void)
 {
-	return driver != NX_NONE;
+	return driver != NX_NONE && READ_ONCE(recpump);
 }

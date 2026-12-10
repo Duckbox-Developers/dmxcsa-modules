@@ -49,8 +49,22 @@ else ifneq ($(CONFIG_BRCMSTB)$(CONFIG_ARCH_BRCMSTB)$(CONFIG_BMIPS_GENERIC),)
   family-relink := 0
 endif
 
-# per-box exceptions, by box or by machine: rebind-<box> := N, relink-<box> := N,
+# per-box exceptions, by box or by machine: rebind-<box> := N, relink-<box> := N, pace-<box> := 0|1,
 # shadow-<box> := last, tap-rec-<box> := 1, tap-kb-<box> := N
+# Xtrend et9x00: its decoder runs dry on the pace and repeats frames; et5x00
+# and et6x00 run drivers of the same Xtrend release on the same kernel
+pace-et5x00 := 0
+pace-et6x00 := 0
+pace-et9x00 := 0
+# Dreambox bcm7405: its tap comes in blocks too late too often, every late one
+# moves the pace back for good until it drops; the other bcm7405 Dreamboxes run
+# the same driver
+pace-dm500hd := 0
+pace-dm500hdv2 := 0
+pace-dm7020hd := 0
+pace-dm7020hdv2 := 0
+pace-dm800se := 0
+pace-dm800sev2 := 0
 # Xcore osmini: only the last demux node leads to the decoder, where
 # userspace plays back too; osminiplus has the same chip and driver release
 shadow-osmini := last
@@ -67,6 +81,10 @@ ifneq ($(DMXCSA_REBIND),)
 endif
 ifneq ($(DMXCSA_RELINK),)
   ccflags-y += -DDMXCSA_RELINK=$(DMXCSA_RELINK)
+endif
+DMXCSA_PACE ?= $(call per-box,pace)
+ifneq ($(DMXCSA_PACE),)
+  ccflags-y += -DDMXCSA_PACE=$(DMXCSA_PACE)
 endif
 DMXCSA_TAP_KB ?= $(call per-box,tap-kb)
 ifneq ($(DMXCSA_TAP_KB),)
