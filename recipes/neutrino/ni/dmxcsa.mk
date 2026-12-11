@@ -7,15 +7,17 @@
 #
 ################################################################################
 
-DMXCSA_VERSION = 2.0-preview5
+# the newest of master, as AUTOREV takes it in the openATV recipe
+DMXCSA_VERSION = master
 DMXCSA_DIR = dmxcsa.git
 DMXCSA_SOURCE = dmxcsa.git
 DMXCSA_SITE = git@github.com:WXbet-org
 DMXCSA_SITE_METHOD = git
 
-# a tag that was moved is taken again
+# the download's master follows the remote's, even where its pull failed
 define DMXCSA_FETCH_TAGS
-	git -C $(DL_DIR)/$(DMXCSA_SOURCE) fetch -q --tags --force
+	git -C $(DL_DIR)/$(DMXCSA_SOURCE) fetch -q --tags --force origin
+	git -C $(DL_DIR)/$(DMXCSA_SOURCE) checkout -q -B master origin/master
 endef
 DMXCSA_POST_DOWNLOAD_HOOKS += DMXCSA_FETCH_TAGS
 
