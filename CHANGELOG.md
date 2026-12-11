@@ -17,6 +17,11 @@
   2.6.32 kernels of Neutrino, Titan and the other SH4 images, also with
   oscam's box types ufs910, duckbox and dbox2. The README explains how to load
   the module on Neutrino and Titan.
+- New: modules for Neutrino, built against the kernels of neutrino-images
+  (`dmxcsa-ni_<box>-…`, with an opkg installer for the boxes that have opkg)
+  and buildsystem-ddt (`dmxcsa-ddt_<box>-…`), the Coolstream receivers and the
+  Dreambox dm800 (2.6.18) included. The README explains how to set them up
+  where there is no installer.
 - Late control words: when the playback delay rises, picture and sound play on
   clean after a short freeze at the raise. Slow receivers (MIPS) no longer
   break up until the next channel change.

@@ -1,9 +1,11 @@
 #!/bin/bash
 # Collect every dmxcsa-*.ko from the deploy folders of a build environment and
 # publish them as a release in the modules repo. Publishing the release starts
-# the installer packaging there.
+# the installer packaging there. NEUTRINO_OUT names the folders build-neutrino.sh
+# filled on the same host, their modules come along.
 #
 #   BUILD_SSH='ssh user@buildhost' BUILDENV=/path/to/buildenv \
+#       [NEUTRINO_OUT='/path/to/out-ni /path/to/out-ddt'] \
 #       scripts/release-modules.sh [--dry-run] [--publish] [--replace] [--add [--overwrite]] [--boxes=<file>]
 #
 # --dry-run       only lists the modules found, nothing is fetched or uploaded
@@ -19,6 +21,11 @@ REPO=${MODULES_REPO:-oe-alliance-kernels/dmxcsa-modules}
 : "${BUILD_SSH:?set BUILD_SSH, e.g. 'ssh user@buildhost'}"
 : "${BUILDENV:?set BUILDENV to the build environment on the build host}"
 glob='builds/*/*/*/tmp/deploy/images/*/dmxcsa-*.ko'
+# the Neutrino modules: dmxcsa-ni_<box>-… and dmxcsa-ddt_<box>-…
+nglob=
+for d in ${NEUTRINO_OUT:-}; do
+	nglob="$nglob $d/dmxcsa-*.ko"
+done
 
 dry=0
 publish=0
@@ -47,7 +54,7 @@ listed() {
 }
 
 if [ $dry = 1 ]; then
-	$BUILD_SSH "cd '$BUILDENV' && ls $glob" | sed 's|.*/||' | sort |
+	$BUILD_SSH "cd '$BUILDENV' && ls $glob $nglob" | sed 's|.*/||' | sort |
 		while read -r k; do listed "$k" && echo "$k"; done |
 		tee /dev/stderr | wc -l | sed 's/^/modules: /'
 	exit 0
@@ -66,7 +73,7 @@ fi
 # gh uploads from here, so the modules pass through a folder that is removed again
 work=$(mktemp -d)
 trap 'cd /; rm -rf "$work"' EXIT
-$BUILD_SSH "cd '$BUILDENV' && tar -c --transform='s|.*/||' $glob" | tar -x -C "$work"
+$BUILD_SSH "cd '$BUILDENV' && tar -cP --transform='s|.*/||' $glob $nglob" | tar -x -C "$work"
 for k in "$work"/*.ko; do
 	listed "$(basename "$k")" || { rm -f "$k"; continue; }
 	grep -a -q "version=$ver" "$k" || { echo "$(basename "$k") is not version '$ver'" >&2; exit 1; }

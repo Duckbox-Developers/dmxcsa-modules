@@ -175,6 +175,12 @@ deletes an existing release of the version first - with all its files.
 name per line: the build environment knows more boxes than the images are
 built for.
 
+`NEUTRINO_OUT='<out-ni> <out-ddt>'` adds the modules `build-neutrino.sh` left in
+those folders on the build host, `dmxcsa-ni_<box>-…` and `dmxcsa-ddt_<box>-…`.
+The package workflow makes installers for the neutrino-images boxes with opkg;
+the Coolstream and ddt boxes get the module alone, set up by hand as the README
+of the modules repo describes.
+
 `--add` fills up a release that is out already - a new box, a box with a new
 kernel. It uploads only the modules the release lacks; one it has is left as it
 is. `--overwrite` replaces those as well - a box that installed the package of
