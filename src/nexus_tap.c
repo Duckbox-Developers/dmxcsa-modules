@@ -36,8 +36,15 @@
  * them has. It reads nothing of the feed but the source, counted from 1, two
  * pointers deep (feed->[1]->[2]). Not exported: it is looked up and asked
  * with a stand-in that holds just that.
+ *
+ * The mips chip modules (bcm7356, bcm7424) take the demux's own state as a
+ * second argument, as bcm7335_demux_alloc_priv() calls it, and read its input
+ * mode from it at 0x10fc: 0 the tuner straight, 1 and 2 through a CI. A zeroed
+ * stand-in asks for the straight way; the arm ones take no second argument.
  */
-static int (*p_vuband)(void *);
+#define VUBAND_CTX	16384		/* past the input mode, with room to spare */
+static int (*p_vuband)(void *, void *);
+static u32 vuband_ctx[VUBAND_CTX / sizeof(u32)];
 static struct module *vuband_mod;
 
 /* whose api it is, which decides the parser band, see nx_band() */
@@ -125,7 +132,7 @@ static bool vuband_get(void)
 	if (!mod)
 		return false;
 	vuband_mod = mod;
-	p_vuband = (int (*)(void *))a;
+	p_vuband = (int (*)(void *, void *))a;
 	return true;
 }
 
@@ -143,7 +150,7 @@ static int vuband(int src)
 	u32 source[4] = { 0, 0, src + 1, 0 };
 	void *feed[2] = { NULL, source };
 
-	return p_vuband(feed);
+	return p_vuband(feed, vuband_ctx);
 }
 
 int nx_init(void)
