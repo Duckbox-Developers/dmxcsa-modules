@@ -419,6 +419,16 @@ static int pace_on = DMXCSA_PACE;
 module_param_named(pace, pace_on, int, 0644);
 MODULE_PARM_DESC(pace, "0/1");
 
+/* The decoder's stream starts with this much buffered: the line holds the
+ * first packets of a service that much longer and then lets all that is due
+ * go at once, the rest comes on as before. The decoder keeps it in hand for
+ * good, as behind a playback buffer that fills before it plays; the channel
+ * change takes that much longer. Read when a service starts. */
+#define PREBUFFER_MAX_MS	2000
+static int prebuffer;
+module_param(prebuffer, int, 0644);
+MODULE_PARM_DESC(prebuffer, "ms: 0 off, 1-2000");
+
 /* The tap's buffer. Most drivers hand the tap over whatever their own buffer
  * holds and need room for it; the Vu+ driver fills its buffer up to 376 KB and
  * hands over no more than the tap has room for, so a smaller one gives it
@@ -1925,6 +1935,7 @@ struct pbpath {
 	struct tapwatch watch;		/* the tap, see tap_watch() */
 	struct pace pace;		/* the decoder's stream, see pace_out() */
 	bool pace_due;			/* its tap turned out to come in blocks */
+	int prebuffer_ms;		/* still to hold at the start, see prebuffer */
 	struct line line;
 	struct engine *eng[MAX_SLOTS];
 	struct stm_mark mark;		/* sh4 only, see stm_pti_mark() */
@@ -1968,9 +1979,11 @@ static struct pbpath *path_new(int node, bool decoder)
 		n->last_late = 0;
 		n->limits = 0;
 	}
+	if (decoder)
+		p->prebuffer_ms = clamp(READ_ONCE(prebuffer), 0, PREBUFFER_MAX_MS);
 	/* also with no delay at all: what the demux hands over a few packets at
 	 * a time leaves the line in one piece */
-	if (line_init(&p->line, max(n->ms, AUTO_START_MS)))
+	if (line_init(&p->line, max(n->ms, AUTO_START_MS) + p->prebuffer_ms))
 		pr_warn("dmxcsa: no memory for a delay line, running without\n");
 	else
 		p->delayed = true;
@@ -4294,9 +4307,9 @@ static u32 pace_block_size(void)
  * lead is the time one handover block of bytes plays at the rate in hand,
  * taken 1.75x with a 100 ms floor for headroom (capped at PACE_LEAD_MAX);
  * it is set when the path starts and stays: nothing in the running stream
- * moves it.
+ * moves it. Gives the span in ms of the pcrs in hand.
  */
-static void pace_anchor(struct pace *pc, size_t from, u64 now)
+static unsigned int pace_anchor(struct pace *pc, size_t from, u64 now)
 {
 	u64 first = 0, last = 0, pcr;
 	size_t n, n_first = 0, n_last = 0;
@@ -4347,6 +4360,7 @@ static void pace_anchor(struct pace *pc, size_t from, u64 now)
 	pc->base_pcr = last;
 	pc->base_ns = now + (u64)pc->lead_ms * NSEC_PER_MSEC;
 	pc->based = true;
+	return (unsigned int)div_u64((last - first) & TS_MASK, 90);
 }
 
 /* a block, as it comes, set against the schedule */
@@ -4473,9 +4487,25 @@ static void pace_out(struct dpath *dp, struct pbpath *lv)
 				d -= 1LL << 33;
 			/* the first, or the stream's clock jumped: anew from here */
 			if (!pc->based || d < 0 || d > 90 * 1000) {
+				unsigned int span;
+
 				if (pc->based)
 					st_pace_rebase++;
-				pace_anchor(pc, n, now);
+				span = pace_anchor(pc, n, now);
+				/* the prebuffer: the schedule waits for it on top of the
+				 * lead, so all but the lead is due at once and goes
+				 * out in one go; not past most of the buffer */
+				if (lv->prebuffer_ms) {
+					if (span < (unsigned int)(lv->prebuffer_ms + pc->lead_ms) &&
+					    pc->len < PACE_MAX / 4 * 3) {
+						pc->based = false;
+						break;
+					}
+					if (debug)
+						pr_info("dmxcsa: demux%d: pace prebuffer %u ms in hand, lead %d ms\n",
+							lv->node, span, pc->lead_ms);
+					lv->prebuffer_ms = 0;
+				}
 			}
 			pc->last_pcr = pcr;
 			due = pace_due(pc, pcr);
@@ -4967,7 +4997,14 @@ static int worker_fn(void *arg)
 			u64 t = now_ns();
 
 			mutex_lock(&dp->rd_lock);
-			if (line_ready(&live->line, now_ns(), nd[live->node].ms,
+			/* the prebuffer: nothing goes before the first packets are
+			 * that much older than the delay, then all that is due;
+			 * behind the pace it is the pace's to hold, see pace_out() */
+			if (live->prebuffer_ms && !live->pace.buf &&
+			    line_ready(&live->line, now_ns(), nd[live->node].ms + live->prebuffer_ms, 1, 0))
+				live->prebuffer_ms = 0;
+			if ((!live->prebuffer_ms || live->pace.buf) &&
+			    line_ready(&live->line, now_ns(), nd[live->node].ms,
 				       live->pace.buf ? 1 : feed_min(),
 				       live->pace.buf ? 0 : DMXCSA_FEED_WAIT_MS))
 				m = line_take(&live->line, dp->obuf, BUFSZ, now_ns(),
@@ -7677,6 +7714,8 @@ static int show(struct seq_file *m, void *v)
 		   relink, pace_on,
 		   clamp(READ_ONCE(tap_kb), 64, 8192), feed_min() >> 10,
 		   DMXCSA_FEED_WAIT_MS);
+	if (READ_ONCE(prebuffer))
+		seq_printf(m, ", prebuffer %d ms", clamp(READ_ONCE(prebuffer), 0, PREBUFFER_MAX_MS));
 	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
 	show_cpufreq(m);
 

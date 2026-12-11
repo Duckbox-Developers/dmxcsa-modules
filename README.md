@@ -396,6 +396,11 @@ Module options are not set in `/etc/modprobe.d`. The defaults are worked out
 per build target and at load; to try another value, write it to
 `/sys/module/dmxcsa/parameters/` (until the next restart).
 
+`prebuffer` depends on the receiver or amplifier behind the box, not on the
+box, and has no default worth building in. Where the image has no setting for
+it, it goes on the `modprobe` line of the init script (`modprobe dmxcsa
+prebuffer=1500`); an update of the package writes the init script anew.
+
 ## Playback delay
 
 A control word that comes after its crypto period has started leaves the
@@ -478,6 +483,7 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `shadow` | the demux node the decoder runs on; -1 (default) takes one nobody else has set a source on, near the middle, and gets its dvr as source each time; on boxes whose driver leads only the last node to the decoder (`shadow-<box> := last` in `src/Makefile`: osmini, osminiplus) that one. A node set while running is taken from the next channel change on, to try one a driver leads to its decoder; -1 picks again, `last` takes the last node, also at load (`modprobe dmxcsa shadow=last`) (writable) |
 | `adapter` | the dvb adapter, 0 (load time only) |
 | `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence, 64 the path is not set up anew after a dark period (for drivers where stopping the clock filter stops the system time until userspace starts the picture again), 128 with 16 a further decoder (picture in picture, window of a mosaic) still gets its clock reference on its shadow, from the next channel change on; -1 (default) takes the build target's value - 23 Broadcom, 55 HiSilicon, 17 the other Dreamboxes, 64 Amlogic, 0 others - and adds 32 where the driver has fast channel change devices, whose decoders stay paused after a player paused them (55 on the Vu+ Uno 4K); reading gives the value in force; 128 is never set by itself. The decoder hooks are put in at load only when a bit other than 64 is set (writable) |
+| `prebuffer` | ms the decoder's stream starts with in hand, 0-2000: the first packets of a service are held that much longer and then go at once, and the decoder keeps that much buffered for good, for receivers or amplifiers that drop sound when the stream comes just in time (AC3/DTS passthrough). The channel change takes that much longer. Defaults to 0; read when a service starts (writable) |
 | `pace` | 1 paces the decoder's stream by its pcr behind a tap that hands over in blocks, 0 never; from the next channel change. Defaults to 1, 0 where a decoder does not take it (`pace-<box>` in `src/Makefile`: et5x00, et6x00, et9x00, dm500hd, dm500hdv2, dm7020hd, dm7020hdv2, dm800se, dm800sev2) (writable) |
 | `recpump` | 1 reads the tap from a recpump of our own where the driver has the Nexus api, exported or found by its shape, 0 leaves it to the driver as on a box that has not, for testing; from the next channel change. Defaults to 1 (writable) |
 | `tap_kb` | the tap's buffer in KB, 64-8192; from the next channel change. Defaults to 2048 (`tap-kb-<box>` in `src/Makefile` for another per box). A Vu+ driver hands over no more than the tap has room for, other drivers throw away a block that does not fit (writable) |
