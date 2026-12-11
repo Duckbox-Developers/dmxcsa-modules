@@ -47,11 +47,28 @@ static int (*p_vuband)(void *, void *);
 static u32 vuband_ctx[VUBAND_CTX / sizeof(u32)];
 static struct module *vuband_mod;
 
+/*
+ * The Vu+ driver gives a recording, a timeshift or a stream recpump i for its
+ * slot i, the first free one counted from 0, and that one fails if the number
+ * is taken (bcm7335_recpump_start_pidchannel: "NEXUS_Recpump_Open NULL").
+ * NEXUS_ANY_ID hands out the lowest free number, its slot 0, so ours are
+ * opened right after its slots instead. How many it has, 23 or 16, is read
+ * from that function: the bound of the loop that walks its slots of 436 bytes
+ * each. The few numbers it opens fixed, for the video pes and the encoder (44
+ * and 47, 21 on mips), lie above ours.
+ */
+#define VU_SLOT_SIZE	436
+#define VU_SCAN		256		/* instructions; the loop comes early */
+#define NX_OWN		4		/* a tap per parser band in use, quad pip */
+static unsigned int vu_slots;
+static unsigned long nx_own;		/* the numbers of ours that are open */
+
 /* whose api it is, which decides the parser band, see nx_band() */
 enum { NX_NONE, NX_VUPLUS, NX_GIGABLUE, NX_HIDDEN };
 
 struct nxtap {
 	void *rp;
+	int id;				/* its number of ours, -1 = any */
 	int band;
 	bool started;
 	int n;
@@ -153,6 +170,118 @@ static int vuband(int src)
 	return p_vuband(feed, vuband_ctx);
 }
 
+/*
+ * Each find is checked against a second one of the same loop, and the count
+ * has to be one a driver would have; anything else is not known, see
+ * vu_slots_get().
+ */
+#define VU_SLOTS_MIN	8
+#define VU_SLOTS_MAX	32
+
+#if defined(CONFIG_ARM)
+/* a data processing immediate: 8 bits rotated right by twice 4 */
+static u32 arm_imm(u32 w)
+{
+	u32 r = 2 * ((w >> 8) & 0xf);
+
+	return r ? ror32(w & 0xff, r) : w & 0xff;
+}
+
+/* cmp rn, #imm */
+static bool arm_cmp(u32 w)
+{
+	return (w & 0x0ff0f000) == 0x03500000;
+}
+
+/*
+ * The loop bound: the first cmp with an immediate after the slot size is set
+ * (mov or movw). Before it the slots in use were checked against the last
+ * one, a cmp with one less.
+ */
+static unsigned int vu_slots_scan(const u32 *c)
+{
+	bool size = false;
+	int i, j;
+
+	for (i = 0; i < VU_SCAN; i++) {
+		u32 w = c[i], n;
+
+		if (((w & 0x0fef0000) == 0x03a00000 && arm_imm(w) == VU_SLOT_SIZE) ||
+		    ((w & 0x0ff00000) == 0x03000000 &&
+		     (((w >> 4) & 0xf000) | (w & 0xfff)) == VU_SLOT_SIZE)) {
+			size = true;
+			continue;
+		}
+		if (!size || !arm_cmp(w) || arm_imm(w) < 2)
+			continue;
+		n = arm_imm(w);
+		for (j = 0; j < i; j++)
+			if (arm_cmp(c[j]) && arm_imm(c[j]) == n - 1)
+				return n;
+		return 0;
+	}
+	return 0;
+}
+#elif defined(CONFIG_MIPS)
+/* slti rt, rs, imm: its immediate, else 0 */
+static u32 mips_slti(u32 w)
+{
+	return w >> 26 == 0x0a ? w & 0xffff : 0;
+}
+
+/*
+ * The loop bound: the last slti with a count before the slot size is loaded
+ * (li: addiu or ori from zero), the loop itself; after it the same bound once
+ * more, the slots in use checked against it.
+ */
+static unsigned int vu_slots_scan(const u32 *c)
+{
+	unsigned int n = 0;
+	int i, j;
+
+	for (i = 0; i < VU_SCAN; i++) {
+		u32 w = c[i], op = w >> 26;
+
+		if ((op == 0x09 || op == 0x0d) && !((w >> 21) & 31) &&
+		    (w & 0xffff) == VU_SLOT_SIZE) {
+			for (j = i + 1; n && j < VU_SCAN; j++)
+				if (mips_slti(c[j]) == n)
+					return n;
+			return 0;
+		}
+		if (mips_slti(w) >= 2)
+			n = mips_slti(w);
+	}
+	return 0;
+}
+#else
+static unsigned int vu_slots_scan(const u32 *c)
+{
+	return 0;
+}
+#endif
+
+/* the slots of the Vu+ driver, 0 = not known; its chip module is held */
+static unsigned int vu_slots_get(void)
+{
+	unsigned long a = dmxcsa_ksym("bcm7335_recpump_start_pidchannel");
+	struct module *mod;
+	unsigned int n;
+
+	if (!a || (a & 3))
+		return 0;
+	/* all it reads lies in that module */
+	preempt_disable();
+	mod = dmxcsa_module_at(a);
+	if (dmxcsa_module_at(a + VU_SCAN * 4 - 4) != mod)
+		mod = NULL;
+	preempt_enable();
+	if (!mod || mod != vuband_mod)
+		return 0;
+	n = vu_slots_scan((const u32 *)a);
+	return n >= VU_SLOTS_MIN && n <= VU_SLOTS_MAX ? n : 0;
+}
+
 int nx_init(void)
 {
 	if (sizeof(void *) != 4)
@@ -203,6 +332,14 @@ int nx_init(void)
 		pr_info("dmxcsa: the Vu+ driver tells no parser band, the tap stays its own\n");
 		driver = NX_NONE;
 	}
+	if (driver == NX_VUPLUS) {
+		vu_slots = vu_slots_get();
+		if (!vu_slots) {
+			pr_info("dmxcsa: the slots of the Vu+ driver's recordings are not known, the tap stays its own\n");
+			vuband_put();
+			driver = NX_NONE;
+		}
+	}
 	if (driver == NX_NONE) {
 		nx_put_all();
 		return 0;
@@ -210,6 +347,9 @@ int nx_init(void)
 	if (driver == NX_HIDDEN)
 		pr_info("dmxcsa: the tap comes from a recpump of our own, its api found in %s by its shape\n",
 			hidden_mod->name);
+	else if (driver == NX_VUPLUS)
+		pr_info("dmxcsa: the tap comes from a recpump of our own, number %u on, after the driver's slots\n",
+			vu_slots);
 	else
 		pr_info("dmxcsa: the tap comes from a recpump of our own\n");
 	return 0;
@@ -256,9 +396,26 @@ struct nxtap *nx_open(int band)
 	if (!t || !s)
 		goto fail;
 	t->band = band;
+	t->id = -1;
 	p_getdefopen(s);
 	s[4] = NX_THRESHOLD;			/* data.dataReadyThreshold */
-	t->rp = p_open(NEXUS_ANY_ID, s);
+	if (driver == NX_VUPLUS) {
+		int i;
+
+		/* the lowest number of ours not open; one the api refuses,
+		 * taken by someone else, is skipped */
+		for (i = 0; i < NX_OWN && !t->rp; i++) {
+			if (test_and_set_bit(i, &nx_own))
+				continue;
+			t->rp = p_open(vu_slots + i, s);
+			if (t->rp)
+				t->id = i;
+			else
+				clear_bit(i, &nx_own);
+		}
+	} else {
+		t->rp = p_open(NEXUS_ANY_ID, s);
+	}
 	if (!t->rp)
 		goto fail;
 	memset(s, 0, NX_SETTINGS);
@@ -268,6 +425,8 @@ struct nxtap *nx_open(int band)
 	s[3] = 0;
 	if (p_setsettings(t->rp, s)) {
 		p_close(t->rp);
+		if (t->id >= 0)
+			clear_bit(t->id, &nx_own);
 		goto fail;
 	}
 	kfree(s);
@@ -288,6 +447,8 @@ void nx_close(struct nxtap *t)
 		p_stop(t->rp);
 	p_removeall(t->rp);
 	p_close(t->rp);
+	if (t->id >= 0)
+		clear_bit(t->id, &nx_own);
 	for (i = 0; i < t->n; i++)
 		p_pcclose(t->pch[i]);
 	kfree(t);
