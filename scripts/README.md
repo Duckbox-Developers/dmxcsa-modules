@@ -137,9 +137,11 @@ picks the one the running kernel can load.
 BUILDENV=<buildenv> setsid nohup scripts/build-all.sh > build-all.out 2>&1 < /dev/null &
 ```
 
-Builds every box of `make list` in turn and then the second kernels, which
-takes hours. In `~/dmxcsa-ko-all/`
-(or `$OUT`):
+Builds every box of `make list` and then the second kernels, which takes
+hours. The boxes named in `FIRST="box box@kernel …"` go first, one after the
+other; then the list runs in two halves side by side, cut where the build dir
+changes so the two never share one; then the second kernels, and at the end
+once more whatever failed. In `~/dmxcsa-ko-all/` (or `$OUT`):
 
 - `progress.log` - the box being built
 - `results.tsv` - per box: result, seconds, module path, vermagic, built-in

@@ -4,6 +4,10 @@
 # results.tsv lists per box whether the build worked and what the module carries.
 # Starting it again resumes: boxes already OK in results.tsv are skipped.
 #
+# The boxes in FIRST go first, then the list in two halves side by side, cut
+# where the build dir changes so the two never share one; last the second
+# kernels, and once more whatever failed.
+#
 #   BUILDENV=/path/to/buildenv [OUT=~/dmxcsa-ko-all] [FIRST="box ..."] scripts/build-all.sh
 #
 # Meant to run detached, it takes hours:
@@ -58,7 +62,7 @@ mkdir -p "$O/log"
 cd "$BUILDENV"
 make list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {print $2, $3, $5}' > "$O/boxes.txt"
 [ -s "$O/results.tsv" ] || printf "box\tdir\tarch\tresult\tsecs\tko\tvermagic\tparams\tneon\n" > "$O/results.tsv"
-while pgrep -f "bitbake .*dmxcsa-ko" >/dev/null; do sleep 5; done
+while pgrep -f "bin/bitbake .*dmxcsa-ko" >/dev/null; do sleep 5; done
 
 # build one box; with a kernel version as 4th argument against that kernel
 build() {
@@ -120,20 +124,38 @@ for f in $FIRST; do
 	build $e < /dev/null || exit 1
 done
 
-n=0
-total=$(wc -l < "$O/boxes.txt")
-while read -r m oem arch; do
-	n=$((n+1))
-	pos="[$n/$total]"
-	build "$m" "$oem" "$arch" < /dev/null || break
-done < "$O/boxes.txt"
+# the boxes of lines $1 to $2, tagged $3 in the progress log
+run_part() {
+	n=0
+	sed -n "$1,$2p" "$O/boxes.txt" | while read -r m oem arch; do
+		n=$((n+1))
+		pos="[$3 $n/$(($2 - $1 + 1))]"
+		build "$m" "$oem" "$arch" < /dev/null || break
+	done
+}
 
-# the second kernels last
-echo "$EXTRA_KERNELS" | while read -r m oem arch kver; do
-	[ -n "$m" ] || continue
-	pos="[extra]"
-	build "$m" "$oem" "$arch" "$kver" < /dev/null || break
-done
+# the second kernels
+run_extra() {
+	echo "$EXTRA_KERNELS" | while read -r m oem arch kver; do
+		[ -n "$m" ] || continue
+		pos="[$1]"
+		build "$m" "$oem" "$arch" "$kver" < /dev/null || break
+	done
+}
+
+# the list cut in the middle, moved on to where the build dir changes
+total=$(wc -l < "$O/boxes.txt")
+cut=$(awk -v h=$(( (total + 1) / 2 )) 'NR >= h && prev != "" && $2 != prev { print NR - 1; exit } { prev = $2 }' "$O/boxes.txt")
+[ -n "$cut" ] || cut=$total
+run_part 1 "$cut" a &
+[ "$cut" -lt "$total" ] && run_part $((cut + 1)) "$total" b &
+wait
+
+run_extra extra
+# once more, for whatever failed: build() skips the boxes that are OK
+pos="[retry]"
+run_part 1 "$total" retry
+run_extra retry
 
 echo "DONE $(date +%H:%M:%S)" >> "$O/progress.log"
 touch "$O/DONE"

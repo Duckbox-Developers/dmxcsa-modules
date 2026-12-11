@@ -175,6 +175,22 @@ endif
 # turns that into an error; the sources stay untouched instead.
 ccflags-y += -Wno-declaration-after-statement
 
+# usleep_range came with 2.6.36 and kmalloc_array with 3.4, some older
+# kernels carry them anyway (the STLinux 2.6.32 has usleep_range)
+ifeq ($(shell grep -qsw usleep_range $(srctree)/include/linux/delay.h && echo y),)
+  ccflags-y += -DDMXCSA_NO_USLEEP_RANGE
+endif
+ifeq ($(shell grep -qsw kmalloc_array $(srctree)/include/linux/slab.h && echo y),)
+  ccflags-y += -DDMXCSA_NO_KMALLOC_ARRAY
+endif
+
+# kbuild before 2.6.24 (the dm800) knows only EXTRA_CFLAGS
+ifeq ($(VERSION).$(PATCHLEVEL),2.6)
+  ifeq ($(shell [ $(SUBLEVEL) -lt 24 ] && echo y),y)
+    EXTRA_CFLAGS += $(ccflags-y)
+  endif
+endif
+
 # Drop the compiler's .comment/ident string from our objects. One small part
 # of keeping the shipped module from naming itself; the rest (local symbol
 # names, see scripts/obfsym.py; the .comment section) is dropped at strip time.

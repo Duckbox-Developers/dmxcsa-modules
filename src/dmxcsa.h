@@ -77,6 +77,18 @@ static inline void *vzalloc(unsigned long size)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 33)
 #define strim			strstrip
 #endif
+/* and what the kernels of dcube (2.6.34) and dm800 (2.6.18) lack, see Makefile */
+#ifdef DMXCSA_NO_USLEEP_RANGE
+#include <linux/delay.h>
+#define usleep_range(min, max)	msleep(((min) + 999) / 1000)
+#endif
+#ifdef DMXCSA_NO_KMALLOC_ARRAY
+#include <linux/slab.h>
+static inline void *kmalloc_array(size_t n, size_t size, gfp_t flags)
+{
+	return size && n > ULONG_MAX / size ? NULL : kmalloc(n * size, flags);
+}
+#endif
 
 #include "dvbcsa/dvbcsa.h"
 

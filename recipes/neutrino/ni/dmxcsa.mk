@@ -1,0 +1,45 @@
+################################################################################
+#
+# dmxcsa - in-kernel CSA-ALT descrambler
+#
+# Goes to package/dmxcsa/ of ni-buildsystem; patches/ next to it are applied
+# to the source as usual. Built by: make dmxcsa
+#
+################################################################################
+
+DMXCSA_VERSION = 2.0-preview5
+DMXCSA_DIR = dmxcsa.git
+DMXCSA_SOURCE = dmxcsa.git
+DMXCSA_SITE = git@github.com:WXbet-org
+DMXCSA_SITE_METHOD = git
+
+# a tag that was moved is taken again
+define DMXCSA_FETCH_TAGS
+	git -C $(DL_DIR)/$(DMXCSA_SOURCE) fetch -q --tags --force
+endef
+DMXCSA_POST_DOWNLOAD_HOOKS += DMXCSA_FETCH_TAGS
+
+# libdvbcsa is a submodule, which the download leaves out
+define DMXCSA_SUBMODULES
+	git -C $(PKG_BUILD_DIR) submodule -q update --init
+endef
+DMXCSA_POST_EXTRACT_HOOKS += DMXCSA_SUBMODULES
+
+# a gcc from 15 on speaks C23 by default, which old kernels trip over; the
+# gcc 4.9 of the Coolstream boxes does not know gnu17 yet
+DMXCSA_STD = $(shell $(TARGET_CC) -std=gnu17 -E -x c /dev/null > /dev/null 2>&1 && echo -std=gnu17)
+
+DMXCSA_MAKE_OPTS = \
+	-C src \
+	KERNELDIR=$(BUILD_DIR)/$(KERNEL_DIR) \
+	DMXCSA_BOX=$(BOXMODEL) \
+	$(if $(DMXCSA_STD),KCFLAGS=$(DMXCSA_STD)) \
+	modules
+
+define DMXCSA_INSTALL_CMDS
+	$(TARGET_STRIP) --strip-debug $(PKG_BUILD_DIR)/src/dmxcsa.ko
+	$(INSTALL_DATA) -D $(PKG_BUILD_DIR)/src/dmxcsa.ko $(TARGET_modulesdir)/extra/dmxcsa.ko
+endef
+
+dmxcsa: kernel.do_compile | $(TARGET_DIR)
+	$(call kernel-module)

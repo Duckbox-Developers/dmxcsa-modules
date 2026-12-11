@@ -43,10 +43,15 @@
 #define MOD_BASE(m)	((unsigned long)(m)->core_layout.base)
 #define MOD_TEXT(m)	((m)->core_layout.text_size)
 #define MOD_RO(m)	((m)->core_layout.ro_size)
-#else
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 38)
 #define MOD_BASE(m)	((unsigned long)(m)->module_core)
 #define MOD_TEXT(m)	((m)->core_text_size)
 #define MOD_RO(m)	((m)->core_ro_size)
+#else
+/* no read-only part of its own yet: the constants lie somewhere after the code */
+#define MOD_BASE(m)	((unsigned long)(m)->module_core)
+#define MOD_TEXT(m)	((m)->core_text_size)
+#define MOD_RO(m)	((m)->core_size)
 #endif
 
 #if !defined(CONFIG_KALLSYMS)
