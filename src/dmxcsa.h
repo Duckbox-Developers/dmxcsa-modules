@@ -14,6 +14,28 @@
 #include <linux/ktime.h>
 #include <linux/version.h>
 
+/* what 2.6.18 (the dm800, which counts itself 2.6.19) does not have yet; bool
+ * and the like come from kcompat.h, which every file sees first */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 20)
+#include <linux/hrtimer.h>
+#include <linux/time.h>
+static inline ktime_t ktime_get(void)
+{
+	struct timespec ts;
+
+	ktime_get_ts(&ts);
+	return timespec_to_ktime(ts);
+}
+
+static inline ktime_t ktime_get_real(void)
+{
+	struct timespec ts;
+
+	getnstimeofday(&ts);
+	return timespec_to_ktime(ts);
+}
+#endif
+
 /* what 3.14 does not have yet */
 #ifndef READ_ONCE
 #define READ_ONCE(x)		ACCESS_ONCE(x)
@@ -88,6 +110,128 @@ static inline void *kmalloc_array(size_t n, size_t size, gfp_t flags)
 {
 	return size && n > ULONG_MAX / size ? NULL : kmalloc(n * size, flags);
 }
+#endif
+
+/* 64-bit divisions, math64.h came with 2.6.26 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 26)
+#include <linux/math64.h>
+#else
+#include <asm/div64.h>
+#include <linux/bitops.h>
+static inline u64 div_u64_rem(u64 n, u32 d, u32 *rem)
+{
+	*rem = do_div(n, d);
+	return n;
+}
+
+static inline u64 div_u64(u64 n, u32 d)
+{
+	do_div(n, d);
+	return n;
+}
+
+static inline u64 div64_u64(u64 n, u64 d)
+{
+	u32 high = d >> 32;
+	u64 q;
+	int s;
+
+	if (!high)
+		return div_u64(n, d);
+	s = 1 + fls(high);
+	q = div_u64(n >> s, d >> s);
+	if (q)
+		q--;
+	if (n - q * d >= d)
+		q++;
+	return q;
+}
+
+static inline s64 div_s64(s64 n, s32 d)
+{
+	u64 q = div_u64(n < 0 ? -n : n, d < 0 ? -d : d);
+
+	return (n < 0) != (d < 0) ? -(s64)q : (s64)q;
+}
+#endif
+
+/* whether we run in a thread of the kernel's own; PF_KTHREAD came with 2.6.27 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 27)
+#define in_kthread()		(current->flags & PF_KTHREAD)
+#else
+#define in_kthread()		(!current->mm)
+#endif
+
+/* the rest of what 2.6.18 (the dm800) lacks */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 20)
+#include <linux/kernel.h>
+#include <linux/workqueue.h>
+#include <linux/cpumask.h>
+#include <linux/sched.h>
+#define pr_err(fmt, ...)	printk(KERN_ERR fmt, ##__VA_ARGS__)
+#define pr_warning(fmt, ...)	printk(KERN_WARNING fmt, ##__VA_ARGS__)
+#define pr_info_ratelimited(fmt, ...)	\
+	do { if (printk_ratelimit()) printk(KERN_INFO fmt, ##__VA_ARGS__); } while (0)
+#define task_tgid_nr(t)		((t)->tgid)
+#define is_vmalloc_addr(p)	\
+	((unsigned long)(p) >= VMALLOC_START && (unsigned long)(p) < VMALLOC_END)
+/* a 32-bit box: a long is an int */
+#define atomic_long_inc_not_zero(l)	atomic_inc_not_zero((atomic_t *)(l))
+/* no events with their own variables yet: the bare one */
+#define kobject_uevent_env(k, a, env)	((void)(env), kobject_uevent(k, a))
+
+static inline bool sysfs_streq(const char *a, const char *b)
+{
+	while (*a && *a == *b) {
+		a++;
+		b++;
+	}
+	if (*a == *b)
+		return true;
+	if (!*a && *b == '\n' && !b[1])
+		return true;
+	return !*b && *a == '\n' && !a[1];
+}
+
+/* a work function took the work's data then, here the work itself */
+static inline void dmxcsa_init_work(struct work_struct *w, void (*fn)(struct work_struct *))
+{
+	INIT_WORK(w, (void (*)(void *))fn, w);
+}
+#undef INIT_WORK
+#define INIT_WORK(w, fn)	dmxcsa_init_work(w, fn)
+/* one work struct, with its timer, did both; our delayed works go to the long queue */
+#define delayed_work		work_struct
+#define DECLARE_DELAYED_WORK(n, fn)	\
+	struct work_struct n = __WORK_INITIALIZER(n, (void (*)(void *))(fn), &(n))
+#define flush_work(w)		flush_workqueue(system_long_wq)
+#define cancel_delayed_work_sync(w)	\
+	({ cancel_delayed_work(w); flush_workqueue(system_long_wq); 0; })
+
+#define cpumask_clear(m)	cpus_clear(*(m))
+#define cpumask_set_cpu(c, m)	cpu_set(c, *(m))
+#define cpumask_equal(a, b)	cpus_equal(*(a), *(b))
+#define cpumask_empty(m)	cpus_empty(*(m))
+#define cpumask_weight(m)	cpus_weight(*(m))
+#define cpu_online_mask		(&cpu_online_map)
+#define set_cpus_allowed_ptr(t, m)	set_cpus_allowed(t, *(m))
+
+#include <linux/proc_fs.h>
+static inline struct proc_dir_entry *proc_create(const char *name, mode_t mode,
+						 struct proc_dir_entry *parent,
+						 const struct file_operations *fops)
+{
+	struct proc_dir_entry *p = create_proc_entry(name, mode, parent);
+
+	if (p)
+		p->proc_fops = (struct file_operations *)fops;
+	return p;
+}
+
+/* the time a thread ran, before the CFS scheduler */
+#define task_runtime_ns(t)	((t)->sched_time)
+#else
+#define task_runtime_ns(t)	((t)->se.sum_exec_runtime)
 #endif
 
 #include "dvbcsa/dvbcsa.h"

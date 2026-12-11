@@ -49,7 +49,10 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/delay.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 20)
 #include <linux/ratelimit.h>
+#endif
 #include <linux/hrtimer.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
@@ -821,7 +824,7 @@ static void own_run(void (*fn)(void *), void *arg)
 {
 	struct own_job j;
 
-	if ((current->flags & PF_KTHREAD) || !own_task) {
+	if (in_kthread() || !own_task) {
 		fn(arg);
 		return;
 	}
@@ -882,7 +885,7 @@ static void (*fput_sync)(struct file *);
 
 static void own_close(struct file *f)
 {
-	if (fput_sync && (current->flags & PF_KTHREAD)) {
+	if (fput_sync && in_kthread()) {
 		get_file(f);
 		filp_close(f, NULL);
 		fput_sync(f);
@@ -4626,7 +4629,7 @@ static size_t feed_min(void)
  * The little cores are known by their part numbers; where a chip has both, the
  * workers keep to the others.
  */
-static struct cpumask big_cpus;
+static cpumask_t big_cpus;
 
 #if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
 static void midr_fn(void *arg)
@@ -4766,10 +4769,15 @@ static bool read_apart(const struct dpath *dp)
  * would put the reader into the load average for good */
 static void reader_nap(unsigned int min_us, unsigned int max_us)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 28)
 	ktime_t t = ktime_set(0, min_us * NSEC_PER_USEC);
 
 	set_current_state(TASK_INTERRUPTIBLE);
 	schedule_hrtimeout_range(&t, (u64)(max_us - min_us) * NSEC_PER_USEC, HRTIMER_MODE_REL);
+#else
+	/* no hrtimer sleep yet: a tick at least */
+	schedule_timeout_interruptible(usecs_to_jiffies(min_us) ?: 1);
+#endif
 }
 
 /*
@@ -6616,7 +6624,7 @@ static void flt_close(struct file *flt)
 {
 	struct flt_close fc;
 
-	if (current->flags & PF_KTHREAD) {
+	if (in_kthread()) {
 		flt_close_now(flt);
 		return;
 	}
@@ -6917,7 +6925,7 @@ static u64 threads_ns(struct task_struct *const *t)
 
 	for (i = 0; i < MAX_PATHS; i++)
 		if (t[i])
-			ns += READ_ONCE(t[i]->se.sum_exec_runtime);
+			ns += READ_ONCE(task_runtime_ns(t[i]));
 	return ns;
 }
 
@@ -7706,6 +7714,29 @@ static const struct file_operations pops = {
 
 /* ------------------------------------------------------------- setup */
 
+/* whether a device file is there, and its minor if it has an inode */
+static bool dev_lookup(const char *name, int *minor)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 28)
+	struct path p;
+
+	if (kern_path(name, LOOKUP_FOLLOW, &p))
+		return false;
+	if (p.dentry->d_inode)
+		*minor = iminor(p.dentry->d_inode);
+	path_put(&p);
+#else
+	struct nameidata p;
+
+	if (path_lookup(name, LOOKUP_FOLLOW, &p))
+		return false;
+	if (p.dentry->d_inode)
+		*minor = iminor(p.dentry->d_inode);
+	path_release(&p);
+#endif
+	return true;
+}
+
 /*
  * The minor a node's files show, read from the node itself. Some kernels
  * keep another number in the dvb device than the node has, and then
@@ -7714,15 +7745,10 @@ static const struct file_operations pops = {
 static int node_minor(struct dvb_device *d, const char *kind)
 {
 	char name[64];
-	struct path p;
 	int minor = d->minor;
 
 	snprintf(name, sizeof(name), "/dev/dvb/adapter%d/%s%d", d->adapter->num, kind, d->id);
-	if (!kern_path(name, LOOKUP_FOLLOW, &p)) {
-		if (p.dentry->d_inode)
-			minor = iminor(p.dentry->d_inode);
-		path_put(&p);
-	}
+	dev_lookup(name, &minor);
 	if (minor != d->minor)
 		pr_info("dmxcsa: %s %d has minor %d, its device says %d\n", kind, d->id, minor, d->minor);
 	return minor;
@@ -7732,13 +7758,10 @@ static int node_minor(struct dvb_device *d, const char *kind)
 static bool dev_file(struct dvb_device *d, const char *kind)
 {
 	char name[64];
-	struct path p;
+	int minor;
 
 	snprintf(name, sizeof(name), "/dev/dvb/adapter%d/%s%d", d->adapter->num, kind, d->id);
-	if (kern_path(name, LOOKUP_FOLLOW, &p))
-		return false;
-	path_put(&p);
-	return true;
+	return dev_lookup(name, &minor);
 }
 
 static struct file *open_dev(const char *kind, int nr, int flags)
@@ -7771,9 +7794,13 @@ static struct file *open_dvr(int nr, long *err)
 	if (IS_ERR(f) && PTR_ERR(f) == -EINVAL) {
 		f = filp_open(name, O_WRONLY, 0);
 		if (!IS_ERR(f)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 30)
 			spin_lock(&f->f_lock);
 			f->f_flags |= O_NONBLOCK;
 			spin_unlock(&f->f_lock);
+#else
+			f->f_flags |= O_NONBLOCK;
+#endif
 			say("%s opened without O_NONBLOCK, which the driver refuses; set afterwards",
 			    name);
 		}

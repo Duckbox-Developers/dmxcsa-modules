@@ -16,7 +16,6 @@
  */
 #include <linux/kernel.h>
 #include <linux/vmalloc.h>
-#include <linux/math64.h>
 #include <linux/string.h>
 
 #include "dmxcsa.h"

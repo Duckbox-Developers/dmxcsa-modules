@@ -21,6 +21,49 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/version.h>
+#include <linux/compiler.h>
+
+/* not in 2.6.18 (the dm800, which counts itself 2.6.19) yet */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 20)
+typedef _Bool bool;
+enum { false = 0, true = 1 };
+#endif
+#ifndef ACCESS_ONCE
+#define ACCESS_ONCE(x)		(*(volatile typeof(x) *)&(x))
+#endif
+#ifndef __printf
+#define __printf(a, b)		__attribute__((format(printf, a, b)))
+#endif
+#ifndef __maybe_unused
+#define __maybe_unused		__attribute__((unused))
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 20)
+#include <linux/list.h>
+#define list_first_entry(head, type, member)	list_entry((head)->next, type, member)
+#define DIV_ROUND_UP(n, d)	(((n) + (d) - 1) / (d))
+#define clamp(v, lo, hi)	({ typeof(v) __v = (v); __v < (lo) ? (lo) : __v > (hi) ? (hi) : __v; })
+
+static inline int strict_strtol(const char *s, unsigned int base, long *res)
+{
+	char *end;
+
+	*res = simple_strtol(s, &end, base);
+	if (end == s || (*end && !(*end == '\n' && !end[1])))
+		return -EINVAL;
+	return 0;
+}
+
+static inline int strict_strtoul(const char *s, unsigned int base, unsigned long *res)
+{
+	char *end;
+
+	*res = simple_strtoul(s, &end, base);
+	if (end == s || (*end && !(*end == '\n' && !end[1])))
+		return -EINVAL;
+	return 0;
+}
+#endif
 
 /*
  * The NEON bitslice pulls in <arm_neon.h>, which includes <stdint.h>. The
