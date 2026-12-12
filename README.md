@@ -325,6 +325,22 @@ the running kernel:
 - where the userspace player has a software descrambler of its own, disable it,
   otherwise the two work against each other
 
+## Source
+
+The module's source is in [`src/`](src/), with how it works inside, how to
+build it and its pitfalls in [`src/README.md`](src/README.md); the build
+recipes are in [`recipes/`](recipes/), the build and release scripts in
+[`scripts/`](scripts/). Each release is tagged on the commit that sets its
+version.
+
+libdvbcsa is a submodule, so clone with it:
+
+```sh
+git clone --recurse-submodules https://github.com/oe-alliance-kernels/dmxcsa-modules
+```
+
+The "Source code" archives of a release leave `src/libdvbcsa` empty.
+
 ## License
 
 GPL-2.0-or-later, see [LICENSE](LICENSE).

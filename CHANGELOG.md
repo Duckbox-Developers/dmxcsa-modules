@@ -1,0 +1,127 @@
+# Changelog
+
+## 2.0-preview5
+
+- Vu+ and Gigablue receivers: the stream no longer comes from the driver in
+  blocks of 376 KB (Vu+) or 188 KB (Gigablue) but from a recorder of the
+  module's own, evenly in pieces of a few KB. Picture and sound start sooner
+  after a channel change (on a vuuno4k the first packets arrive 61 ms after
+  the switch instead of 444 ms), and there are no more short hangs when the
+  bitrate drops.
+- AXAS E4HD Ultra and the other gfutures receivers (e4hd, hd51 drivers): the
+  same even stream. Their driver hides the names of its functions; the module
+  finds them by their shape when it loads. Where it does not find them, it
+  falls back to the driver's blocks and spreads them out as before, and the
+  kernel log says why, down to the functions it missed.
+- New: SH4 receivers with the STM PTI (STx7100, STx7105, STx7111) on the
+  2.6.32 kernels of Neutrino, Titan and the other SH4 images, also with
+  oscam's box types ufs910, duckbox and dbox2. The README explains how to load
+  the module on Neutrino and Titan.
+- New: modules for Neutrino, built against the kernels of neutrino-images
+  (`dmxcsa-ni_<box>-…`, with an opkg installer for the boxes that have opkg)
+  and buildsystem-ddt (`dmxcsa-ddt_<box>-…`), the Coolstream receivers and the
+  Dreambox dm800 (2.6.18) included. The README explains how to set them up
+  where there is no installer.
+- Late control words: when the playback delay rises, picture and sound play on
+  clean after a short freeze at the raise. Slow receivers (MIPS) no longer
+  break up until the next channel change.
+- Higher delays: from about 4.4 s on, channels with long control word periods
+  no longer show garbage or a short hang at the start of a period.
+- Receivers whose driver hands the stream over in blocks: the start cushion
+  is sized from the blocks and is the same on every channel change.
+- Closing teletext or another filter on a channel's pid no longer interrupts
+  picture and sound. The module watches whether the driver keeps the pid
+  instead of going by a list of boxes.
+- HiSilicon receivers: the sound no longer runs about 100 ms ahead of the
+  picture on some channels.
+- New switch `recpump` under `/sys/module/dmxcsa/parameters/` to leave the
+  stream to the driver for testing. The README names every parameter with
+  its default.
+- Diagnostics: `/proc/dmxcsa` names where each channel's stream comes from
+  (recpump, demux, recording or paced), and shows the longest pause to the
+  decoder, what a block spans, the CPU clock and the picture size. A pause
+  of 500 ms and more, which no decoder bridges, is logged as a dropout.
+  `debug=1` logs every late block.
+- The module file is smaller.
+
+## 2.0-preview4
+
+- Vu+ and Gigablue receivers: far fewer short hiccups of picture and sound -
+  at the start after switching channels, on channels with a high bitrate and
+  when the bitrate drops. The module no longer loses step when the driver ends
+  a read inside a packet, paces the blocks the driver hands over by the
+  channel's bitrate, sends out between the pieces of a block and checks every
+  block as it comes; on Vu+ it gives the driver a 256 KB buffer for shorter
+  blocks.
+- Switching channels: on Vu+ with Fast Channel Change a quick switch no longer
+  leaves the next channel without picture, a new channel no longer takes over
+  the playback delay of the one before, and after a short outage of the source
+  the same channel keeps its delay, so a late control word no longer stops
+  picture and sound again.
+- Recordings, timeshift and streams of the channel being watched are no longer
+  descrambled a second time and cost hardly any extra CPU load. Bitrate and
+  audio channel detection get the clear stream under the channel's own pids,
+  and `/sys/module/dmxcsa/shadows` names the node each decoder runs on.
+- Slow receivers (MIPS): faster descrambling, and the stream is read in a
+  thread of its own, so the driver no longer loses data while the module
+  descrambles. The playback delay line grows in blocks instead of copying
+  itself, and a short backlog is worked off instead of dropped.
+- More receivers: Edision, osmini/osminiplus, protek4kx2 and u57 play CSA-ALT
+  channels; Xtrend et9x00/et5x00/et6x00 and older Dreamboxes such as the
+  dm800se v2 play without judder. The recipe passes the box name, so settings
+  for a single box apply.
+- New switches under `/sys/module/dmxcsa/parameters/`: `pace` and `tap_kb`
+  for the playback of drivers that hand over in blocks, `tap_recording` for
+  drivers that feed only a tap set up like a recording's, and `shadow` can be
+  changed while running (also `last`).
+- Diagnostics: `/proc/dmxcsa` is laid out in sections and shows the build, the
+  CPU share and where the time goes, the playback lead and the blocks the
+  driver hands over; `/sys/module/dmxcsa/drops`, `latecw` and `badcw` keep the
+  last dropouts and late or wrong control words.
+
+## 2.0-preview3
+
+- Much lower CPU load: CSA-ALT now takes a fraction of a core, on a HiSilicon
+  box about a fifth of before. On DreamOne/DreamTwo the work runs on the fast
+  cores.
+- PiP and QuadPiP (mosaic): all windows start reliably, also with several
+  CSA-ALT channels from different tuners, a window that does not start no
+  longer leaves the others black, and closing a window no longer crashes the
+  receiver on Vu+.
+- DreamOne/DreamTwo under DreamOS: the picture in picture window is no longer
+  black on CSA-ALT channels.
+- Recording a CSA-ALT channel while watching another no longer makes the sound
+  stutter.
+- Receivers that hand the stream over in blocks (several Broadcom models):
+  smoother start and fewer sound dropouts, also with MPEG audio.
+- Restarting enigma2 or switching between players no longer leaves a CSA-ALT
+  channel without picture on Vu+.
+- More receivers: HiSilicon models on both the old 4.4.35 and the new 4.4.176
+  kernel, GTMedia GT/GTX Combo, kernels up to 7.x.
+
+## 2.0-preview2
+
+- Late control words cause fewer dropouts: the playback delay adapts at once and
+  no longer jumps up after a short outage of the source.
+- Picture in picture: CSA-ALT channels show a picture in the small window too,
+  also when it comes from a second tuner.
+- Vu+ receivers with Fast Channel Change: CSA-ALT channels show a picture again
+  and no longer freeze after watching a recording.
+- Vu+ receivers: far fewer sound dropouts in the first seconds after switching
+  to a CSA-ALT channel.
+- DreamOne/DreamTwo: no longer freeze under DreamOS when switching channels, and
+  the sound comes back by itself after a short dropout.
+- Receivers whose DVB devices are numbered differently, such as older Dreamboxes
+  on kernel 3.2, play live TV again with the module installed.
+- More receivers: newer kernels, DM900/DM920 without NEON, DreamOne/DreamTwo with
+  the 4.9.113 kernel.
+
+## 2.0 preview1
+
+First public preview.
+
+- in-kernel CSA-ALT descrambler with a software bitslice engine
+- per-service shadow demux with a playback delay buffer, automatic or fixed
+- control words, pids and algorithm taken from the CA ioctls (`extended_cw_api = 1`)
+- live status at `/proc/dmxcsa` and a sysfs active-node attribute
+- prebuilt modules plus opkg and Debian installers per receiver, with boot autoload
