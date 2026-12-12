@@ -1390,7 +1390,9 @@ static bool hold_word(const struct slot *s, int p, const u8 *cw)
 		    p ? "odd" : "even");
 	}
 	ms = READ_ONCE(test_hold_ms);
-	if (!ms || held.on || s->algo != ALGO_CSA_ALT)
+	/* only a slot that descrambles: the ca client writes the same word to
+	 * every slot of a service, idle ones included */
+	if (!ms || held.on || s->algo != ALGO_CSA_ALT || !s->pkts_in)
 		return false;
 	held.node = s->node;
 	held.index = s->index;
@@ -1936,6 +1938,8 @@ struct pbpath {
 	struct pace pace;		/* the decoder's stream, see pace_out() */
 	bool pace_due;			/* its tap turned out to come in blocks */
 	int prebuffer_ms;		/* still to hold at the start, see prebuffer */
+	int prebuffer_set;		/* as asked for at the start, laid in again by a raise */
+	bool prebuffer_again;		/* raised, the prebuffer not yet laid in again */
 	struct line line;
 	struct engine *eng[MAX_SLOTS];
 	struct stm_mark mark;		/* sh4 only, see stm_pti_mark() */
@@ -1947,6 +1951,7 @@ struct nodedelay {
 	int paths;
 	u64 raises;
 	int last_late;
+	u8 raised_cw[8];		/* the word the last raise was for */
 	unsigned int limits;		/* log rate limit */
 };
 
@@ -1977,10 +1982,11 @@ static struct pbpath *path_new(int node, bool decoder)
 		n->ms = want < 0 ? AUTO_START_MS : min(want, MAX_DELAY_MS);
 		n->raises = 0;
 		n->last_late = 0;
+		memset(n->raised_cw, 0, sizeof(n->raised_cw));
 		n->limits = 0;
 	}
 	if (decoder)
-		p->prebuffer_ms = clamp(READ_ONCE(prebuffer), 0, PREBUFFER_MAX_MS);
+		p->prebuffer_set = p->prebuffer_ms = clamp(READ_ONCE(prebuffer), 0, PREBUFFER_MAX_MS);
 	/* also with no delay at all: what the demux hands over a few packets at
 	 * a time leaves the line in one piece */
 	if (line_init(&p->line, max(n->ms, AUTO_START_MS) + p->prebuffer_ms))
@@ -2039,6 +2045,10 @@ static void node_late(int node, int late, int parity, const u8 *cw)
 	struct nodedelay *n = &nd[node];
 	int was = n->ms, want;
 
+	/* the raise is taken at once, so another path that finds the same
+	 * word late afterwards is covered already: one late word, one raise */
+	if (n->automatic && !memcmp(cw, n->raised_cw, 8))
+		return;
 	n->last_late = late;
 	if (!n->automatic) {
 		/* with no delay at all a late word is what was asked for */
@@ -2075,6 +2085,7 @@ static void node_late(int node, int late, int parity, const u8 *cw)
 
 	n->ms = want;
 	n->raises++;
+	memcpy(n->raised_cw, cw, 8);
 	dmxcsa_event(DMXCSA_EV_RAISED, node);
 	late_note(node, parity, cw, late, was, want, LATE_RAISED);
 	/* No timestamp shift on a raise: leaving pcr/pts untouched lets the
@@ -2083,8 +2094,14 @@ static void node_late(int node, int late, int parity, const u8 *cw)
 	 * mipsel boxes cannot catch and freeze-bursts on. The pace's schedule
 	 * does move on by it, past the gap: else every block comes that much
 	 * later than its due and the raise eats the lead for good. */
-	if (live_of(node))
+	if (live_of(node)) {
 		live_of(node)->shift_pending += want - was;
+		/* the late word broke the picture and the sound anyway: the
+		 * decoder's prebuffer, which the gap used up, is laid in again
+		 * in the same go */
+		if (live_of(node)->prebuffer_set)
+			live_of(node)->prebuffer_again = true;
+	}
 	say("demux%d: control word was %d ms late for a %d ms delay, raised to %d ms",
 	    node, late, was, want);
 	/* the gap moves the periods in flight along with it */
@@ -4784,7 +4801,7 @@ static ssize_t tap_read(struct dpath *dp, struct pbpath *live, char *buf)
 	if (live && live->watch.on && !dp->nx)
 		tap_watch(live);
 	if (live && live->delayed &&
-	    !line_push(&live->line, buf, n, end, nd[dp->node].ms))
+	    !line_push(&live->line, buf, n, end, nd[dp->node].ms + live->prebuffer_ms))
 		drop_note(dp->node, DROP_LINE_FULL, 1, n, line_used(&live->line) >> 10,
 			  live->line.size >> 10);
 	cost_ns[COST_CHECK] += now_ns() - end;
@@ -5024,6 +5041,17 @@ static int worker_fn(void *arg)
 					say("demux%d: pace moved on by %d ms with the delay",
 					    live->node, live->shift_pending);
 				live->shift_pending = 0;
+			}
+			/* the prebuffer again, held as at the start; behind the
+			 * pace by anchoring it anew */
+			if (live->prebuffer_again) {
+				live->prebuffer_again = false;
+				live->prebuffer_ms = live->prebuffer_set;
+				if (live->pace.buf)
+					live->pace.based = false;
+				if (debug)
+					say("demux%d: prebuffer of %d ms laid in again with the raise",
+					    live->node, live->prebuffer_set);
 			}
 			path_run(live, (u8 *)dp->obuf, m);
 			if (!live->pace.buf) {
@@ -5334,7 +5362,7 @@ static void rdr_feed(int r, int node, const u8 *b, size_t n)
 		bool in;
 
 		mutex_lock(&dp->rd_lock);
-		in = line_push(&live->line, cbuf, m, now_ns(), nd[node].ms);
+		in = line_push(&live->line, cbuf, m, now_ns(), nd[node].ms + live->prebuffer_ms);
 		mutex_unlock(&dp->rd_lock);
 		if (!in)
 			drop_note(node, DROP_LINE_FULL, 1, m, line_used(&live->line) >> 10,

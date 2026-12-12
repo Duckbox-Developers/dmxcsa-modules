@@ -50,7 +50,6 @@ struct parity_state {
 	u64 cw_ns, cw_waiting_ns;		/* when each came in */
 	u64 period_start_ns;			/* when this period began coming out */
 	u64 word_late_ns;			/* a word came in while this period was out unopened */
-	int late_ms;				/* what this period ran short, until the boundary */
 	bool live;				/* the register in force holds a word */
 	bool opened;				/* the word in force has opened this period */
 	bool has_waiting;
@@ -72,7 +71,7 @@ struct engine {
 	unsigned int turn_count;
 	u16 pes_pid[PES_PIDS];
 	int pes_pid_count;
-	int late_ms;			/* published at a period boundary */
+	int late_ms;			/* what a period ran short, for the path to take */
 	int late_parity;		/* of the word it was measured on */
 	unsigned int periods;
 	unsigned int bad_reports;
@@ -202,7 +201,6 @@ static void parity_reset(struct parity_state *st)
 	st->cw_ns = st->cw_waiting_ns = 0;
 	st->period_start_ns = 0;
 	st->word_late_ns = 0;
-	st->late_ms = 0;
 	st->live = st->has_waiting = st->opened = false;
 	st->probe_armed = st->probe_retry = false;
 	st->run_dead = st->reported = st->miss_pending = false;
@@ -299,8 +297,6 @@ void engine_credit(struct engine *e, int ms)
 	e->ps[1].period_start_ns += (u64)ms * NSEC_PER_MSEC;
 	/* what was measured before is what the raise just covered - another
 	 * path on the same node saw the same late word */
-	e->ps[0].late_ms = 0;
-	e->ps[1].late_ms = 0;
 	e->late_ms = 0;
 }
 
@@ -647,8 +643,6 @@ static void take_waiting(struct engine *e, int parity);
 static void enter_period(struct engine *e, int parity)
 {
 	struct parity_state *st = &e->ps[parity];
-	int late;
-
 	u64 now = ktime_get_ns();
 	int left = e->cur_parity;
 
@@ -680,15 +674,6 @@ static void enter_period(struct engine *e, int parity)
 	st->reported = false;
 	st->probe_tries = 0;
 	e->periods++;
-
-	/* raise between two periods, not in the middle of one */
-	late = max(e->ps[0].late_ms, e->ps[1].late_ms);
-	if (late > 0) {
-		e->late_ms = late;
-		e->late_parity = e->ps[1].late_ms > e->ps[0].late_ms;
-	}
-	e->ps[0].late_ms = 0;
-	e->ps[1].late_ms = 0;
 }
 
 static void take_waiting(struct engine *e, int parity)
@@ -777,8 +762,13 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 
 			late = at > st->period_start_ns
 				? (int)div_u64(at - st->period_start_ns, NSEC_PER_MSEC) : 0;
-			if (late > st->late_ms && !catching_up)
-				st->late_ms = late;
+			/* the path raises at once, not at the next period: the
+			 * late word has broken the picture already, so the gap of
+			 * the raise falls into that outage instead of a second one */
+			if (late > e->late_ms && !catching_up) {
+				e->late_ms = late;
+				e->late_parity = parity;
+			}
 			st->run_dead = false;
 			st->word_late_ns = 0;
 		}
