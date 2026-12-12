@@ -184,6 +184,12 @@ ifeq ($(shell grep -qsw kmalloc_array $(srctree)/include/linux/slab.h && echo y)
   ccflags-y += -DDMXCSA_NO_KMALLOC_ARRAY
 endif
 
+# A compiler that builds position independent code by default (crosstool-ng's
+# of buildsystem-ddt) leaves the module needing _GLOBAL_OFFSET_TABLE_, which
+# no kernel has. Kernels turn it off themselves only from 4.9 and the stable
+# releases that took that over (4.1.45, not 4.1.20 or 3.14).
+ccflags-y += $(call cc-option,-fno-PIE)
+
 # kbuild before 2.6.24 (the dm800) knows only EXTRA_CFLAGS
 ifeq ($(VERSION).$(PATCHLEVEL),2.6)
   ifeq ($(shell [ $(SUBLEVEL) -lt 24 ] && echo y),y)
