@@ -7685,17 +7685,20 @@ static int show(struct seq_file *m, void *v)
 	int i, n = 0;
 
 	seq_printf(m, "dmxcsa %s%s\n", DMXCSA_VERSION, DMXCSA_BUILD);
+	/* active: a path runs; enabled: none for now; disabled: switched off,
+	 * with the paths the workers have yet to take down */
 	label(m, "state");
-	seq_puts(m, enabled ? "enabled" : "disabled");
 	mutex_lock(&lock);
 	for (i = 0; i < MAX_PATHS; i++)
-		if (paths[i].node >= 0) {
+		if (paths[i].node >= 0)
+			n++;
+	seq_puts(m, !enabled ? "disabled" : n ? "active" : "enabled, idle");
+	for (i = 0; i < MAX_PATHS; i++)
+		if (paths[i].node >= 0)
 			seq_printf(m, ", demux%d descrambled -> demux%d (dvr%d) -> decoder",
 				   paths[i].node, paths[i].sh, paths[i].sh);
-			n++;
-		}
 	mutex_unlock(&lock);
-	seq_puts(m, n ? "\n" : ", idle\n");
+	seq_putc(m, '\n');
 	if (lastmsg[0]) {
 		label(m, "last");
 		seq_printf(m, "%s (", lastmsg);
