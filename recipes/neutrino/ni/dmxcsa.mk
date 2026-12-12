@@ -9,9 +9,9 @@
 
 # the newest of master, as AUTOREV takes it in the openATV recipe
 DMXCSA_VERSION = master
-DMXCSA_DIR = dmxcsa.git
-DMXCSA_SOURCE = dmxcsa.git
-DMXCSA_SITE = git@github.com:WXbet-org
+DMXCSA_DIR = dmxcsa-modules.git
+DMXCSA_SOURCE = dmxcsa-modules.git
+DMXCSA_SITE = https://github.com/oe-alliance-kernels
 DMXCSA_SITE_METHOD = git
 
 # the download's master follows the remote's, even where its pull failed
@@ -38,8 +38,9 @@ DMXCSA_MAKE_OPTS = \
 	$(if $(DMXCSA_STD),KCFLAGS=$(DMXCSA_STD)) \
 	modules
 
+# strip as the openATV recipe does
 define DMXCSA_INSTALL_CMDS
-	$(TARGET_STRIP) --strip-debug $(PKG_BUILD_DIR)/src/dmxcsa.ko
+	$(TARGET_STRIP) --strip-debug -R .comment -R .note.GNU-stack $(PKG_BUILD_DIR)/src/dmxcsa.ko
 	$(INSTALL_DATA) -D $(PKG_BUILD_DIR)/src/dmxcsa.ko $(TARGET_modulesdir)/extra/dmxcsa.ko
 endef
 

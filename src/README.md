@@ -285,8 +285,11 @@ byte-identical to upstream and can be refreshed without carrying a patch.
 ## Building
 
 ```sh
-git clone --recurse-submodules <this repo>
+git clone --recurse-submodules https://github.com/oe-alliance-kernels/dmxcsa-modules
 ```
+
+Build from such a clone: the "Source code" archives of a release leave the
+`src/libdvbcsa` submodule empty.
 
 See `src/Makefile` for the exact kernel-tree invocation, and note the
 `recordmcount` pitfall documented there.

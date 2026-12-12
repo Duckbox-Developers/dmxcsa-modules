@@ -7,7 +7,7 @@ in the modules repo, where a workflow wraps them into installers.
 
 ```
 build env (bitbake dmxcsa-ko)  ->  tmp/deploy/images/<machine>/dmxcsa-<box>-<kernel version>.ko
-release-modules.sh             ->  release v<version> in the modules repo
+release-modules.sh             ->  release <version> in the modules repo
 package workflow there         ->  ipk per box, deb for the Dream boxes
 ```
 
@@ -24,8 +24,8 @@ package workflow there         ->  ipk per box, deb for the Dream boxes
 The recipes take the current `master` (`AUTOREV`). The package version comes
 from the newest git tag through the `gittag` class: tag `2.0-preview2` gives
 `2.0-preview2`, later commits `2.0-preview2-git<count>+<hash>`. The tag is
-`DMXCSA_VERSION` from `src/dmxcsa.h` as it stands; the `tag-version` workflow
-sets it on the commit that changes the version.
+`DMXCSA_VERSION` from `src/dmxcsa.h` as it stands, set by hand on the commit
+that changes the version (`src: <version>`) and pushed before the release.
 
 Nothing box specific is passed in by the recipes. The module's Makefile reads
 it from the kernel configuration:
@@ -161,10 +161,12 @@ the new commit.
 On a machine with `gh` logged in and ssh access to the build host:
 
 ```sh
+git tag -a <version> -m "dmxcsa <version>" <commit of src: <version>>
+git push origin refs/tags/<version>
 export BUILD_SSH='ssh user@buildhost' BUILDENV=<buildenv>
 scripts/release-modules.sh --dry-run    # list the modules found, nothing else
 scripts/release-modules.sh              # create the release as a draft
-gh release edit v<version> -R oe-alliance-kernels/dmxcsa-modules --draft=false
+gh release edit <version> -R oe-alliance-kernels/dmxcsa-modules --draft=false
 ```
 
 The script takes every `dmxcsa-*.ko` in the deploy folders, checks that each

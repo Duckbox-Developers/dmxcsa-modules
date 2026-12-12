@@ -114,10 +114,12 @@ fi
 
 if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
 	[ $replace = 1 ] || { echo "release $tag exists in $REPO; pass --replace to replace it" >&2; exit 1; }
-	gh release delete "$tag" -R "$REPO" --cleanup-tag --yes
+	gh release delete "$tag" -R "$REPO" --yes
 fi
 flags=(--title "$tag" --notes "$notes")
 [ $publish = 1 ] || flags+=(--draft)
 cd "$work"
-gh release create "$tag" -R "$REPO" "${flags[@]}" *.ko
+# the tag sits on the "src: <version>" commit and has to be pushed first;
+# without it gh would tag the head of master instead
+gh release create "$tag" -R "$REPO" --verify-tag "${flags[@]}" *.ko
 [ $publish = 1 ] || echo "draft created; publish it with: gh release edit $tag -R $REPO --draft=false"

@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.0.0
+
+The first release beyond the previews; it carries on from 2.0-preview5.
+
+- Vu+ receivers: timeshift and recordings work again while a CSA-ALT
+  channel plays. The module's own recorder took the driver's first
+  recording slot; it now takes numbers above the driver's slots, worked
+  out from what the driver tells about its transport.
+- Vu+ receivers with MIPS (Solo2, Duo2, Solo SE): the first CSA-ALT
+  channel no longer crashes the module.
+- New switch `prebuffer` under `/sys/module/dmxcsa/parameters/`: the
+  decoder's stream starts with that many ms in hand (0-2000) and keeps
+  them, for AV receivers and amplifiers that drop sound with AC3/DTS
+  passthrough. The channel change takes that much longer.
+- Neutrino (buildsystem-ddt): the modules for Vu+ Solo 4K, Uno 4K,
+  Ultimo 4K, Uno 4K SE, Zero 4K, dm900 and dm920 load again; they were
+  built as position independent code (now built with `-fno-PIE`) and
+  asked for a `_GLOBAL_OFFSET_TABLE_` no kernel has.
+- `/proc/dmxcsa`: the state line reads `active` while a channel is being
+  descrambled, `enabled, idle` while there is nothing to do and
+  `disabled` when switched off.
+
 ## 2.0-preview5
 
 - Vu+ and Gigablue receivers: the stream no longer comes from the driver in

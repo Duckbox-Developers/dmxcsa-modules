@@ -7,7 +7,7 @@
 #
 # the newest of master, as AUTOREV takes it in the openATV recipe
 DMXCSA_VER = master
-DMXCSA_URL = git@github.com:WXbet-org/dmxcsa.git
+DMXCSA_URL = https://github.com/oe-alliance-kernels/dmxcsa-modules.git
 DMXCSA_DIR = $(BUILD_TMP)/dmxcsa
 
 # the kernel's own name for the arch, and its release string for the folder
@@ -20,11 +20,11 @@ dmxcsa: $(D)/dmxcsa
 $(D)/dmxcsa: $(D)/kernel.do_compile
 	$(START_BUILD)
 	rm -rf $(DMXCSA_DIR)
-	$(GET-GIT-SOURCE) $(DMXCSA_URL) $(ARCHIVE)/dmxcsa.git
+	$(GET-GIT-SOURCE) $(DMXCSA_URL) $(ARCHIVE)/dmxcsa-modules.git
 	# the archive's master follows the remote's, even where its pull failed
-	git -C $(ARCHIVE)/dmxcsa.git fetch -q --tags --force origin
-	git -C $(ARCHIVE)/dmxcsa.git checkout -q -B master origin/master
-	git clone -q $(ARCHIVE)/dmxcsa.git $(DMXCSA_DIR)
+	git -C $(ARCHIVE)/dmxcsa-modules.git fetch -q --tags --force origin
+	git -C $(ARCHIVE)/dmxcsa-modules.git checkout -q -B master origin/master
+	git clone -q $(ARCHIVE)/dmxcsa-modules.git $(DMXCSA_DIR)
 	git -C $(DMXCSA_DIR) checkout -q $(DMXCSA_VER)
 	git -C $(DMXCSA_DIR) submodule -q update --init
 	set -e; cd $(DMXCSA_DIR); \
@@ -36,6 +36,7 @@ $(D)/dmxcsa: $(D)/kernel.do_compile
 		DMXCSA_BOX=$(BOXTYPE) \
 		$(DMXCSA_KCFLAGS) \
 		modules
-	$(TARGET)-strip --strip-debug $(DMXCSA_DIR)/src/dmxcsa.ko
+	# strip as the openATV recipe does
+	$(TARGET)-strip --strip-debug -R .comment -R .note.GNU-stack $(DMXCSA_DIR)/src/dmxcsa.ko
 	install -D -m 644 $(DMXCSA_DIR)/src/dmxcsa.ko $(TARGET_DIR)/lib/modules/$(DMXCSA_KREL)/extra/dmxcsa.ko
 	$(TOUCH)

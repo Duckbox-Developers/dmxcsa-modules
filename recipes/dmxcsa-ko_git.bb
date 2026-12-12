@@ -27,13 +27,11 @@ do_compile:append() {
 	fi
 }
 
-# strip debug and anything the loader does not need, drop the .comment/ident
-# string, then blank the local symbol names (scripts/obfsym.py): a reverser
-# should not get the module's whole internal design handed over in the clear.
+# strip the debug information and drop the .comment/ident string; the
+# symbols stay, so an oops names the function it happened in
 dmxcsa_strip() {
-	${KERNEL_STRIP} --strip-debug --strip-unneeded -R .comment -R .note.GNU-stack \
+	${KERNEL_STRIP} --strip-debug -R .comment -R .note.GNU-stack \
 		-o "$2" "$1"
-	python3 ${S}/../scripts/obfsym.py "$2"
 }
 
 do_deploy() {
