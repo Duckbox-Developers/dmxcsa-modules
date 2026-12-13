@@ -2,11 +2,11 @@
 /*
  * The Nexus api of a driver that hides its names.
  *
- * The gfutures drivers (e4hd, hd51 and their kin) build Nexus into a module
- * of their own with every symbol renamed to a hash, different from build to
- * build, and export none of it. The recpump functions are found by their
- * shape instead, against the same Nexus of a driver that names them (the
- * vuuno4k's dvb_base.ko, the same chip):
+ * Some drivers (e4hd, hd51 and their kin) build Nexus into a module of their
+ * own with every symbol renamed to a hash, different from build to build,
+ * and export none of it. The recpump functions are found by their shape
+ * instead, against the same Nexus of a driver that names them (dvb_base.ko,
+ * the same chip):
  *  - the recpump implementations lie together, in their source order: 28
  *    functions whose sizes follow the named driver's within a margin, three
  *    tiny ones at their places;
@@ -151,7 +151,7 @@ struct nscan {
 	char missing[320];	/* the public functions not found */
 };
 
-/* a name as the gfutures drivers hash them: __ and six hex digits */
+/* a name as these drivers hash them: __ and six hex digits */
 static bool hashed(const char *n)
 {
 	int i;

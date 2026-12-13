@@ -159,8 +159,8 @@ ifneq ($(shell grep -qs VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_drive
   ccflags-y += -DDMXCSA_VFS_NS
 endif
 
-# __module_address is no longer exported on newer kernels (5.15 on the
-# Edision and GTMedia boxes); there it is looked up by kallsyms
+# __module_address is no longer exported on newer kernels (5.15); there it
+# is looked up by kallsyms
 ifneq ($(shell grep -qsw __module_address $(objtree)/Module.symvers && echo y),)
   ccflags-y += -DDMXCSA_MODULE_ADDRESS
 endif

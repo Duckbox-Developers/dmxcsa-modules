@@ -279,8 +279,8 @@ void nx_exit(void)
  * tuner, as its chip module counts it (see vuband), Gigablue's one per demux
  * node, of the same number, that it points at the tuner the node is set to
  * (dev_dmx_feed_start, dev_dmx_set_source). The driver that hides its names
- * (gfutures) does the same: DMX_SET_SOURCE on demux N switches parser band N,
- * and only that one, to the tuner.
+ * does the same: DMX_SET_SOURCE on demux N switches parser band N, and only
+ * that one, to the tuner.
  */
 int nx_band(int node, int src, int dvr_base)
 {
