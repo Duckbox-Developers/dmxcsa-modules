@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.1
+
+- Late control words: the playback delay rises the moment a late word is
+  seen, no longer at the next period boundary seconds later. Picture and
+  sound stall once instead of twice, and the delay rises only once when
+  several paths (picture in picture, a recording) see the same late word.
+- With `prebuffer` set, the decoder's cushion is laid in again after the
+  delay rose; so far a raise used it up until the next channel change.
+- `test_cw` holds back the word of a slot that descrambles, no longer that
+  of an idle one.
+- Neutrino (neutrino-images): HD60, HD61, Multibox and Multibox SE get
+  their module also for kernel 4.4.35, which images from before the move to
+  4.4.176 still run. The installer picks the one for the running kernel.
+- VTI knows the Vu+ Duo as `bm750`; its installer comes as
+  `dmxcsa_<version>_bm750.ipk` too.
+- The modules keep the names of all their functions (in 2.0.0 most had
+  none), so a kernel crash log says where it happened.
+
 ## 2.0.0
 
 The first release beyond the previews; it carries on from 2.0-preview5.
