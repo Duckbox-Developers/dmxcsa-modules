@@ -10,10 +10,16 @@
 #
 # --dry-run       only lists the modules found, nothing is fetched or uploaded
 # --publish       publish right away instead of creating a draft
-# --replace       replace an existing release of this version
+# --replace       bring an existing release of this version up to these modules:
+#                 new and changed ones go up, those no longer built go, the notes
+#                 are renewed; the release itself stays
 # --add           add the modules the existing release of this version lacks and
 #                 build its installers again; a module it has stays as it is
-# --overwrite     with --add: replace the modules it has as well
+# --overwrite     with --add: replace the modules it has as well, where they differ
+#
+# A replaced asset starts its download count from zero again, so a module that
+# is the same as the one in the release is never uploaded again; the installer
+# workflow does the same with the installers.
 # --boxes=<file>  only the modules of the boxes listed there, one name per line
 set -euo pipefail
 
@@ -79,22 +85,40 @@ for k in "$work"/*.ko; do
 	grep -a -q "version=$ver" "$k" || { echo "$(basename "$k") is not version '$ver'" >&2; exit 1; }
 done
 
+# name<TAB>sha256 of the assets of the release
+digests() {
+	gh api "repos/$REPO/releases/tags/$tag" --jq '.assets[] | [.name, (.digest // "" | ltrimstr("sha256:"))] | @tsv'
+}
+# drop the modules that are in the release as they are; with $1 = keep, those
+# it has under the same name with other content stay
+same() {
+	local have=$1 keep=${2:-} k n d
+	for k in "$work"/*.ko; do
+		[ -e "$k" ] || continue
+		n=$(basename "$k")
+		d=$(awk -F'\t' -v n="$n" '$1 == n { print $2 }' <<< "$have")
+		[ -n "$d" ] || continue
+		if [ "$d" = "$(sha256sum < "$k" | cut -d' ' -f1)" ]; then
+			echo "unchanged: $n"
+			rm -f "$k"
+		elif [ "$keep" = keep ]; then
+			echo "in the release already: $n"
+			rm -f "$k"
+		else
+			echo "replacing: $n"
+		fi
+	done
+}
+
 # a release may be filled up later - a new box, a new kernel. What it has stays
 # as it is unless --overwrite: a box that installed the package of this version
 # does not get a module replaced under the same name
 if [ $add = 1 ]; then
-	have=$(gh release view "$tag" -R "$REPO" --json assets -q '.assets[].name')
-	for k in "$work"/*.ko; do
-		[ -e "$k" ] || continue
-		if echo "$have" | grep -qxF "$(basename "$k")"; then
-			if [ $overwrite = 1 ]; then
-				echo "replacing: $(basename "$k")"
-			else
-				echo "in the release already: $(basename "$k")"
-				rm -f "$k"
-			fi
-		fi
-	done
+	if [ $overwrite = 1 ]; then
+		same "$(digests)"
+	else
+		same "$(digests)" keep
+	fi
 	# bare names from inside the folder: 400 full paths go beyond what a
 	# Windows command line takes
 	cd "$work"
@@ -114,7 +138,29 @@ fi
 
 if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
 	[ $replace = 1 ] || { echo "release $tag exists in $REPO; pass --replace to replace it" >&2; exit 1; }
-	gh release delete "$tag" -R "$REPO" --yes
+	# the release stays, so its unchanged assets keep their download counts
+	have=$(digests)
+	built=$(ls "$work")
+	same "$have"
+	cd "$work"
+	set -- $(ls *.ko 2>/dev/null)
+	if [ $# -gt 0 ]; then
+		echo "uploading $# modules"
+		gh release upload "$tag" -R "$REPO" --clobber "$@"
+	fi
+	{ cut -f1 <<< "$have" | grep -E '^dmxcsa-.*\.ko$' || true; } | while read -r n; do
+		grep -qxF "$n" <<< "$built" && continue
+		echo "gone: $n"
+		gh release delete-asset "$tag" "$n" -R "$REPO" --yes
+	done
+	# the badge line the workflow puts on top stays
+	badge=$(gh release view "$tag" -R "$REPO" --json body -q .body | grep -m1 '^!\[Downloads\]' || true)
+	gh release edit "$tag" -R "$REPO" --title "$tag" --notes "${badge:+$badge$'\n\n'}$notes"
+	[ $publish = 0 ] || gh release edit "$tag" -R "$REPO" --draft=false
+	# a release that is not published anew does not start the installers
+	gh workflow run package.yml -R "$REPO" -f tag="$tag"
+	echo "replaced; the installers are being built again: gh run list -R $REPO -w package.yml"
+	exit 0
 fi
 flags=(--title "$tag" --notes "$notes")
 [ $publish = 1 ] || flags+=(--draft)

@@ -171,8 +171,10 @@ gh release edit <version> -R oe-alliance-kernels/dmxcsa-modules --draft=false
 
 The script takes every `dmxcsa-*.ko` in the deploy folders, checks that each
 carries the version of `src/dmxcsa.h` and uses that version's section of
-`CHANGELOG.md` as release notes. `--publish` publishes right away, `--replace`
-deletes an existing release of the version first - with all its files.
+`CHANGELOG.md` as release notes. `--publish` publishes right away. `--replace`
+brings an existing release of the version up to the modules found: new and
+changed modules go up, those no longer built are deleted, the notes are
+renewed, and the package workflow runs again; the release itself stays.
 `--boxes=<file>` takes only the modules of the boxes listed in the file, one
 name per line: the build environment knows more boxes than the images are
 built for.
@@ -185,15 +187,38 @@ of the modules repo describes.
 
 `--add` fills up a release that is out already - a new box, a box with a new
 kernel. It uploads only the modules the release lacks; one it has is left as it
-is. `--overwrite` replaces those as well - a box that installed the package of
-this version does not get the new module, as the version stays the same.
-Then it starts the package workflow again, since a box's installer carries all
-its modules. With `--boxes=<file>` it stays with the boxes in question.
+is. `--overwrite` replaces those as well, where they differ - a box that
+installed the package of this version does not get the new module, as the
+version stays the same. Then it starts the package workflow again, since a
+box's installer carries all its modules. With `--boxes=<file>` it stays with
+the boxes in question.
 
 Publishing starts the package workflow in the modules repo. It works from the
 module files alone: box name from the file name (box names have no `-`),
 kernel path from the vermagic, a deb in addition for `dm*`, `dreamone` and
 `dreamtwo`.
+
+A file replaced in a release starts its download count from zero. So neither
+the script nor the workflow uploads a file the release has with the same
+content: the script compares a module's sha256 with the digest GitHub keeps
+for each file, the workflow builds the installers reproducibly (the time
+stamps are the release's) and compares them the same way, or by their content
+where an installer comes from an earlier build. Installers of boxes that have
+no module left are deleted.
+
+## Neutrino: boxes with an older kernel
+
+`build-neutrino.sh` builds the neutrino-images boxes that NI moved to another
+kernel once more against the old one, as `box@<kernel>` in its list: hd60,
+hd61, multibox and multiboxse with 4.4.35, which NI built them with until it
+moved them to 4.4.176. Version, sources, patches and configuration of the old
+kernel come from the last ni-buildsystem commit that had it, checked out as a
+worktree `<BSDIR>-<kernel>` next to the build system; toolchain, compiler
+flags and the binutils patches stay those of today. The module goes out as
+`dmxcsa-ni_<box>-<kernel>.ko`, the installer of the box carries both.
+
+`DMXCSA_VERSION=<tag>` makes the NI recipe build that tag instead of master,
+for modules added to a release later.
 
 ## When a build stops with `scripts/mod/modpost: No such file or directory`
 

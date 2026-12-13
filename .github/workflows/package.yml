@@ -38,6 +38,12 @@ jobs:
           set -e
           VER="${TAG#v}"
           mkdir -p out
+          # the same modules give the same installer, byte for byte: every
+          # time stamp is the release's, the archives are sorted, gzip leaves
+          # out name and time, and the modes do not follow the umask
+          umask 022
+          export SOURCE_DATE_EPOCH=$(date -d "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json createdAt -q .createdAt)" +%s)
+          TAR="tar --numeric-owner --owner=0 --group=0 --mode=go-w --mtime=@$SOURCE_DATE_EPOCH --sort=name"
 
           # the modules of each box: dmxcsa-<box>-<kernel version>.ko
           for KO in ko/dmxcsa-*.ko; do
@@ -88,12 +94,12 @@ jobs:
             # (on NI the box model without ni_; the file keeps it, as OE has boxes
             # of the same name)
             W="w-$BOX"; rm -rf "$W"; mkdir -p "$W"
-            tar --numeric-owner --owner=0 --group=0 -czf "$W/control.tar.gz" -C "$C" .
+            $TAR -cf - -C "$C" . | gzip -9n > "$W/control.tar.gz"
             # files only: on an upgrade opkg tries to unlink the folders of the
             # old package that the new one lacks, "/" included, and fails loudly
-            tar --numeric-owner --owner=0 --group=0 --no-recursion -czf "$W/data.tar.gz" -C "$D" $(cd "$D" && find . -type f | sort)
+            $TAR --no-recursion -cf - -C "$D" $(cd "$D" && find . -type f | sort) | gzip -9n > "$W/data.tar.gz"
             echo "2.0" > "$W/debian-binary"
-            ( cd "$W" && ar rc "$GITHUB_WORKSPACE/out/dmxcsa_${VER}_${BOX}.ipk" debian-binary control.tar.gz data.tar.gz )
+            ( cd "$W" && ar rcD "$GITHUB_WORKSPACE/out/dmxcsa_${VER}_${BOX}.ipk" debian-binary control.tar.gz data.tar.gz )
 
             # ---- deb (dpkg) for the Dream boxes; Architecture from the kernel arch ----
             if [ "$DEB" = "true" ] && [ -n "$DA" ]; then
@@ -108,8 +114,53 @@ jobs:
 
           echo "=== built installers ==="; ls -la out
 
+      # An asset that is replaced starts its download count from zero again.
+      # So only what is new or differs goes up: the same digest, or the same
+      # content in an installer of an earlier, not yet reproducible build,
+      # leaves the asset as it is. Installers of boxes without modules go.
       - name: Attach installers to the release
-        run: gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
+        run: |
+          set -e
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | [.name, .digest // ""] | @tsv' > assets.tsv
+          # what an installer holds, time stamps and owners left out
+          content() {
+            local f=$PWD/$1 t=$(mktemp -d)
+            mkdir "$t/control" "$t/data"
+            case $f in
+              *.ipk) ( cd "$t" && ar x "$f" &&
+                       tar -xzf control.tar.gz -C control && tar -xzf data.tar.gz -C data ) ;;
+              *.deb) dpkg-deb --ctrl-tarfile "$f" | tar -x -C "$t/control"
+                     dpkg-deb --fsys-tarfile "$f" | tar -x -C "$t/data" ;;
+            esac
+            ( cd "$t" && find control data -printf '%M %p\n' | sort &&
+              find control data -type f | sort | xargs sha256sum )
+            rm -rf "$t"
+          }
+          mkdir -p old up
+          for f in out/*; do
+            n=$(basename "$f")
+            d=$(awk -F'\t' -v n="$n" '$1 == n { print $2 }' assets.tsv)
+            if [ -z "$d" ] && ! grep -q -P "^\Q$n\E\t" assets.tsv; then
+              echo "new:       $n"; cp "$f" up/; continue
+            fi
+            if [ "$d" = "sha256:$(sha256sum < "$f" | cut -d' ' -f1)" ]; then
+              echo "unchanged: $n"; continue
+            fi
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$n" --dir old --clobber
+            if [ "$(content "old/$n")" = "$(content "$f")" ]; then
+              echo "same:      $n"
+            else
+              echo "changed:   $n"; cp "$f" up/
+            fi
+          done
+          if ls up/* > /dev/null 2>&1; then
+            gh release upload "$TAG" up/* --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+          cut -f1 assets.tsv | grep -E '^dmxcsa_.*\.(ipk|deb)$' | while read -r n; do
+            [ -e "out/$n" ] && continue
+            echo "gone:      $n"
+            gh release delete-asset "$TAG" "$n" --repo "$GITHUB_REPOSITORY" --yes
+          done
 
       # editing the notes sends "edited", not "published", so this does not loop
       - name: Put the download counter on top of the release notes
