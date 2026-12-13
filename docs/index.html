@@ -116,6 +116,9 @@ const SYSTEMS = [
 ];
 const README = "https://github.com/" + REPO + "#neutrino-receivers";
 
+// machine names other images give a box; their installer joins the box
+const ALIASES = { bm750: { box: "vuduo", image: "VTI" } };
+
 function splitBox(raw) {
 	const m = raw.match(/^(ni|ddt)_(.+)$/);
 	return m ? { sys: m[1], name: m[2] } : { sys: "oe", name: raw };
@@ -123,6 +126,8 @@ function splitBox(raw) {
 
 function describe(name, box, modules) {
 	const pick = modules > 1 ? ", picks the module for the running kernel" : "";
+	if (name.endsWith(".ipk") && ALIASES[box])
+		return "installer for " + ALIASES[box].image + ", where the box is " + box + pick;
 	if (name.endsWith(".ipk") && box.startsWith("ni_")) return "installer for opkg neutrino-images" + pick;
 	if (name.endsWith(".ipk")) return "installer for opkg enigma2 images" + pick;
 	if (name.endsWith(".deb")) return "installer for dpkg enigma2 images" + pick;
@@ -135,7 +140,7 @@ function describe(name, box, modules) {
 function render() {
 	if (!boxes.length) return;
 	const term = q.value.trim().toLowerCase();
-	const hits = term ? boxes.filter(b => b.name.includes(term)) : [];
+	const hits = term ? boxes.filter(b => b.name.includes(term) || b.aliases.some(a => a.includes(term))) : [];
 	list.replaceChildren();
 	if (!term) {
 		status.textContent = boxes.length + " receivers. Type a box name.";
@@ -164,7 +169,7 @@ function render() {
 				link.href = a.browser_download_url;
 				link.textContent = a.name;
 				const note = document.createElement("span");
-				note.textContent = describe(a.name, p.raw, modules);
+				note.textContent = describe(a.name, boxOf(a.name), modules);
 				files.append(link, note);
 			}
 			div.append(files);
@@ -199,17 +204,21 @@ fetch("https://api.github.com/repos/" + REPO + "/releases/latest")
 		for (const a of rel.assets) {
 			const raw = boxOf(a.name);
 			if (!raw) continue;
-			const { sys, name } = splitBox(raw);
+			const split = splitBox(raw);
+			const sys = split.sys;
+			const name = ALIASES[split.name] ? ALIASES[split.name].box : split.name;
 			if (!byBox.has(name)) byBox.set(name, new Map());
 			const parts = byBox.get(name);
 			if (!parts.has(sys)) parts.set(sys, { sys, raw, assets: [] });
 			parts.get(sys).assets.push(a);
 		}
-		// installer first, then the raw modules
-		const rank = n => n.endsWith(".ipk") ? 0 : n.endsWith(".deb") ? 1 : 2;
+		// installer first, the one under another machine name after it, then
+		// the raw modules
+		const rank = n => n.endsWith(".ipk") ? (ALIASES[boxOf(n)] ? 1 : 0) : n.endsWith(".deb") ? 2 : 3;
 		const order = s => SYSTEMS.findIndex(x => x.key === s);
 		boxes = [...byBox].map(([name, parts]) => ({
 			name,
+			aliases: Object.keys(ALIASES).filter(a => ALIASES[a].box === name),
 			parts: [...parts.values()].sort((x, y) => order(x.sys) - order(y.sys)).map(p => ({
 				...p,
 				assets: p.assets.sort((x, y) => rank(x.name) - rank(y.name) || x.name.localeCompare(y.name))

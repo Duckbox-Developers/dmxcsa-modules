@@ -36,6 +36,9 @@ files of a receiver by its box name.
 opkg install dmxcsa_<version>_<box>.ipk
 ```
 
+The box name is the one `opkg print-architecture` lists. VTI names the Vu+ Duo
+`bm750`, so there it is `dmxcsa_<version>_bm750.ipk`.
+
 **Debian-based receivers** (certain Dreamboxes):
 
 ```sh

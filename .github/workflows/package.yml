@@ -101,6 +101,19 @@ jobs:
             echo "2.0" > "$W/debian-binary"
             ( cd "$W" && ar rcD "$GITHUB_WORKSPACE/out/dmxcsa_${VER}_${BOX}.ipk" debian-binary control.tar.gz data.tar.gz )
 
+            # Some images know a box by another machine name (VTI calls the Vu+
+            # Duo bm750). The box gets the same installer under that name too.
+            case "$BOX" in
+              vuduo) ALIAS=bm750 ;;
+              *) ALIAS= ;;
+            esac
+            if [ -n "$ALIAS" ]; then
+              CA="ca-$BOX"; rm -rf "$CA"; cp -a "$C" "$CA"
+              sed -i "s/^Architecture: .*/Architecture: $ALIAS/" "$CA/control"
+              $TAR -cf - -C "$CA" . | gzip -9n > "$W/control.tar.gz"
+              ( cd "$W" && ar rcD "$GITHUB_WORKSPACE/out/dmxcsa_${VER}_${ALIAS}.ipk" debian-binary control.tar.gz data.tar.gz )
+            fi
+
             # ---- deb (dpkg) for the Dream boxes; Architecture from the kernel arch ----
             if [ "$DEB" = "true" ] && [ -n "$DA" ]; then
               DB="deb-$BOX"; rm -rf "$DB"; mkdir -p "$DB/DEBIAN"
