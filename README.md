@@ -310,6 +310,10 @@ Each release (tagged by its version, e.g. `2.0-preview3`) provides, per receiver
 | `dmxcsa_<version>_ni_<box>.ipk` | opkg installer for neutrino-images (boxes with opkg) |
 | `dmxcsa-ddt_<box>-<kernel version>.ko` | the module for buildsystem-ddt |
 
+and, for all enigma2 receivers, the [dmxcsa Monitor](plugin/) plugin as
+`enigma2-plugin-extensions-dmxcsamonitor_<plugin version>-r0_all.ipk` and
+`.deb`. A new plugin version replaces these two in the latest release.
+
 Each module is built against that receiver's exact kernel, so it matches the
 running kernel's version magic (and, where the kernel uses it, its symbol
 versions).
@@ -349,3 +353,7 @@ The "Source code" archives of a release leave `src/libdvbcsa` empty.
 ## License
 
 GPL-2.0-or-later, see [LICENSE](LICENSE).
+
+The dmxcsa Monitor plugin in [`plugin/`](plugin/) is the exception: it is by
+keggy6893, kept here with the author's permission and under the author's own
+license, see [`plugin/LICENSE`](plugin/LICENSE).

@@ -97,6 +97,9 @@ const q = document.getElementById("q");
 const status = document.getElementById("status");
 const list = document.getElementById("list");
 let boxes = [];
+// the installers of the monitor plugin in the release, and their version
+const PLUGIN = "enigma2-plugin-extensions-dmxcsamonitor_";
+let plugin = null;
 
 // dmxcsa-<box>-<kernel version>[-<variant>].ko, dmxcsa_<version>_<box>.ipk/.deb
 // (kernel-module-dmxcsa_... up to 2.0-preview3); the Neutrino files carry
@@ -133,6 +136,34 @@ function describe(name, box, modules) {
 	if (name.endsWith(".deb")) return "installer for dpkg enigma2 images" + pick;
 	const kv = name.slice(("dmxcsa-" + box + "-").length, -".ko".length);
 	return "module only, kernel " + kv;
+}
+
+// the plugin for the enigma2 images of a box: the ipk, and the deb too
+// where the box has a deb installer
+function pluginPart(p) {
+	const deb = p.assets.some(a => a.name.endsWith(".deb"));
+	const assets = plugin.assets
+		.filter(a => a.name.endsWith(".ipk") || (deb && a.name.endsWith(".deb")))
+		.sort((x, y) => x.name.endsWith(".deb") - y.name.endsWith(".deb"));
+	if (!assets.length) return [];
+	const h3 = document.createElement("h3");
+	const link = document.createElement("a");
+	link.href = "https://github.com/" + REPO + "/tree/master/plugin";
+	link.textContent = "dmxcsa Monitor " + plugin.version;
+	h3.append("Optional: the ", link, " plugin, live status and settings of the module");
+	const files = document.createElement("div");
+	files.className = "files";
+	for (const a of assets) {
+		const file = document.createElement("a");
+		file.href = a.browser_download_url;
+		file.textContent = a.name;
+		const note = document.createElement("span");
+		note.textContent = a.name.endsWith(".deb") ? "plugin for dpkg enigma2 images" : "plugin for opkg enigma2 images";
+		files.append(file, note);
+	}
+	const code = document.createElement("code");
+	code.textContent = assets.map(a => (a.name.endsWith(".deb") ? "dpkg -i /tmp/" : "opkg install /tmp/") + a.name).join("\n");
+	return [h3, files, code];
 }
 
 function render() {
@@ -189,6 +220,7 @@ function render() {
 				hint.append("No installer: set the module up by hand as the ", link, " describes.");
 				div.append(hint);
 			}
+			if (p.sys === "oe" && plugin) div.append(...pluginPart(p));
 		}
 		list.append(div);
 	}
@@ -222,6 +254,10 @@ fetch("https://api.github.com/repos/" + REPO + "/releases/latest")
 				assets: p.assets.sort((x, y) => rank(x.name) - rank(y.name) || x.name.localeCompare(y.name))
 			}))
 		})).sort((x, y) => x.name.localeCompare(y.name));
+		// <name>_<version>-r0_all.ipk
+		const pa = rel.assets.filter(a => a.name.startsWith(PLUGIN));
+		if (pa.length)
+			plugin = { version: pa[0].name.slice(PLUGIN.length).split("_")[0].replace(/-r\d+$/, ""), assets: pa };
 		document.querySelector("h1").textContent = "dmxcsa modules " + rel.tag_name;
 		render();
 	})

@@ -1,0 +1,181 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: DmxcsaMonitor\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "dmxcsa Monitor"
+msgstr "dmxcsa Monitor"
+
+msgid "Live status of the dmxcsa module"
+msgstr "Live-Anzeige des dmxcsa-Moduls"
+
+msgid "not available"
+msgstr "nicht verfügbar"
+
+msgid "none"
+msgstr "keine"
+
+msgid "Late control words"
+msgstr "Verspätete Schlüssel"
+
+msgid "Wrong control words"
+msgstr "Falsche Schlüssel"
+
+msgid "Dropouts"
+msgstr "Aussetzer"
+
+msgid "NOT LOADED"
+msgstr "NICHT GELADEN"
+
+msgid "DISABLED"
+msgstr "AUSGESCHALTET"
+
+msgid "NOT ACTIVE"
+msgstr "NICHT AKTIV"
+
+msgid "DISTURBANCE"
+msgstr "STÖRUNG"
+
+msgid "NO ERRORS"
+msgstr "FEHLERFREI"
+
+msgid "UP/DOWN scroll"
+msgstr "▲▼ blättern"
+
+msgid "OK/EXIT close"
+msgstr "OK / EXIT schließen"
+
+msgid "by %s"
+msgstr "von %s"
+
+msgid "Close"
+msgstr "Schließen"
+
+msgid "Details"
+msgstr "Details"
+
+msgid "Events"
+msgstr "Ereignisse"
+
+msgid "dmxcsa is not loaded"
+msgstr "dmxcsa ist nicht geladen"
+
+msgid "off"
+msgstr "aus"
+
+msgid "ready"
+msgstr "bereit"
+
+msgid "Decoder"
+msgstr "Decoder"
+
+msgid "packets without key"
+msgstr "Pakete ohne Schlüssel"
+
+msgid "write errors"
+msgstr "Schreibfehler"
+
+msgid "Keys"
+msgstr "Schlüssel"
+
+msgid "ACTIVE"
+msgstr "AKTIV"
+
+msgid "READY"
+msgstr "BEREIT"
+
+msgid "0 scrambled packets"
+msgstr "0 verschlüsselte Pakete"
+
+msgid "disturbance now"
+msgstr "aktuell Störung"
+
+msgid "in total"
+msgstr "gesamt"
+
+msgid "automatic"
+msgstr "automatisch"
+
+msgid "fixed"
+msgstr "fest"
+
+msgid "Automatic"
+msgstr "Automatisch"
+
+msgid "Off"
+msgstr "Aus"
+
+msgid "descrambled"
+msgstr "entschlüsselt"
+
+msgid "RAM %s free"
+msgstr "RAM %s frei"
+
+msgid "dmxcsa is not loaded."
+msgstr "dmxcsa ist nicht geladen."
+
+msgid "Live descrambling"
+msgstr "Live-Entschlüsselung"
+
+msgid "LAST %d SECONDS"
+msgstr "LETZTE %d SEKUNDEN"
+
+msgid "WARNING"
+msgstr "WARNUNG"
+
+msgid "Settings"
+msgstr "Einstellungen"
+
+msgid "dmxcsa Settings"
+msgstr "dmxcsa-Einstellungen"
+
+msgid "Save"
+msgstr "Speichern"
+
+msgid "Cancel"
+msgstr "Abbrechen"
+
+msgid "Disabled"
+msgstr "Deaktiviert"
+
+msgid "%d ms"
+msgstr "%d ms"
+
+msgid "UP/DOWN select"
+msgstr "AUF/AB wählen"
+
+msgid "LEFT/RIGHT change"
+msgstr "LINKS/RECHTS ändern"
+
+msgid "Enable dmxcsa"
+msgstr "dmxcsa aktivieren"
+
+msgid "Switches the software descrambling of CSA-ALT channels on or off. Takes effect with the next channel switch."
+msgstr "Schaltet die Software-Entschlüsselung von CSA-ALT-Sendern ein oder aus. Wirkt ab dem nächsten Umschalten."
+
+msgid "CW delay compensation"
+msgstr "CW-Verzögerungsausgleich"
+
+msgid "Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to five seconds. A fixed value delays every channel switch by that much instead. Takes effect with the next channel switch."
+msgstr "Gleicht zu spät eintreffende Entschlüsselungs-Schlüssel (CW) aus, indem die Wiedergabe verzögert wird. 'Automatisch' beginnt mit einer Zehntelsekunde und erhöht die Verzögerung, wenn ein Schlüssel zu spät kam, bis maximal fünf Sekunden. Ein fester Wert verzögert stattdessen jede Umschaltung um genau diese Zeit. Wirkt ab dem nächsten Umschalten."
+
+msgid "Decoder start delay"
+msgstr "Decoderstartverzögerung"
+
+msgid "Select the delay to buffer descrambled data before starting playback. This can reduce AC3 audio dropouts by ensuring enough data is available when the decoder starts. Higher values are more stable but increase channel switch time."
+msgstr "Die Verzögerung auswählen, mit der die entschlüsselten Daten vor Beginn der Wiedergabe gepuffert werden. Damit können AC3-Tonunterbrechungen reduziert werden, da sichergestellt wird, dass beim Start des Decoders genügend Daten verfügbar sind. Höhere Werte sind stabiler, verlängern jedoch die Senderumschaltzeit."
+
+msgid "Show CW notifications"
+msgstr "CW-Hinweise anzeigen"
+
+msgid "Shows a short message on screen when a descrambling key (CW) arrives too late or does not open the channel. The details are always written to the debug log."
+msgstr "Zeigt eine kurze Meldung auf dem Bildschirm, wenn ein Entschlüsselungs-Schlüssel (CW) zu spät eintrifft oder den Sender nicht öffnet. Die Details stehen immer im Debug-Log."
+
+msgid "Yes"
+msgstr "Ja"
+
+msgid "No"
+msgstr "Nein"

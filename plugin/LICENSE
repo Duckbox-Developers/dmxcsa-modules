@@ -1,0 +1,21 @@
+Copyright (C) 2026 keggy6893
+Alle Rechte vorbehalten. / All rights reserved.
+
+dmxcsa-Updater, dmxcsa Monitor und das Ms-Plugin (nachfolgend "die Software")
+sind ein urheberrechtlich geschuetztes Werk von keggy6893.
+
+ERLAUBT
+  - Die Software auf eigenen Geraeten installieren und nutzen.
+
+NICHT ERLAUBT ohne vorherige schriftliche Genehmigung des Autors
+  - Weitergabe, Veroeffentlichung oder Verbreitung der Software oder von Teilen davon
+  - Veraenderung, Bearbeitung, Dekompilierung oder Rueckentwicklung
+  - Uebernahme des Quelltextes, von Bytecode oder von Teilen davon in andere Projekte
+
+Die Software wird ohne jede Gewaehr bereitgestellt. Der Autor haftet nicht fuer
+Schaeden, die aus ihrer Nutzung entstehen.
+
+Fremde Bestandteile (OSCam, dmxcsa-Kernelmodul) unterliegen ihren eigenen Lizenzen;
+sie werden nur heruntergeladen und nicht veraendert.
+
+Kontakt / Genehmigungen: https://github.com/keggy6893

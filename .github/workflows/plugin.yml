@@ -1,0 +1,147 @@
+name: plugin
+
+# The dmxcsa Monitor plugin (plugin/) as .ipk and .deb. Its version is
+# VERSION in plugin/monitor.py. The installers go with the modules: they are
+# attached to the latest release, once per version. A push to master whose
+# version that release does not carry yet replaces the plugin installers
+# there; package.yml starts this workflow for every module release it
+# packages. Any other run only checks that the plugin passes the lint and
+# builds, and leaves the installers as an artifact. No tags of its own.
+on:
+  push:
+    branches: [master]
+    paths:
+      - "plugin/**"
+      - "packaging/plugin/**"
+      - ".github/workflows/plugin.yml"
+  pull_request:
+    paths:
+      - "plugin/**"
+      - "packaging/plugin/**"
+      - ".github/workflows/plugin.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin
+
+jobs:
+  # The boxes run Python 2.7 (DreamOS, VTI) and 3. flake8 parses with the
+  # Python it runs under, so it catches syntax the other one does not know.
+  # It runs in the plain image instead of a job container, which would need
+  # the runner's node inside an old Debian.
+  lint:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["2.7", "3.8", "3"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: flake8 under Python ${{ matrix.python }}
+        run: |
+          docker run --rm -v "$PWD/plugin:/src:ro" -w /src "python:${{ matrix.python }}" sh -c '
+            python --version &&
+            pip install -q --disable-pip-version-check flake8 &&
+            python -m flake8 --select E,F,W --extend-ignore W191,E501 --show-source .'
+
+  package:
+    needs: lint
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PKG: enigma2-plugin-extensions-dmxcsamonitor
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # the time of the last change to the plugin
+          fetch-depth: 0
+
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y fakeroot binutils dpkg xz-utils gettext
+
+      - name: Read the version
+        run: |
+          set -euo pipefail
+          VER=$(sed -n 's/^\tVERSION = "\(.*\)"$/\1/p' plugin/monitor.py)
+          if [ -z "$VER" ]; then
+            echo "::error file=plugin/monitor.py::no VERSION found"
+            exit 1
+          fi
+          echo "version $VER"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+
+      - name: Build the installers
+        run: |
+          set -euo pipefail
+          # the same sources give the same installer, byte for byte: every
+          # time stamp is that of the last change to the plugin, the archives
+          # are sorted, gzip leaves out name and time, and the modes do not
+          # follow the umask
+          umask 022
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct -- plugin packaging/plugin)
+          TAR="tar --numeric-owner --owner=0 --group=0 --mode=go-w --mtime=@$SOURCE_DATE_EPOCH --sort=name"
+          DEST=usr/lib/enigma2/python/Plugins/Extensions/DmxcsaMonitor
+          rm -rf data c w deb out
+          mkdir -p "data/$DEST" c w out
+
+          # the plugin as it runs on the box, the translations compiled
+          tar -C plugin --exclude=po --exclude='*.md' --exclude=__pycache__ --exclude='*.pyc' -cf - . | tar -C "data/$DEST" -xf -
+          for PO in plugin/po/*.po; do
+            L=$(basename "$PO" .po)
+            mkdir -p "data/$DEST/locale/$L/LC_MESSAGES"
+            msgfmt --check-format --check-domain -o "data/$DEST/locale/$L/LC_MESSAGES/DmxcsaMonitor.mo" "$PO"
+          done
+          # nothing in the plugin is run as a program
+          find data -type d -exec chmod 755 {} +
+          find data -type f -exec chmod 644 {} +
+
+          sed -e "s/@VER@/$VER/" packaging/plugin/control.in > c/control
+
+          # ---- ipk (opkg) ----
+          $TAR -cf - -C c . | gzip -9n > w/control.tar.gz
+          # files only: on an upgrade opkg tries to unlink the folders of the
+          # old package that the new one lacks, and fails loudly
+          $TAR --no-recursion -cf - -C data $(cd data && find . -type f | sort) | gzip -9n > w/data.tar.gz
+          echo "2.0" > w/debian-binary
+          ( cd w && ar rcD "$GITHUB_WORKSPACE/out/${PKG}_${VER}-r0_all.ipk" debian-binary control.tar.gz data.tar.gz )
+
+          # ---- deb (dpkg) for DreamOS ----
+          mkdir -p deb/DEBIAN
+          cp -a data/. deb/
+          cp c/control deb/DEBIAN/control
+          fakeroot dpkg-deb -Z xz --build deb "out/${PKG}_${VER}-r0_all.deb"
+
+          echo "=== built installers ==="; ls -la out
+          echo "=== ipk content ==="; tar -tzvf w/data.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PKG }}_${{ env.VER }}
+          path: out/
+          retention-days: 7
+
+      # Once per version: an installer that is replaced starts its download
+      # count from zero again, so a version the release already carries stays
+      # as it is, even where the plugin changed without a new VERSION.
+      - name: Attach the installers to the latest release
+        if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' > assets.txt
+          if grep -qxF "${PKG}_${VER}-r0_all.ipk" assets.txt; then
+            echo "$TAG already carries the plugin $VER; raise VERSION in plugin/monitor.py to replace it"
+            exit 0
+          fi
+          gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          # the installers of the version before go
+          { grep -E "^${PKG}_.*\.(ipk|deb)$" assets.txt || true; } | while read -r n; do
+            [ -e "out/$n" ] && continue
+            echo "gone: $n"
+            gh release delete-asset "$TAG" "$n" --repo "$GITHUB_REPOSITORY" --yes
+          done
+          echo "plugin $VER attached to $TAG"

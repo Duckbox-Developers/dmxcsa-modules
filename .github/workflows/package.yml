@@ -14,6 +14,8 @@ on:
 
 permissions:
   contents: write
+  # to start plugin.yml
+  actions: write
 
 jobs:
   package:
@@ -174,6 +176,11 @@ jobs:
             echo "gone:      $n"
             gh release delete-asset "$TAG" "$n" --repo "$GITHUB_REPOSITORY" --yes
           done
+
+      # the monitor plugin goes with the modules: plugin.yml attaches its
+      # installers to the latest release, where that one lacks them
+      - name: Attach the plugin
+        run: gh workflow run plugin.yml --repo "$GITHUB_REPOSITORY" --ref master
 
       # editing the notes sends "edited", not "published", so this does not loop
       - name: Put the download counter on top of the release notes
