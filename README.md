@@ -299,6 +299,30 @@ sed -i '/^[[:space:]]*until false/i i=0; while [ ! -e /dev/dvb/adapter0/demux0 ]
 
 On the box the module is always called `dmxcsa.ko`. **Reboot** afterwards.
 
+#### dmxcsa Monitor for Neutrino
+
+The [dmxcsa Monitor](plugin/) as a Lua plugin, for every Neutrino receiver.
+On neutrino-images with opkg:
+
+```sh
+opkg install neutrino-plugin-dmxcsamonitor_<plugin version>-r0_all.ipk
+```
+
+On all others unpack `neutrino-plugin-dmxcsamonitor_<plugin version>.zip`
+into `/var/tuxbox/plugins`: on the PC and copy its content there by FTP, or on
+the box from `/tmp`:
+
+```sh
+unzip -o /tmp/neutrino-plugin-dmxcsamonitor_<plugin version>.zip -d /var/tuxbox/plugins
+```
+
+Then reload the plugins in Neutrino's service menu, or restart Neutrino; the
+monitor shows up in the plugin list. Its settings take effect with the next
+channel switch and stay for the next load of the module: in the line of
+dmxcsa in `/var/etc/modules.extra` where the module is loaded from there,
+otherwise in `/var/tuxbox/config/dmxcsa.conf`, which the loaders above pass to
+`insmod`.
+
 ## What a Release contains
 
 Each release (tagged by its version, e.g. `2.0-preview3`) provides, per receiver:
@@ -312,9 +336,11 @@ Each release (tagged by its version, e.g. `2.0-preview3`) provides, per receiver
 | `dmxcsa_<version>_ni_<box>.ipk` | opkg installer for neutrino-images (boxes with opkg) |
 | `dmxcsa-ddt_<box>-<kernel version>.ko` | the module for buildsystem-ddt |
 
-and, for all enigma2 receivers, the [dmxcsa Monitor](plugin/) plugin as
+and the [dmxcsa Monitor](plugin/) plugin: for all enigma2 receivers as
 `enigma2-plugin-extensions-dmxcsamonitor_<plugin version>-r0_all.ipk` and
-`.deb`. A new plugin version replaces these two in the latest release.
+`.deb`, for Neutrino as `neutrino-plugin-dmxcsamonitor_<plugin version>-r0_all.ipk`
+(neutrino-images with opkg) and `.zip`. A new plugin version replaces them in
+the latest release.
 
 Each module is built against that receiver's exact kernel, so it matches the
 running kernel's version magic (and, where the kernel uses it, its symbol
