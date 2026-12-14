@@ -164,6 +164,12 @@ void dmxcsa_neon_begin(void);
 void dmxcsa_neon_end(void);
 #define DMXCSA_NEON_BEGIN()	dmxcsa_neon_begin()
 #define DMXCSA_NEON_END()	dmxcsa_neon_end()
+#elif defined(DMXCSA_NEON_STATE)
+/* preemptible kernel mode NEON keeps the registers in the caller's buffer */
+#include <asm/fpsimd.h>
+#include <asm/neon.h>
+#define DMXCSA_NEON_BEGIN()	struct user_fpsimd_state neon_state; kernel_neon_begin(&neon_state)
+#define DMXCSA_NEON_END()	kernel_neon_end(&neon_state)
 #else
 #include <asm/neon.h>
 #define DMXCSA_NEON_BEGIN()	kernel_neon_begin()

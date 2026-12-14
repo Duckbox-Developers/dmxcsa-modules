@@ -207,6 +207,14 @@ static int ksym_init(void)
 	return ksym_lookup ? 0 : -ENOENT;
 }
 #define kallsyms_lookup_name(name)	(ksym_lookup ? ksym_lookup(name) : 0UL)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
+/* no kprobes either (the wetekplay2): no symbol is found, every caller has
+ * its way without */
+static int ksym_init(void)
+{
+	return 0;
+}
+#define kallsyms_lookup_name(name)	((void)(name), 0UL)
 #else
 static int ksym_init(void)
 {

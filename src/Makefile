@@ -181,6 +181,12 @@ ifneq ($(shell grep -qs "struct mod_kallsyms" $(srctree)/include/linux/module.h 
   ccflags-y += -DDMXCSA_MOD_KALLSYMS
 endif
 
+# newer arm64 kernels (7.3 has it) make kernel mode NEON preemptible; then
+# kernel_neon_begin() takes a buffer of the caller's for the registers
+ifneq ($(shell grep -qs "kernel_neon_begin.struct user_fpsimd_state" $(srctree)/arch/arm64/include/asm/neon.h && echo y),)
+  ccflags-y += -DDMXCSA_NEON_STATE
+endif
+
 # libdvbcsa is userspace C99 and declares variables mid-block. The kernel
 # turns that into an error; the sources stay untouched instead.
 ccflags-y += -Wno-declaration-after-statement
