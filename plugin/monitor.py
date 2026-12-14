@@ -111,9 +111,12 @@ imageInfo = ImageInfo()
 
 class DmxcsaConfig(object):
 	PARAMETERS = "/sys/module/dmxcsa/parameters"
+	CHECK = 10000  # ms
 
 	def __init__(self):
 		self.entries = []
+		self.parameters = []
+		self.timer = None
 
 	def setup(self):  # Takes the elements of the image and adds only the missing ones, which then also go to the module.
 		if not self.entries:
@@ -133,15 +136,42 @@ class DmxcsaConfig(object):
 			setattr(config.softcsa, name, create())
 			getattr(config.softcsa, name).addNotifier(lambda element: self.write(parameter, element.value))
 		self.entries.append((getattr(config.softcsa, name), title, description))
+		self.parameters.append((getattr(config.softcsa, name), parameter))
+
+	@staticmethod
+	def text(value):
+		return str(int(value)) if value is True or value is False else str(value)
 
 	def write(self, parameter, value):
-		if value is True or value is False:
-			value = int(value)
 		try:
 			with open(join(self.PARAMETERS, parameter), "w") as fd:
-				fd.write("{0}\n".format(value))
+				fd.write("{0}\n".format(self.text(value)))
 		except (IOError, OSError):  # Module not loaded or without this parameter.
 			pass
+
+	def start(self):  # The settings go to the module only when set; a module loaded anew starts from its defaults again.
+		if self.timer is None:
+			self.timer = eTimer()
+			# OpenATV/OpenPLi: callback, VTI/old images: timeout.get(), DreamOS 2.x: timeout.connect()
+			if hasattr(self.timer, "callback"):
+				self.timer.callback.append(self.check)
+			elif hasattr(self.timer.timeout, "get"):
+				self.timer.timeout.get().append(self.check)
+			else:
+				self.timerConnection = self.timer.timeout.connect(self.check)  # keep reference, otherwise the connection is dropped
+			self.timer.start(self.CHECK, False)
+
+	def check(self):
+		for element, parameter in self.parameters:
+			want = self.text(element.value)
+			try:
+				with open(join(self.PARAMETERS, parameter)) as fd:
+					have = fd.read().strip()
+			except (IOError, OSError):  # Module not loaded.
+				return
+			if have != want:
+				print("[DmxcsaMonitor] dmxcsa {0} is {1}, set to {2} again".format(parameter, have, want))
+				self.write(parameter, want)
 
 
 dmxcsaConfig = DmxcsaConfig()
