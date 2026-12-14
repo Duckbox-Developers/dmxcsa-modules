@@ -1,5 +1,8 @@
 # dmxcsa Monitor
 
+[![Version](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Foe-alliance-kernels%2Fdmxcsa-modules%2Fbadges%2Fplugin-version.json)](https://github.com/oe-alliance-kernels/dmxcsa-modules/releases/latest)
+[![Downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Foe-alliance-kernels%2Fdmxcsa-modules%2Fbadges%2Fplugin-downloads.json)](https://github.com/oe-alliance-kernels/dmxcsa-modules/releases/latest)
+
 Enigma2 plugin that shows the live state of the dmxcsa module: share of
 descrambled packets, packets without a key, late and bad control words, the
 playback delay, a 60-second history and the module's event log. The blue
