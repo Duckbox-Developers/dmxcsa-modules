@@ -38,20 +38,33 @@
 #define READ_ONCE(x)	ACCESS_ONCE(x)
 #endif
 
-/* where a module's code lies and its symbols, across the kernels */
+/* where a module's code and its constants lie, across the kernels */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+/* each kind of memory a region of its own */
+#define MOD_CODE_LO(m)	((unsigned long)(m)->mem[MOD_TEXT].base)
+#define MOD_CODE_HI(m)	(MOD_CODE_LO(m) + (m)->mem[MOD_TEXT].size)
+#define MOD_RO_LO(m)	((unsigned long)(m)->mem[MOD_RODATA].base)
+#define MOD_RO_HI(m)	(MOD_RO_LO(m) + (m)->mem[MOD_RODATA].size)
+#else
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
 #define MOD_BASE(m)	((unsigned long)(m)->core_layout.base)
-#define MOD_TEXT(m)	((m)->core_layout.text_size)
-#define MOD_RO(m)	((m)->core_layout.ro_size)
+#define MOD_TEXT_SIZE(m)	((m)->core_layout.text_size)
+#define MOD_RO_SIZE(m)	((m)->core_layout.ro_size)
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 38)
 #define MOD_BASE(m)	((unsigned long)(m)->module_core)
-#define MOD_TEXT(m)	((m)->core_text_size)
-#define MOD_RO(m)	((m)->core_ro_size)
+#define MOD_TEXT_SIZE(m)	((m)->core_text_size)
+#define MOD_RO_SIZE(m)	((m)->core_ro_size)
 #else
 /* no read-only part of its own yet: the constants lie somewhere after the code */
 #define MOD_BASE(m)	((unsigned long)(m)->module_core)
-#define MOD_TEXT(m)	((m)->core_text_size)
-#define MOD_RO(m)	((m)->core_size)
+#define MOD_TEXT_SIZE(m)	((m)->core_text_size)
+#define MOD_RO_SIZE(m)	((m)->core_size)
+#endif
+/* one block: the code, then the constants */
+#define MOD_CODE_LO(m)	MOD_BASE(m)
+#define MOD_CODE_HI(m)	(MOD_BASE(m) + MOD_TEXT_SIZE(m))
+#define MOD_RO_LO(m)	MOD_CODE_HI(m)
+#define MOD_RO_HI(m)	(MOD_BASE(m) + MOD_RO_SIZE(m))
 #endif
 
 #if !defined(CONFIG_KALLSYMS)
@@ -306,13 +319,13 @@ static bool scan_symbols(struct nscan *s, struct module *mod)
 {
 	const Elf_Sym *sym;
 	const char *str;
-	unsigned long lo = MOD_BASE(mod);
-	unsigned long hi = lo + MOD_TEXT(mod);
+	unsigned long lo = MOD_CODE_LO(mod);
+	unsigned long hi = MOD_CODE_HI(mod);
 	unsigned int i, nsym;
 	int n = 0;
 
-	s->ro_lo = hi;
-	s->ro_hi = lo + MOD_RO(mod);
+	s->ro_lo = MOD_RO_LO(mod);
+	s->ro_hi = MOD_RO_HI(mod);
 	preempt_disable();
 	sym = mod_syms(mod, &nsym, &str);
 	for (i = 0; i < nsym; i++) {

@@ -249,6 +249,11 @@ else ifeq ($(DMXCSA_SIMD),neon)
     # From 5.16 on the kernel no longer has the compiler's own headers in the
     # path; it hands them over for NEON code as CC_FLAGS_FPU (empty before).
     $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_$(v) += $(CC_FLAGS_FPU))))
+  else ifneq ($(shell [ $(VERSION) -gt 5 -o \( $(VERSION) -eq 5 -a $(PATCHLEVEL) -ge 16 \) ] && echo y),)
+    # arm64 from 5.16 the same, but CC_FLAGS_FPU only comes with 6.10; in
+    # between the compiler's headers are fetched like lib/raid6 does
+    neon-fpu := $(if $(CC_FLAGS_FPU),$(CC_FLAGS_FPU),-ffreestanding -isystem $(shell $(CC) -print-file-name=include))
+    $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_$(v) += $(neon-fpu))))
   endif
 else ifeq ($(DMXCSA_SIMD),uint32)
   ccflags-y += -DDVBCSA_USE_UINT32
