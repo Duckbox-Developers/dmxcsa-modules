@@ -2560,8 +2560,8 @@ static bool tap_up(const struct dpath *dp)
 /*
  * On a Broadcom Nexus box the tap is a recpump of our own on the parser band
  * of the node's tuner: the driver's hands over in blocks of up to 376 KB, ours
- * evenly. Under rd_lock; 1 = the tap is there, 0 = no tap for now, -1 = no
- * recpump to be had, the driver's tap then.
+ * evenly. Under rd_lock; 1 = the tap is there, -1 = no recpump to be had,
+ * the driver's tap then.
  */
 static int tap_sync_nx(struct dpath *dp, const u16 *want, int n)
 {
@@ -2573,14 +2573,21 @@ static int tap_sync_nx(struct dpath *dp, const u16 *want, int n)
 	}
 	/* also when it fails, for /proc */
 	WRITE_ONCE(dp->nx_band, band);
+	/* fed from a dvr or vtuner (SAT>IP), no tuner's band to record */
 	if (band < 0)
-		return 0;
+		return -1;
 	if (!dp->nx) {
 		dp->nx = nx_open(band);
 		if (!dp->nx) {
 			say("demux%d: no recpump on parser band %d, the driver's tap instead",
 			    dp->node, band);
 			return -1;
+		}
+		/* the driver's tap it took over from, a vtuner's before */
+		if (dp->tap) {
+			dmx_call(dp->tap, DMX_STOP, NULL);
+			own_close(dp->tap);
+			dp->tap = NULL;
 		}
 		dp->read_ns = 0;
 		dp->carry_n = 0;
@@ -2630,20 +2637,12 @@ static void tap_sync(struct dpath *dp)
 		mutex_unlock(&dp->rd_lock);
 		return;
 	}
-	/* the recpump switched on or off since: the other kind of tap goes */
-	if (!!dp->nx != nx_usable() && (dp->nx || dp->tap))
+	/* the recpump switched off since: its tap goes; a driver's tap stays
+	 * until a recpump takes over, see tap_sync_nx() */
+	if (dp->nx && !nx_usable())
 		tap_close_locked(dp);
-	if (nx_usable()) {
-		int got = tap_sync_nx(dp, want, n);
-
-		if (got > 0)
-			goto set;
-		if (!got) {
-			tap_close_locked(dp);
-			mutex_unlock(&dp->rd_lock);
-			return;
-		}
-	}
+	if (nx_usable() && tap_sync_nx(dp, want, n) > 0)
+		goto set;
 	if (!dp->tap) {
 		dp->tap = tap_open(dp);
 		if (!dp->tap) {
