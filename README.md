@@ -267,7 +267,7 @@ cat > /etc/init.d/dmxcsa <<'EOF'
 [ "$1" = start ] || exit 0
 i=0
 while [ ! -e /dev/dvb/adapter0/demux0 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
-insmod /lib/modules/$(uname -r)/extra/dmxcsa.ko
+insmod /lib/modules/$(uname -r)/extra/dmxcsa.ko $(grep -E '^[a-z_]+=[0-9-]+$' /var/tuxbox/config/dmxcsa.conf 2>/dev/null)
 EOF
 chmod 755 /etc/init.d/dmxcsa
 ln -sf ../init.d/dmxcsa /etc/rcS.d/S66dmxcsa
@@ -286,13 +286,15 @@ grep -qx /var/etc/dmxcsa/dmxcsa.ko /var/etc/modules.extra 2>/dev/null ||
 **buildsystem-ddt, all others** (ARM and MIPS, ipbox55/99/9900, tf7700): their
 `modules.extra` comes before the DVB driver or not at all, so a line in
 `/etc/init.d/rcS` loads the module just before Neutrino starts. A new image
-brings its own `rcS`, run the last command again then.
+brings its own `rcS`, run the last two commands again then; they also replace
+the line of an earlier version of this guide, which left out the settings of
+the [monitor](#dmxcsa-monitor-for-neutrino).
 
 ```sh
 mkdir -p /var/etc/dmxcsa
 cp /tmp/dmxcsa-ddt_<box>-<kernel>.ko /var/etc/dmxcsa/dmxcsa.ko
-grep -q dmxcsa /etc/init.d/rcS ||
-	sed -i '/^[[:space:]]*until false/i i=0; while [ ! -e /dev/dvb/adapter0/demux0 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; insmod /var/etc/dmxcsa/dmxcsa.ko' /etc/init.d/rcS
+sed -i '/dmxcsa\.ko/d' /etc/init.d/rcS
+sed -i '/^[[:space:]]*until false/i i=0; while [ ! -e /dev/dvb/adapter0/demux0 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; insmod /var/etc/dmxcsa/dmxcsa.ko $(grep -E "^[a-z_]+=[0-9-]+$" /var/tuxbox/config/dmxcsa.conf 2>/dev/null)' /etc/init.d/rcS
 ```
 
 On the box the module is always called `dmxcsa.ko`. **Reboot** afterwards.
