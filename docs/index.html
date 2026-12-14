@@ -134,7 +134,7 @@ function describe(name, box, modules) {
 		return "installer for " + ALIASES[box].image + ", where the box is " + box + pick;
 	if (name.endsWith(".ipk") && box.startsWith("ni_")) return "installer for opkg neutrino-images" + pick;
 	if (name.endsWith(".ipk")) return "installer for opkg enigma2 images" + pick;
-	if (name.endsWith(".deb")) return "installer for dpkg enigma2 images" + pick;
+	if (name.endsWith(".deb")) return "installer for dpkg DreamOS images" + pick;
 	const kv = name.slice(("dmxcsa-" + box + "-").length, -".ko".length);
 	return "module only, kernel " + kv;
 }
@@ -152,7 +152,7 @@ function pluginOf(assets, prefix) {
 // how a plugin file is put on the box, and what it is for
 const PLUGIN_FILES = {
 	ipk: { note: "plugin for opkg enigma2 images", line: n => "opkg install /tmp/" + n },
-	deb: { note: "plugin for dpkg enigma2 images", line: n => "dpkg -i /tmp/" + n },
+	deb: { note: "plugin for dpkg DreamOS images", line: n => "dpkg -i /tmp/" + n },
 	nipk: { note: "plugin for opkg neutrino-images", line: n => "opkg install /tmp/" + n },
 	zip: { note: "plugin to unpack into /var/tuxbox/plugins", line: n => "unzip -o /tmp/" + n + " -d /var/tuxbox/plugins" },
 };
