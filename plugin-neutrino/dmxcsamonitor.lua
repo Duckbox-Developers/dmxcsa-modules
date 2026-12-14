@@ -693,7 +693,7 @@ function Monitor.new()
 		author = label(Layout.AUTHOR, 14, GREY, "right"),
 	}
 	local pill = Layout.PILL
-	self.labels.pilltext = label({ pill[1] + 40, pill[2], pill[3] - 50, pill[4] }, 20, WHITE)
+	self.labels.pilltext = label({ pill[1] + 36, pill[2], pill[3] - 50, pill[4] }, 20, WHITE, "center") -- centered in the room right of the dot
 	for index = 0, 3 do
 		local x = Layout.CHAIN_X + index * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
 		self.labels["node" .. index] = label({ x + 4, Layout.CHAIN_Y + 8, Layout.CHAIN_WIDTH - 8, 36 }, 19, WHITE, "center")
@@ -831,7 +831,7 @@ function Monitor:setPill(color, text)
 		self:clear("pill")
 		local region, entry = self.regions.pill, self.labels.pilltext
 		icon("pill_" .. color, region.x, region.y)
-		drawText(text, entry.x, entry.y, entry.w, entry.h, entry.size, color ~= "d" and COLORS[color] or 0xb4b4b8)
+		drawText(text, entry.x, entry.y, entry.w, entry.h, entry.size, color ~= "d" and COLORS[color] or 0xb4b4b8, entry.align)
 	end
 end
 

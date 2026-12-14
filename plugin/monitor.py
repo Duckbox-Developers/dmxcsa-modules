@@ -670,7 +670,7 @@ class DmxcsaMonitor(Screen):
 		skin.append(label % ("historytitle", scale(x), scale(y), scale(w), scale(h), scale(14), GREY, "left"))
 		x, y, w, h = Layout.PILL
 		skin.append(pixmap % ("pill", scale(x), scale(y), scale(w), scale(h), 1))
-		skin.append(label % ("pilltext", scale(x + 40), scale(y), scale(w - 50), scale(h), scale(20), WHITE, "left"))
+		skin.append(label % ("pilltext", scale(x + 36), scale(y), scale(w - 50), scale(h), scale(20), WHITE, "center"))  # Centered in the room right of the dot.
 		for name, (x, y, w, h), size, align in (("boxinfo", Layout.BOXINFO, 14, "right"), ("sysinfo", Layout.SYSINFO, 13, "right")):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), GREY, align))
 		for index in range(Layout.RING_DOTS):
