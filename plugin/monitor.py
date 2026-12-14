@@ -193,6 +193,7 @@ class Layout(object):
 	LIVE = (60, 458, 340, 30)
 	SERVICE = (420, 146, 800, 40)
 	SUBLINE = (420, 186, 800, 26)
+	ECM = (420, 302, 800, 20)
 	CHAIN_X = 420
 	CHAIN_Y = 228
 	CHAIN_WIDTH = 165
@@ -255,6 +256,21 @@ class DmxcsaStatus(object):
 		if status:
 			status["events"] = tuple(self.lastLine(join(self.MODULE, x)) for x in ("latecw", "badcw"))
 		return status
+
+	def readEcm(self):  # Reader and ECM time from the ecm.info of the softcam, (None, None) without one.
+		for path in ("/tmp/ecm.info", "/tmp/.oscam/ecm.info", "/var/tmp/.oscam/ecm.info", "/tmp/.ncam/ecm.info", "/var/tmp/.ncam/ecm.info", "/var/tmp/ecm.info"):
+			text = self.readFile(path)
+			if text is not None:
+				break
+		else:
+			return None, None
+		found = search(r"(?im)^\s*ecm\s*time\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", text)
+		milliseconds = None
+		if found:
+			value = float(found.group(1))
+			milliseconds = int(round(value * 1000 if "." in found.group(1) else value))  # In ms, or in seconds with a decimal point.
+		found = search(r"(?im)^\s*(?:reader|from)\s*:\s*(\S.*?)\s*$", text)
+		return (found.group(1) if found else None), milliseconds
 
 	def lastLine(self, path):
 		lines = (self.readFile(path) or "").strip().splitlines()
@@ -605,7 +621,7 @@ class DmxcsaMonitor(Screen):
 		self.cpuPrevious = None
 		for name in ("pill",) + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)):
 			self[name] = Pixmap()
-		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "subline") + tuple("node{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(6)) + tuple("extra{0}".format(x) for x in range(6)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
+		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "subline", "ecm") + tuple("node{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(6)) + tuple("extra{0}".format(x) for x in range(6)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
 		self["subtitle"] = Label(_("Live descrambling"))
 		self["historytitle"] = Label(_("LAST %d SECONDS") % (Layout.HISTORY * Evaluation.BLOCK * self.INTERVAL // 1000))
@@ -655,7 +671,7 @@ class DmxcsaMonitor(Screen):
 			skin.append(pixmap % ("ring{0}".format(index), scale(x - dot / 2.0), scale(y - dot / 2.0), scale(dot), scale(dot), 1))
 		for name, (x, y, w, h), size, color in (("percent", Layout.PERCENT, 44, WHITE), ("packets", Layout.PACKETS, 15, COLORS["g"]), ("live", Layout.LIVE, 17, WHITE)):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "center"))
-		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY)):
+		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY), ("ecm", Layout.ECM, 15, COLORS["g"])):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "left"))
 		for index in range(4):
 			x = layout.chainX(index)
@@ -755,7 +771,18 @@ class DmxcsaMonitor(Screen):
 		else:
 			self["historyframe"].instance.move(ePoint(*self.framePositions[evaluation.last]))
 			self["historyframe"].show()
+		self.updateEcm(active)
 		self.updateSystem(status)
+
+	def updateEcm(self, active):  # Only while dmxcsa descrambles, the file of a channel before can stay behind.
+		reader, milliseconds = dmxcsaStatus.readEcm() if active else (None, None)
+		parts = []
+		if reader:
+			parts.append("Reader: {0}".format(reader))
+		if milliseconds is not None:
+			parts.append("ECM: {0} ms".format(milliseconds))
+		self.setText("ecm", "  ·  ".join(parts))
+		self.setColor("ecm", COLORS["g" if milliseconds is None or milliseconds < 500 else "a" if milliseconds < 1500 else "r"])
 
 	def updateCounters(self, status, color, active):
 		delta = self.evaluation.delta
