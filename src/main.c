@@ -3046,6 +3046,7 @@ static void note_source(struct file *f, unsigned long arg)
 }
 
 static void stats_zap(int node);
+static void load_kick(void);
 
 /* fresh: a filter that has never been started on its own node */
 static void path_up(struct dpath *dp, int node, struct decf *fresh)
@@ -3085,6 +3086,7 @@ static void path_up(struct dpath *dp, int node, struct decf *fresh)
 	if (!others && !same)
 		stats_zap(node);
 	WRITE_ONCE(dp->node, node);
+	load_kick();
 	WRITE_ONCE(dp->feed_held, false);
 	if (!dp->nx)
 		WRITE_ONCE(dp->nx_band, NX_UNASKED);
@@ -7006,6 +7008,46 @@ static u64 threads_ns(struct task_struct *const *t)
 	return ns;
 }
 
+/*
+ * The load of the last second for the status page: once a second the time
+ * our threads ran against the time all online cores had, as the cpu line of
+ * /proc/stat counts the box. Only while a path runs: a path coming up starts
+ * it, and with the last one gone the load is 0 and nothing ticks.
+ */
+static void load_work_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(load_dwork, load_work_fn);
+static u64 tick_ns, load_worker_ns, load_reader_ns;	/* at the last tick */
+static u32 load_worker, load_reader;	/* tenths of a percent, the last second */
+static bool load_stop;
+
+static void load_work_fn(struct work_struct *w)
+{
+	u64 now = now_ns();
+	u64 wk = threads_ns(worker), rd = threads_ns(reader);
+	u64 all = (now - tick_ns) * num_online_cpus();
+	bool running = false;
+	int i;
+
+	for (i = 0; i < MAX_PATHS; i++)
+		if (READ_ONCE(paths[i].node) >= 0)
+			running = true;
+	if (!running) {
+		WRITE_ONCE(load_worker, 0);
+		WRITE_ONCE(load_reader, 0);
+		tick_ns = 0;
+		return;
+	}
+	if (tick_ns && all) {
+		WRITE_ONCE(load_worker, (u32)div64_u64((wk - load_worker_ns) * 1000, all));
+		WRITE_ONCE(load_reader, (u32)div64_u64((rd - load_reader_ns) * 1000, all));
+	}
+	tick_ns = now;
+	load_worker_ns = wk;
+	load_reader_ns = rd;
+	if (!READ_ONCE(load_stop))
+		queue_delayed_work(system_long_wq, &load_dwork, HZ);
+}
+
 static void stats_take(struct stats *s)
 {
 	s->reads = st_reads;
@@ -7127,6 +7169,23 @@ static void show_fixed_clock(struct seq_file *m)
 		seq_printf(m, "%u MHz (no scaling)", khz / 1000);
 	else
 		seq_puts(m, "no cpu frequency scaling");
+}
+
+/* a path came up: tick, if not ticking yet */
+static void load_kick(void)
+{
+	if (!READ_ONCE(load_stop))
+		queue_delayed_work(system_long_wq, &load_dwork, 0);
+}
+
+static void show_load(struct seq_file *m)
+{
+	u32 w = READ_ONCE(load_worker), r = READ_ONCE(load_reader), t = w + r;
+	unsigned int cores = num_online_cpus();
+
+	label(m, "load");
+	seq_printf(m, "%u.%u %% of %u core%s (worker %u.%u, tap reader %u.%u)\n",
+		   t / 10, t % 10, cores, cores == 1 ? "" : "s", w / 10, w % 10, r / 10, r % 10);
 }
 
 static void show_cpufreq(struct seq_file *m)
@@ -7756,6 +7815,7 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, ", prebuffer %d ms", clamp(READ_ONCE(prebuffer), 0, PREBUFFER_MAX_MS));
 	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
 	show_cpufreq(m);
+	show_load(m);
 
 	show_since_load(m);
 
@@ -8232,6 +8292,8 @@ static void __exit dmxcsa_exit(void)
 {
 	int i;
 
+	WRITE_ONCE(load_stop, true);
+	cancel_delayed_work_sync(&load_dwork);
 	stm_pti_exit();
 	unhook_ca_nodes();
 	unhook_fcc();
