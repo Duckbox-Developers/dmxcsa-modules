@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.4
+
+- The dmxcsa load next to the CPU is the share of the whole box in the
+  last second, from the module's new "load" line, so the two can be
+  compared; older modules still give their average over the channel.
+- The dmxcsa load has a decimal comma like the other numbers.
+- The bar of the last 30 seconds stands still while nothing is
+  descrambled and goes on with the next CSA-ALT channel, without a grey
+  block for the switch.
+- The text of the status pill sits centered next to its dot.
+
 ## 1.0.3
 
 - A line under the chain shows the reader and the ECM time from the
