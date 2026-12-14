@@ -8073,6 +8073,7 @@ static int __init dmxcsa_init(void)
 		if (!dp->buf || !dp->obuf)
 			goto fail;
 	}
+	dmxcsa_csa_init();
 	pbuf = dmxcsa_buf_alloc();
 	rbuf = vmalloc(RBUFSZ);
 	cbuf = vmalloc(RBUFSZ);

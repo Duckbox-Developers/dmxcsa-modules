@@ -318,8 +318,10 @@ Some receivers come with two modules, and their installer picks the one for
 the running kernel:
 
 - dreamone and dreamtwo: one module per kernel version (4.9.269 and 4.9.113)
-- dm900 and dm920: `dmxcsa-<box>-<kernel version>-noneon.ko` next to the
-  regular one, for kernels of the same version without kernel mode NEON
+
+On 32-bit arm the module carries the descrambler for NEON and for the plain
+32-bit word and uses NEON where the running kernel has kernel mode NEON, so
+kernels of one version with and without it take the same module.
 
 ## Requirements
 

@@ -30,7 +30,9 @@ that changes the version (`src: <version>`) and pushed before the release.
 Nothing box specific is passed in by the recipes. The module's Makefile reads
 it from the kernel configuration:
 
-- bitslice backend: NEON with `CONFIG_KERNEL_MODE_NEON`, the 32-bit word otherwise
+- bitslice backend: on ARMv7 both NEON and the 32-bit word, picked at load by
+  the running kernel; elsewhere NEON with `CONFIG_KERNEL_MODE_NEON`, the 32-bit
+  word otherwise
 - `rebind`/`relink` defaults by driver family (Amlogic, Dreambox, HiSilicon,
   other Broadcom); a single box is set apart with `rebind-<box>` /
   `relink-<box>` / `pace-<box>` / `shadow-<box>` / `tap-rec-<box>` /
@@ -123,14 +125,6 @@ bitbake -R <buildenv>/meta-local/recipes-local/dmxcsa/kernel-4.4.35.conf dmxcsa-
 `build-all.sh` builds all boxes first and the `EXTRA_KERNELS` after, which
 keeps that order.
 
-## dm900 and dm920 without NEON
-
-The kernel of these two boxes has kernel mode NEON in the build environment,
-the images in the field run the same kernel version without it. Their module
-is therefore built a second time without NEON and deployed as
-`dmxcsa-<box>-<kernel version>-noneon.ko`; the installer of the modules repo
-picks the one the running kernel can load.
-
 ## All boxes
 
 ```sh
@@ -145,7 +139,7 @@ once more whatever failed. In `~/dmxcsa-ko-all/` (or `$OUT`):
 
 - `progress.log` - the box being built
 - `results.tsv` - per box: result, seconds, module path, vermagic, built-in
-  `rebind`/`relink`, whether NEON is used
+  `rebind`/`relink`, whether NEON is used (`dual` on 32-bit arm)
 - `log/<box>.log` - the bitbake output
 
 Starting it again continues with the boxes that are not `OK` yet. It stops when

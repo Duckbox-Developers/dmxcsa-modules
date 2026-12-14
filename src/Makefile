@@ -16,10 +16,14 @@ ifneq ($(KERNELRELEASE),)
 
 # Pick the bitslice backend from what the kernel can do, not from the arch:
 # kernel-mode NEON needs CONFIG_KERNEL_MODE_NEON (arm64 and NEON-enabled arm);
-# without it (e.g. mips, or an arm kernel that disabled it) fall back to the
-# plain 32-bit word. An explicit DMXCSA_SIMD on the command line still wins.
+# without it (e.g. mips) fall back to the plain 32-bit word. On 32-bit arm it
+# is an option of the kernel, and kernels of one version come with and without
+# it: an ARMv7 build carries both and picks one at load (dual, csa_dual.c).
+# An explicit DMXCSA_SIMD on the command line still wins.
 ifeq ($(DMXCSA_SIMD),)
-  ifeq ($(CONFIG_KERNEL_MODE_NEON),y)
+  ifeq ($(ARCH)$(CONFIG_CPU_V7),army)
+    DMXCSA_SIMD := dual
+  else ifeq ($(CONFIG_KERNEL_MODE_NEON),y)
     DMXCSA_SIMD := neon
   else
     DMXCSA_SIMD := uint32
@@ -136,12 +140,18 @@ else
   TRANSPOSE_STREAM := dvbcsa_bs_transpose_stream.o
 endif
 
-dmxcsa-objs := main.o engine.o line.o csa_kernel.o csa_neon.o \
+dmxcsa-objs := main.o engine.o line.o csa_neon.o \
 	libdvbcsa/src/dvbcsa_block.o \
-	libdvbcsa/src/dvbcsa_key.o \
+	libdvbcsa/src/dvbcsa_key.o
+# the dual build compiles csa_kernel.c and the bitslice sources into each half
+ifeq ($(DMXCSA_SIMD),dual)
+  dmxcsa-objs += csa_dual.o csa_neon_part.o csa_uint32_part.o
+else
+  dmxcsa-objs += csa_kernel.o \
 	libdvbcsa/src/dvbcsa_bs_key.o \
 	libdvbcsa/src/dvbcsa_bs_transpose_block.o \
 	libdvbcsa/src/$(TRANSPOSE_STREAM)
+endif
 ifeq ($(ARCH),sh)
   dmxcsa-objs += stm_pti.o
 else
@@ -222,7 +232,12 @@ NEON_OBJS := csa_kernel.o \
 # below the module on newer ones (5.15 already); both are set
 neon-var = $(sort $(notdir $(o)) $(o))
 
-ifeq ($(DMXCSA_SIMD),neon)
+ifeq ($(DMXCSA_SIMD),dual)
+  # each half its word, and the NEON half the flags of the neon build below
+  ccflags-y += -DDMXCSA_DUAL
+  CFLAGS_csa_neon_part.o += -DDVBCSA_USE_NEON -mfpu=neon -mfloat-abi=softfp $(CC_FLAGS_FPU)
+  CFLAGS_csa_uint32_part.o += -DDVBCSA_USE_UINT32
+else ifeq ($(DMXCSA_SIMD),neon)
   ccflags-y += -DDVBCSA_USE_NEON
   $(foreach o,$(NEON_OBJS),$(foreach v,$(neon-var),$(eval CFLAGS_REMOVE_$(v) += -mgeneral-regs-only)))
   ifeq ($(ARCH),arm)

@@ -54,6 +54,9 @@ src/            the module
   line.c          the playback delay line
   csa_kernel.c    stands in for libdvbcsa's dvbcsa_bs_algo.c (see below)
   csa_neon.c      runs the bitslice under kernel_neon_begin() on arm
+  csa_dual.c      32-bit arm: NEON or the 32-bit word, picked at load
+  csa_part.h      one word's half of that, for csa_neon_part.c and
+                  csa_uint32_part.c
   kcompat.h       lets libdvbcsa build unchanged inside a kernel module
   libdvbcsa/      submodule, github.com/oe-mirrors/libdvbcsa (GPL-2)
 recipes/        the bitbake recipes of the build environment
@@ -302,7 +305,7 @@ belong in the build matrix, not in the sources:
 
 | | |
 |---|---|
-| `DMXCSA_SIMD` | bitslice backend: `neon`, `uint64` or `uint32`, passed as a make variable (the Makefile turns it into the matching `-DDVBCSA_USE_*`). arm64, and 32-bit arm with kernel NEON, use `neon`; 32-bit arm without kernel NEON, and mips, use `uint32`. With nothing passed, `config.h` keeps the generic 64-bit word. |
+| `DMXCSA_SIMD` | bitslice backend: `neon`, `uint64`, `uint32` or `dual`, a make variable (the Makefile turns it into the matching `-DDVBCSA_USE_*`). Chosen by the Makefile when not passed: ARMv7 builds `dual`, both NEON and `uint32`, and uses NEON where the running kernel has kernel mode NEON and the CPU has NEON (kernel mode NEON is an option of the 32-bit kernel, kernels of one version come with and without it); arm64 uses `neon`; mips and others `uint32`. Passed, it builds that one alone. |
 | `-DDMXCSA_REBIND=<bits>` | what is replayed on a decoder whose filters moved (see the `rebind` switch). The combination a target needs depends on its decoder driver; `0` (or `64` alone) leaves the decoder hooks out entirely. |
 | `-DDMXCSA_PACE=0` | for boxes whose decoder does not take the pace (see the `pace` switch). |
 | `-DDMXCSA_TAP_KB=<kb>` | the tap's buffer in KB, for a box that needs another than 2048 (see the `tap_kb` switch). |

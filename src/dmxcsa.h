@@ -330,6 +330,15 @@ void dmxcsa_key_set_ecm(unsigned char ecm, const unsigned char *cw,
 			struct dvbcsa_bs_key_s *key);
 const char *dmxcsa_bitslice(void);
 unsigned int dvbcsa_bs_batch_size(void);
+/* csa_dual.c: picks the bitslice of the dual arm build, before the first use */
+#ifdef DMXCSA_DUAL
+void dmxcsa_csa_init(void);
+#else
+static inline void dmxcsa_csa_init(void)
+{
+	/* built for one word, nothing to pick */
+}
+#endif
 
 /* ------------------------------------------------------------- line.c */
 

@@ -101,6 +101,7 @@ build() {
 		vm=$(strings "$k" | grep -m1 -E '^vermagic=' | cut -d= -f2-)
 		pa=$(python3 "$here/kparam.py" "$k" rebind relink 2>/dev/null)
 		ne=$(readelf -sW "$k" | grep -c 'kernel_neon_begin')
+		readelf -sW "$k" | grep -q dmxcsa_neon_ops && ne=dual
 		printf "%s\t%s\t%s\tOK\t%s\t%s\t%s\t%s\t%s\n" "$label" "$oem" "$arch" "$secs" "$k" "$vm" "$pa" "$ne" >> "$O/results.tsv"
 	else
 		err=$(grep -m1 -E '^ERROR' "$O/log/$label.log" | cut -c1-200 | tr '\t' ' ')
