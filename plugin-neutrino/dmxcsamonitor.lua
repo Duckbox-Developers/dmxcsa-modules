@@ -236,9 +236,11 @@ local function parse(text)
 	end
 	local full = text
 	local service, serviceStart = serviceBlock(text)
-	local cpu = service:match("^\n([^\n]*)") or ""
-	cpu = cpu:match("cpu%s+(%d+%.?%d*)%s*%%%s*of a core")
-	if cpu then -- the module's own share of one core over this service
+	local load = ("\n" .. text):match("\n%s*load%s+(%d+%.?%d*)%s*%%")
+	local cpu = (service:match("^\n([^\n]*)") or ""):match("cpu%s+(%d+%.?%d*)%s*%%%s*of a core")
+	if load then -- the module's share of all cores in the last second
+		status.cpu = tonumber(load)
+	elseif cpu then -- up to 2.0.1 only its share of one core over this service
 		status.cpu = tonumber(cpu)
 	end
 	if serviceStart then -- the counters of the running service come first
@@ -1008,7 +1010,7 @@ function Monitor:updateSystem(status)
 	local total, idle = cpuTotal()
 	local ram = ramFree()
 	local cpuText = "–"
-	local moduleText = status and status.cpu and string.format("%.1f %%", status.cpu) or "–"
+	local moduleText = status and status.cpu and (string.format("%.1f %%", status.cpu):gsub("%.", ",")) or "–"
 	if self.cpuPrevious and total then
 		local elapsed = total - self.cpuPrevious[1]
 		if elapsed > 0 then

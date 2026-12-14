@@ -316,9 +316,13 @@ class DmxcsaStatus(object):
 		full = text
 		found = search(r"\nthis service:[^\n]*(?:\n(?:[ \t][^\n]*)?)*", text)
 		service = found.group(0) if found else ""
-		found = search(r"cpu\s+(\d+(?:\.\d+)?)\s*%\s*of a core", service.split("\n", 2)[1] if service else "")
-		if found:  # The module's own share of one core over this service.
+		found = search(r"(?m)^\s*load\s+(\d+(?:\.\d+)?)\s*%", text)
+		if found:  # The module's share of all cores in the last second.
 			status["cpu"] = float(found.group(1))
+		else:  # Up to 2.0.1 only its share of one core over this service.
+			found = search(r"cpu\s+(\d+(?:\.\d+)?)\s*%\s*of a core", service.split("\n", 2)[1] if service else "")
+			if found:
+				status["cpu"] = float(found.group(1))
 		if service:  # The counters of the running service come first.
 			head = full.split("\nthis service:", 1)[0]
 			text = "{0}\n{1}".format(service, head)
@@ -846,7 +850,7 @@ class DmxcsaMonitor(Screen):
 		total, idle = dmxcsaStatus.cpuTotal()
 		ram = dmxcsaStatus.ramFree()
 		cpuText = "–"
-		moduleText = "{0:.1f} %".format(status['cpu']) if status and status["cpu"] is not None else "–"
+		moduleText = "{0:.1f} %".format(status["cpu"]).replace(".", ",") if status and status["cpu"] is not None else "–"
 		if self.cpuPrevious and total is not None:
 			elapsed = total - self.cpuPrevious[0]
 			if elapsed > 0:
