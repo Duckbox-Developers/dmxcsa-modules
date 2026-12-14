@@ -132,8 +132,6 @@ function describe(name, box, modules) {
 	if (name.endsWith(".ipk")) return "installer for opkg enigma2 images" + pick;
 	if (name.endsWith(".deb")) return "installer for dpkg enigma2 images" + pick;
 	const kv = name.slice(("dmxcsa-" + box + "-").length, -".ko".length);
-	if (kv.endsWith("-noneon"))
-		return "module only, kernel " + kv.slice(0, -"-noneon".length) + " without kernel mode NEON";
 	return "module only, kernel " + kv;
 }
 
