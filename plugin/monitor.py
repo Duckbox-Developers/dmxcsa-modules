@@ -687,7 +687,10 @@ class DmxcsaMonitor(Screen):
 		service = self.session.nav.getCurrentService()
 		info = service and service.info()
 		name = info.getName() if info else ""
-		return name.replace("\x86", "").replace("\x87", "").strip()
+		# The emphasis marks of DVB names, under Python 2 as their UTF-8 bytes, a lone byte of which breaks the name.
+		for mark in ("\xc2\x86", "\xc2\x87", "\x86", "\x87"):
+			name = name.replace(mark, "")
+		return name.strip()
 
 	def update(self):
 		status = dmxcsaStatus.read()
