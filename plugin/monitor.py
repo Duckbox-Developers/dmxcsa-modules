@@ -297,10 +297,10 @@ class DmxcsaStatus(object):
 				status["dropped"] = int(line.group(1))
 		# Snapshots only compare when their counters come from the same section.
 		status["sections"] = tuple(None if x is None else bool(service and x.start() < len(service)) for x in (packets, pes, io, line))
-		found = search(r"\n\s*delay\s+(\d+)\s*ms\s*\(([^)]+)\)", text)
+		found = search(r"\n\s*delay\s+(\d+)\s*ms(?:\s*\(([^)]+)\))?", text)  # A fixed delay has no "(automatic)".
 		if found:
 			status["delayMs"] = found.group(1)
-			status["delay"] = found.group(2).strip()
+			status["delay"] = (found.group(2) or "fixed").strip()
 		else:
 			found = search(r"delay\s+(automatic|off|\d+\s*ms)", text)
 			if found:
