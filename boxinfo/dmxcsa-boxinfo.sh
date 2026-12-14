@@ -59,6 +59,10 @@ if [ -r /proc/dmxcsa ]; then
 else
 	echo "dmxcsa not loaded (no /proc/dmxcsa)"
 fi
+# the settings enigma2 and the monitor plugin keep for dmxcsa; an old
+# config.softcsa.enabled=false of the removed userspace SoftCSA shows up here too
+echo "-- enigma2 settings:"
+grep "^config\.softcsa\." /etc/enigma2/settings 2>/dev/null
 
 echo "== autoload"
 # sysvinit: the installer registers /etc/init.d/dmxcsa to start at S66.
