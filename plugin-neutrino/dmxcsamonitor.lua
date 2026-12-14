@@ -506,7 +506,12 @@ function Evaluation:update(status, now)
 		self.hold = 0
 	end
 	self.previous = status
-	if self.interval then -- the first tick has nothing to compare with yet
+	if not (status and status.active) then -- nothing descrambled: the bar and its frame stand still, from the start on the first block
+		if self.last == nil then
+			self.last = self.cursor
+		end
+		self.recent = {}
+	elseif self.interval and state ~= "-" then -- the first tick, and the one of a switch, have nothing to compare with yet
 		table.insert(self.recent, state)
 		if #self.recent > RECENT then
 			table.remove(self.recent, 1)

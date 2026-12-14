@@ -478,7 +478,11 @@ class Evaluation(object):
 		else:
 			self.hold = 0
 		self.previous = status
-		if self.interval is not None:  # The first tick has nothing to compare with yet.
+		if not (status and status["active"]):  # Nothing descrambled: the bar and its frame stand still, from the start on the first block.
+			if self.last is None:
+				self.last = self.cursor
+			self.recent = []
+		elif self.interval is not None and state != "-":  # The first tick, and the one of a switch, have nothing to compare with yet.
 			self.recent = (self.recent + [state])[-self.RECENT:]
 			current = self.history[self.cursor] if self.blockTicks else "-"
 			self.history[self.cursor] = max(current, state, key=self.WORSE.index)
