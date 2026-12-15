@@ -5461,8 +5461,19 @@ static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
 	i = rdr_index(f);
 	if (i >= 0) {
 		p = rdr[i].p;
-		if (!p && ret >= TS_LEN && node_has_alt(node))
+		/* switched off: the reader gets what the driver hands it, a path
+		 * it had goes as the decoder's does */
+		if (p && !enabled) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&rdrlock, flags);
+			rdr[i].p = NULL;
+			spin_unlock_irqrestore(&rdrlock, flags);
+			path_free(p);
+			p = NULL;
+		} else if (!p && enabled && ret >= TS_LEN && node_has_alt(node)) {
 			p = rdr[i].p = path_new(node, false);
+		}
 	}
 	if (!p) {
 		mutex_unlock(&lock);
