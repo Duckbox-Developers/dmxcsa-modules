@@ -109,9 +109,10 @@ jobs:
 
           # ---- ipk (opkg) ----
           $TAR -cf - -C c . | gzip -9n > w/control.tar.gz
-          # files only: on an upgrade opkg tries to unlink the folders of the
-          # old package that the new one lacks, and fails loudly
-          $TAR --no-recursion -cf - -C data $(cd data && find . -type f | sort) | gzip -9n > w/data.tar.gz
+          # the files and the plugin's own folders, which an older opkg does not
+          # create by itself; not the folders of the system above, which opkg
+          # would try to unlink when a later package lacks them
+          $TAR --no-recursion -cf - -C data $(cd data && { find "./$DEST" -type d; find . -type f; } | sort) | gzip -9n > w/data.tar.gz
           echo "2.0" > w/debian-binary
           ( cd w && ar rcD "$GITHUB_WORKSPACE/out/${PKG}_${VER}-r0_all.ipk" debian-binary control.tar.gz data.tar.gz )
 
@@ -144,7 +145,7 @@ jobs:
 
           sed -e "s/@VER@/$VER/" packaging/plugin-neutrino/control.in > nc/control
           $TAR -cf - -C nc . | gzip -9n > nw/control.tar.gz
-          $TAR --no-recursion -cf - -C ndata $(cd ndata && find . -type f | sort) | gzip -9n > nw/data.tar.gz
+          $TAR --no-recursion -cf - -C ndata $(cd ndata && { find "./$NDEST/dmxcsamonitor" -type d; find . -type f; } | sort) | gzip -9n > nw/data.tar.gz
           echo "2.0" > nw/debian-binary
           ( cd nw && ar rcD "$GITHUB_WORKSPACE/out/${NPKG}_${VER}-r0_all.ipk" debian-binary control.tar.gz data.tar.gz )
           # BusyBox unzip wants the sizes in the local headers, which zip
