@@ -6390,9 +6390,18 @@ static void dvb_unlock(void)
 		mutex_unlock(dvbdev_mtx);
 }
 
+/* a demux node with the functions we hook */
+static bool dmx_usable(const struct dvb_device *d)
+{
+	const struct file_operations *fo = d->fops;
+
+	return d->type == DVB_DEVICE_DEMUX && fo && fops_ioctl(fo) && fo->release && fo->read;
+}
+
 static int hook_dmx(void)
 {
 	struct dvb_adapter *adaps[MAX_ADAPTERS];
+	struct dvb_device *ref = NULL;
 	int i, a, n, ret = 0, nodes = 0;
 	u32 reg = 0, nofile = 0;
 
@@ -6404,6 +6413,22 @@ static int hook_dmx(void)
 		return -ENODEV;
 
 	dvb_lock();
+	/* the demux the others are held against: the lowest node, where the
+	 * driver's own live TV runs */
+	for (a = 0; a < n; a++) {
+		struct dvb_device *d;
+
+		if (adaps[a]->num != adapter)
+			continue;
+		list_for_each_entry(d, &adaps[a]->device_list, list_head)
+			if (dmx_usable(d) && (!ref || d->id < ref->id))
+				ref = d;
+	}
+	if (ref) {
+		dmx_orig = fops_ioctl(ref->fops);
+		dmx_release_orig = ref->fops->release;
+		dmx_read_orig = ref->fops->read;
+	}
 	for (a = 0; a < n; a++) {
 		struct dvb_adapter *adap = adaps[a];
 		struct dvb_device *d;
@@ -6413,17 +6438,19 @@ static int hook_dmx(void)
 		list_for_each_entry(d, &adap->device_list, list_head) {
 			struct file_operations *fo = (struct file_operations *)d->fops;
 
-			if (d->type != DVB_DEVICE_DEMUX || !fo || !fops_ioctl(fo) ||
-			    !fo->release || !fo->read)
+			if (!dmx_usable(d))
 				continue;
-			if (!dmx_orig) {
-				dmx_orig = fops_ioctl(fo);
-				dmx_release_orig = fo->release;
-				dmx_read_orig = fo->read;
-			} else if (fops_ioctl(fo) != dmx_orig ||
-				   fo->release != dmx_release_orig ||
-				   fo->read != dmx_read_orig) {
-				ret = -EINVAL;	/* not all the same demux */
+			/* a node of other functions, an extra one some drivers
+			 * add: left out, as a node without a device file */
+			if (fops_ioctl(fo) != dmx_orig || fo->release != dmx_release_orig ||
+			    fo->read != dmx_read_orig) {
+				say("demux%d runs other functions (ioctl %ps, read %ps, release %ps), it is left out",
+				    d->id, fops_ioctl(fo), fo->read, fo->release);
+				if (d->id < MAX_NODES) {
+					nodes = max_t(int, nodes, d->id + 1);
+					reg |= 1U << d->id;
+				}
+				continue;
 			}
 			/* never install twice on one table - that cost us
 			 * four oopses */
