@@ -396,8 +396,8 @@ int debug;
 module_param(debug, int, 0644);
 MODULE_PARM_DESC(debug, "0-3");
 
-/* -1 automatic: starts small and grows by what a late control word measured;
- * a fixed value is the user's and never grows. Read when a service starts. */
+/* -1 automatic: starts small, a value starts there; both grow by what a late
+ * control word measured, 0 holds nothing back. Read when a service starts. */
 static int delay = -1;
 module_param(delay, int, 0644);
 MODULE_PARM_DESC(delay, "ms: -1 auto, 0 off, 1-5000");
@@ -2011,7 +2011,7 @@ struct pbpath {
 
 struct nodedelay {
 	int ms;				/* in force */
-	bool automatic;
+	bool automatic;			/* grows by late words: not off */
 	int paths;
 	u64 raises;
 	int last_late;
@@ -2042,7 +2042,7 @@ static struct pbpath *path_new(int node, bool decoder)
 	if (!n->paths++ && !delay_keep) {
 		int want = READ_ONCE(delay);
 
-		n->automatic = want < 0;
+		n->automatic = want != 0;
 		n->ms = want < 0 ? AUTO_START_MS : min(want, MAX_DELAY_MS);
 		n->raises = 0;
 		n->last_late = 0;
@@ -2097,10 +2097,11 @@ static void node_credit(int node, int ms)
  * it in one step, up to the ceiling - stepping would stall the picture once
  * per step. A shortfall even the ceiling would not cover is a word that went
  * missing rather than late, and it leaves the delay as it is. A value the
- * user set is theirs, so there only the gap is taken.
+ * user set is where it starts: it stood still at a late word, the picture
+ * broke at every one again.
  */
 /* what came of a late word, for /sys/module/dmxcsa/latecw */
-enum { LATE_RAISED, LATE_LIMIT, LATE_MAX, LATE_FIXED };
+enum { LATE_RAISED, LATE_LIMIT, LATE_MAX };
 static void late_note(int node, int parity, const u8 *cw, int late, int from, int to,
 		      int result);
 
@@ -2114,17 +2115,9 @@ static void node_late(int node, int late, int parity, const u8 *cw)
 	if (n->automatic && !memcmp(cw, n->raised_cw, 8))
 		return;
 	n->last_late = late;
-	if (!n->automatic) {
-		/* with no delay at all a late word is what was asked for */
-		if (was) {
-			dmxcsa_event(DMXCSA_EV_LIMIT, node);
-			late_note(node, parity, cw, late, was, was, LATE_FIXED);
-		}
-		if (was && (++n->limits <= 5 || !(n->limits % 50)))
-			say("demux%d: control word was %d ms late, the delay is fixed at %d ms",
-			    node, late, was);
+	/* with no delay at all a late word is what was asked for */
+	if (!n->automatic)
 		return;
-	}
 
 	if (was + late > MAX_DELAY_MS) {
 		dmxcsa_event(DMXCSA_EV_LIMIT, node);
@@ -4079,7 +4072,7 @@ static int cwlog_head(char *b, size_t n, const struct cwlog *c)
 static ssize_t latecw_show(MODATTR_CONST struct module_attribute *a, MODATTR_OWNER *k,
 			   char *buf)
 {
-	static const char *const result[] = { "raised", "limit", "max", "fixed" };
+	static const char *const result[] = { "raised", "limit", "max" };
 	struct cwlog c;
 	unsigned long flags;
 	unsigned int i, n0;

@@ -105,7 +105,7 @@ log of the CA client shows them, so the two can be laid side by side:
 
 `latecw` adds how late the word came, the delay before and after, whether it
 was raised (`raised`; `limit` more than the delay can take; `max` at its
-ceiling; `fixed` set by hand) and the fill of the delay line. Both notify when
+ceiling) and the fill of the delay line. Both notify when
 a line is added.
 
 ```sh
@@ -145,7 +145,8 @@ streams are held back by the same amount, so picture and sound stay together.
 
 The delay is automatic by default:
 
-- It starts at 100 ms when a service comes up.
+- It starts at 100 ms when a service comes up, or at the value set (see
+  below).
 - When a word comes later than the delay covers, the delay is raised at the
   next period boundary, in one step, by that shortfall plus a margin of a
   fifth of it, at least 100 ms, up to 5000 ms. The picture may stop for that
@@ -158,8 +159,8 @@ The delay is automatic by default:
   first word after a period that no word opened: that ends an outage of the
   source and says nothing about the delay needed.
 - What was learned stays while the service plays, also when its stream is set
-  up anew after a dark period. Changing to another service starts at 100 ms
-  again.
+  up anew after a dark period. Changing to another service starts at 100 ms,
+  or at the value set, again.
 
 Every raise is listed in `latecw` (see above), the delay in force is the
 `delay` line of `/proc/dmxcsa`.
@@ -167,10 +168,10 @@ Every raise is listed in `latecw` (see above), the delay in force is the
 The `delay` parameter sets it:
 
 ```sh
-# fixed delay of 800 ms (up to 5000)
+# start at 800 ms (up to 5000), raised from there like automatic
 echo 800 > /sys/module/dmxcsa/parameters/delay
 
-# no delay: a late word costs the start of its period
+# no delay: a late word costs the start of its period, nothing is raised
 echo 0 > /sys/module/dmxcsa/parameters/delay
 
 # automatic again (default)
@@ -192,7 +193,7 @@ supported: the installers and the boot script remove
 |---|---|---|---|
 | `adapter` | `0` | load only | DVB adapter the module works on |
 | `enabled` | `1` | yes | `0` = stay out entirely |
-| `delay` | `-1` | yes | playback delay in ms: `-1` automatic, `0` off, up to `5000` fixed; see [Playback delay](#playback-delay) |
+| `delay` | `-1` | yes | playback delay in ms: `-1` automatic, `0` off, up to `5000` where it starts, raised from there like automatic; see [Playback delay](#playback-delay) |
 | `debug` | `0` | yes | `1` log table probes, bad PES starts, delay details, late pace blocks and decoder pauses from 100 ms (from 500 ms they are always logged); `2` also every PES filter, every command to the audio and video decoder and every demux start, stop and source; `3` also every CA call |
 | `shadow` | `-1`; `last` on osmini, osminiplus | yes | demux node the decoder runs on while descrambling, from the next channel change on: `-1` picks an unused one near the middle, `last` takes the last node, a number that node. Read, it gives the node asked for or the one picked; the node in use per service is in `shadows` |
 | `prebuffer` | `0` | yes | ms the decoder's stream starts with in hand, `0`–`2000`: the first packets of a channel are held that much longer and then go at once, and the decoder keeps that much buffered for good. For receivers and amplifiers that drop sound with AC3/DTS passthrough when the stream comes just in time; the channel change takes that much longer. From the next channel change on |
