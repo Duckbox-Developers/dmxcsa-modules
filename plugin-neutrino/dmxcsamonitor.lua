@@ -551,7 +551,8 @@ local Layout = {
 	RING_RADIUS = 125,
 	RING_DOTS = 48,
 	RING_DOT = 15,
-	PERCENT = { 115, 245, 230, 60 }, -- the ring's texts 10 higher than in Enigma2, with "% descrambled" in the background
+	PERCENT = { 115, 245, 230, 60 }, -- the ring's texts 10 higher than in Enigma2
+	RING_TITLE = { 115, 307, 230, 22 },
 	PACKETS = { 95, 333, 270, 24 },
 	LIVE = { 60, 458, 340, 30 },
 	SERVICE = { 420, 146, 800, 40 },
@@ -570,6 +571,12 @@ local Layout = {
 	HISTORY_X1 = 1220,
 	HISTORY = 30,
 	HISTORY_HEIGHT = 38,
+	LEGEND_RIGHT = 1219,
+	LEGEND_Y = 517,
+	LEGEND_BOX = 11,
+	LEGEND = { { "no data", 0x3d3d42 }, { "ok", 0x46d778 }, { "warning", 0xf0b428 }, { "disturbance", 0xe11423 } },
+	CHAIN_TITLES = { "Tuner", "dmxcsa", "Shadow", "Video/Audio" },
+	ROW_TITLES = { "BITRATE", "PACKETS/S", "DATA", "TOTAL PACKETS", "ERRORS", "DELAY" },
 	KEYS_Y = 642,
 	KEYS = { { "red", 0xe11423, 60 }, { "green", 0x46d778, 280 }, { "yellow", 0xf4c400, 500 }, { "blue", 0x3c78f0, 720 } },
 	AUTHOR = { 900, 642, 320, 24 },
@@ -755,6 +762,26 @@ function Monitor:paintBackground()
 	drawText(string.format(tr("LAST %d SECONDS"), math.floor(Layout.HISTORY * INTERVAL)), self.labels.historytitle.x, self.labels.historytitle.y, self.labels.historytitle.w, self.labels.historytitle.h, 14, GREY)
 	local author = self.labels.author
 	drawText(string.format("v%s  ·  %s", VERSION, string.format(tr("by %s"), "keggy6893")), author.x, author.y, author.w, author.h, 14, GREY, "right")
+	-- the titles in the background, in the language set
+	local ring = Layout.RING_TITLE
+	drawText(tr("% descrambled"), OX + scale(ring[1]), OY + scale(ring[2]), scale(ring[3]), scale(ring[4]), 17, GREY, "center")
+	for index, text in ipairs(Layout.CHAIN_TITLES) do
+		local x = Layout.CHAIN_X + (index - 1) * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
+		drawText(index == 4 and tr(text) or text, OX + scale(x + 4), OY + scale(Layout.CHAIN_Y + 34), scale(Layout.CHAIN_WIDTH - 8), scale(20), 15, GREY, "center")
+	end
+	for index, text in ipairs(Layout.ROW_TITLES) do
+		local x = Layout.ROWS_X + (index - 1) % 2 * Layout.ROWS_DX
+		local y = Layout.ROWS_Y + math.floor((index - 1) / 2) * Layout.ROWS_DY
+		drawText(tr(text), OX + scale(x + 17), OY + scale(y), scale(360), scale(17), 14, GREY)
+	end
+	local right = OX + scale(Layout.LEGEND_RIGHT)
+	for index = #Layout.LEGEND, 1, -1 do
+		local text = tr(Layout.LEGEND[index][1])
+		local x = right - textWidth(15, text)
+		drawText(text, x, OY + scale(Layout.LEGEND_Y), textWidth(15, text) + 2, scale(22), 15, GREY)
+		box(x - scale(6 + Layout.LEGEND_BOX), OY + scale(Layout.LEGEND_Y + 5), scale(Layout.LEGEND_BOX), scale(Layout.LEGEND_BOX), Layout.LEGEND[index][2])
+		right = x - scale(6 + Layout.LEGEND_BOX + 14)
+	end
 	local keys = { red = tr("Close"), green = tr("Details"), yellow = tr("Events"), blue = tr("Settings") }
 	for _, key in ipairs(Layout.KEYS) do
 		box(OX + scale(key[3]), OY + scale(Layout.KEYS_Y + 4), scale(16), scale(16), key[2])

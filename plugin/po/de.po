@@ -179,3 +179,39 @@ msgstr "Ja"
 
 msgid "No"
 msgstr "Nein"
+
+msgid "% descrambled"
+msgstr "% entschlüsselt"
+
+msgid "Video/Audio"
+msgstr "Bild/Ton"
+
+msgid "BITRATE"
+msgstr "BITRATE"
+
+msgid "PACKETS/S"
+msgstr "PAKETE/S"
+
+msgid "DATA"
+msgstr "DATEN"
+
+msgid "TOTAL PACKETS"
+msgstr "PAKETE GESAMT"
+
+msgid "ERRORS"
+msgstr "FEHLER"
+
+msgid "DELAY"
+msgstr "VERZÖGERUNG"
+
+msgid "no data"
+msgstr "keine Messung"
+
+msgid "ok"
+msgstr "ok"
+
+msgid "warning"
+msgstr "Warnung"
+
+msgid "disturbance"
+msgstr "Störung"

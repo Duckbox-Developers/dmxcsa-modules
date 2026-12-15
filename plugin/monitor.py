@@ -25,6 +25,10 @@ try:
 	from Tools.HardwareInfo import HardwareInfo
 except ImportError:
 	HardwareInfo = None
+try:  # Images without it write the titles in the regular font.
+	from enigma import getFontFaces
+except ImportError:
+	getFontFaces = None
 
 from . import _
 
@@ -189,6 +193,7 @@ class Layout(object):
 	RING_DOTS = 48
 	RING_DOT = 15
 	PERCENT = (115, 255, 230, 60)
+	RING_TITLE = (115, 316, 230, 22)
 	PACKETS = (95, 343, 270, 24)
 	LIVE = (60, 458, 340, 30)
 	SERVICE = (420, 146, 800, 40)
@@ -207,6 +212,12 @@ class Layout(object):
 	HISTORY_X1 = 1220
 	HISTORY = 30
 	HISTORY_HEIGHT = 38
+	LEGEND_RIGHT = 1219
+	LEGEND_Y = 517
+	LEGEND_BOX = 11
+	LEGEND = (("no data", 0x3d3d42), ("ok", COLORS["g"]), ("warning", COLORS["a"]), ("disturbance", COLORS["r"]))
+	CHAIN_TITLES = ("Tuner", "dmxcsa", "Shadow", "Video/Audio")
+	ROW_TITLES = ("BITRATE", "PACKETS/S", "DATA", "TOTAL PACKETS", "ERRORS", "DELAY")
 	KEYS_Y = 642
 	KEYS = (("key_red", 0xe11423, 60), ("key_green", 0x46d778, 280), ("key_yellow", 0xf4c400, 500), ("key_blue", 0x3c78f0, 720))
 	AUTHOR = (900, 642, 320, 24)
@@ -631,6 +642,14 @@ class DmxcsaMonitor(Screen):
 			self[name] = Pixmap()
 		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "subline", "ecm") + tuple("node{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(6)) + tuple("extra{0}".format(x) for x in range(6)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
+		self["ringtitle"] = Label(_("% descrambled"))
+		for index, text in enumerate(Layout.CHAIN_TITLES):
+			self["nodetitle{0}".format(index)] = Label(_(text) if index == 3 else text)
+		for index, text in enumerate(Layout.ROW_TITLES):
+			self["rowtitle{0}".format(index)] = Label(_(text))
+		for index, (text, color) in enumerate(Layout.LEGEND):
+			self["legend{0}".format(index)] = Label(_(text))
+			self["legendbox{0}".format(index)] = Label("")
 		self["subtitle"] = Label(_("Live descrambling"))
 		self["historytitle"] = Label(_("LAST %d SECONDS") % (Layout.HISTORY * Evaluation.BLOCK * self.INTERVAL // 1000))
 		self["author"] = Label("v{0}  ·  {1}".format(self.VERSION, _("by %s") % "keggy6893"))
@@ -660,6 +679,7 @@ class DmxcsaMonitor(Screen):
 		layout = self.layout
 		scale = layout.scale
 		x, y = layout.window(1280, 720)
+		bold = "Bold" if getFontFaces and "Bold" in getFontFaces() else "Regular"
 		label = '<widget name="%s" position="%d,%d" size="%d,%d" font="Regular;%d" foregroundColor="#00%06x" backgroundColor="#00080809" transparent="1" halign="%s" valign="center" noWrap="1" zPosition="2" />'
 		pixmap = '<widget name="%s" position="%d,%d" size="%d,%d" zPosition="%d" alphatest="blend" />'
 		skin = ["<screen name=\"DmxcsaMonitor\" position=\"{0},{1}\" size=\"{2},{3}\" flags=\"wfNoBorder\" backgroundColor=\"#ff000000\">".format(x, y, scale(1280), scale(720))]
@@ -679,16 +699,28 @@ class DmxcsaMonitor(Screen):
 			skin.append(pixmap % ("ring{0}".format(index), scale(x - dot / 2.0), scale(y - dot / 2.0), scale(dot), scale(dot), 1))
 		for name, (x, y, w, h), size, color in (("percent", Layout.PERCENT, 44, WHITE), ("packets", Layout.PACKETS, 15, COLORS["g"]), ("live", Layout.LIVE, 17, WHITE)):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "center"))
+		x, y, w, h = Layout.RING_TITLE
+		skin.append(label % ("ringtitle", scale(x), scale(y), scale(w), scale(h), scale(17), GREY, "center"))
 		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY), ("ecm", Layout.ECM, 15, COLORS["g"])):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "left"))
 		for index in range(4):
 			x = layout.chainX(index)
 			skin.append(label % ("node{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 8), scale(Layout.CHAIN_WIDTH - 8), scale(36), scale(19), WHITE, "center"))
 			skin.append(pixmap % ("led{0}".format(index), scale(x + Layout.CHAIN_WIDTH - 18), scale(Layout.CHAIN_Y + 8), scale(10), scale(10), 2))
+			skin.append(label % ("nodetitle{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 34), scale(Layout.CHAIN_WIDTH - 8), scale(20), scale(15), GREY, "center"))
 		for index in range(6):
 			x, y = layout.rowXY(index)
 			skin.append(label % ("value{0}".format(index), scale(x + 16), scale(y + 16), scale(250), scale(30), scale(23), WHITE, "left"))
 			skin.append(label % ("extra{0}".format(index), scale(x + 200), scale(y + 20), scale(180), scale(24), scale(14), GREY, "right"))
+			skin.append((label % ("rowtitle{0}".format(index), scale(x + 17), scale(y), scale(360), scale(17), scale(14), GREY, "left")).replace("Regular;", bold + ";"))
+		# The legend is lined up from the right once the widths of its texts are known.
+		right = Layout.LEGEND_RIGHT
+		for index in range(len(Layout.LEGEND) - 1, -1, -1):
+			text, color = Layout.LEGEND[index]
+			x = right - len(_(text)) * 9
+			skin.append(label % ("legend{0}".format(index), scale(x), scale(Layout.LEGEND_Y), scale(200), scale(22), scale(15), GREY, "left"))
+			skin.append("<widget name=\"legendbox{0}\" position=\"{1},{2}\" size=\"{3},{3}\" backgroundColor=\"#00{4:06x}\" zPosition=\"2\" />".format(index, scale(x - 6 - Layout.LEGEND_BOX), scale(Layout.LEGEND_Y + 5), scale(Layout.LEGEND_BOX), color))
+			right = x - 6 - Layout.LEGEND_BOX - 14
 		frame = max(2, scale(2))
 		self.framePositions = []
 		for index in range(Layout.HISTORY):
@@ -705,7 +737,20 @@ class DmxcsaMonitor(Screen):
 		skin.append("</screen>")
 		return "\n".join(skin)
 
+	def layoutLegend(self):
+		scale = self.layout.scale
+		right = scale(Layout.LEGEND_RIGHT)
+		for index in range(len(Layout.LEGEND) - 1, -1, -1):
+			x = right - self["legend{0}".format(index)].instance.calculateSize().width()
+			self["legend{0}".format(index)].instance.move(ePoint(x, scale(Layout.LEGEND_Y)))
+			self["legendbox{0}".format(index)].instance.move(ePoint(x - scale(6 + Layout.LEGEND_BOX), scale(Layout.LEGEND_Y + 5)))
+			right = x - scale(6 + Layout.LEGEND_BOX + 14)
+
 	def start(self):
+		try:
+			self.layoutLegend()
+		except Exception:  # An image without calculateSize keeps the estimate.
+			print_exc()
 		self["boxinfo"].setText(imageInfo.text())
 		self.tick()
 		self.timer.start(self.INTERVAL, False)
