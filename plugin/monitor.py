@@ -64,9 +64,13 @@ class ImageInfo(object):
 		try:
 			result = " ".join(getBoxDisplayName())
 		except Exception:
+			# Vu+ and Xtrend give a Dreambox as their model, e.g. dm8000 or dm800se, for old Dreambox plugins.
 			vuModel = readLine("/proc/stb/info/vumodel").strip()
-			if vuModel:  # Vu+ boxes give dm8000 as their model, for old Dreambox plugins.
+			boxType = readLine("/proc/stb/info/boxtype").strip()
+			if vuModel:
 				result = "vu{0}".format(vuModel)
+			elif boxType and readLine("/proc/stb/info/model").startswith("dm"):  # A GigaBlue has only its brand there, but its own model.
+				result = boxType
 			else:
 				try:
 					result = HardwareInfo().get_device_name().strip()
