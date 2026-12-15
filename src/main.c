@@ -33,6 +33,7 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/ctype.h>
 #include <linux/kallsyms.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
@@ -979,8 +980,9 @@ struct dpath {
 	struct mutex rd_lock;
 	struct file *tap, *dvr;
 #define NX_UNASKED	-2	/* not set up yet */
+#define NX_VTUNER	-3	/* its frontend is a vtuner, see fe_vtuner() */
 	struct nxtap *nx;	/* the tap from a recpump of our own, see nexus_tap.c */
-	int nx_band;		/* its parser band, -1 = none, NX_UNASKED */
+	int nx_band;		/* its parser band, -1 = none, NX_UNASKED, NX_VTUNER */
 	struct file *stc;	/* the shadow, for clock queries; under stclock */
 	struct pbpath *live;	/* its delay and descramblers */
 	u16 tap_pid[MAX_TAP];
@@ -1858,6 +1860,59 @@ static bool file_text(const char *path, char *b, size_t size)
 	return b[0];
 }
 
+/* whether s holds word, of any case */
+static bool has_word(const char *s, const char *word)
+{
+	size_t i;
+
+	for (; *s; s++) {
+		for (i = 0; word[i] && tolower(s[i]) == tolower(word[i]); i++)
+			;
+		if (!word[i])
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Whether frontend fe is a vtuner (SAT>IP and the like): its stream comes from
+ * a client in userspace, not from a tuner, so it has no parser band a recpump
+ * could record, whatever band the driver names for it. The drivers list it in
+ * /proc/bus/nim_sockets under the name the client gave it, "SAT>IP DVB-S2
+ * VTUNER" from satipclient.
+ */
+#define NIM_SOCKETS_MAX	16384
+static bool fe_vtuner(int fe)
+{
+	char *b, *p, *l;
+	bool vt = false, ret = false;
+	int cur = -1;
+
+	if (fe < 0)
+		return false;
+	b = kmalloc(NIM_SOCKETS_MAX, GFP_KERNEL);
+	if (!b)
+		return false;
+	if (file_text("/proc/bus/nim_sockets", b, NIM_SOCKETS_MAX)) {
+		for (p = b; (l = strsep(&p, "\n")) != NULL && !ret; ) {
+			l = strim(l);
+			/* a socket's frontend is its number, or the one it names */
+			if (!strncmp(l, "NIM Socket ", 11)) {
+				ret = cur == fe && vt;
+				cur = (int)simple_strtol(l + 11, NULL, 10);
+				vt = false;
+			} else if (!strncmp(l, "Name:", 5)) {
+				vt = has_word(l + 5, "vtuner");
+			} else if (!strncmp(l, "Frontend_Device:", 16)) {
+				cur = (int)simple_strtol(strim(l + 16), NULL, 10);
+			}
+		}
+		ret = ret || (cur == fe && vt);
+	}
+	kfree(b);
+	return ret;
+}
+
 /* a number from a small file of a driver, 0 if there is none */
 static unsigned int file_uint(const char *path, unsigned int base)
 {
@@ -2565,15 +2620,19 @@ static bool tap_up(const struct dpath *dp)
  */
 static int tap_sync_nx(struct dpath *dp, const u16 *want, int n)
 {
-	int band = nx_band(dp->node, foreign_src[dp->node], dvr_src_base);
+	int src = foreign_src[dp->node];
+	int band = nx_band(dp->node, src, dvr_src_base);
 
+	/* the band a driver names for a vtuner is no tuner's */
+	if (band >= 0 && !dp->nx && fe_vtuner(src))
+		band = NX_VTUNER;
 	if (dp->nx && dp->nx_band != band) {
 		nx_close(dp->nx);
 		dp->nx = NULL;
 	}
 	/* also when it fails, for /proc */
 	WRITE_ONCE(dp->nx_band, band);
-	/* fed from a dvr or vtuner (SAT>IP), no tuner's band to record */
+	/* fed from a dvr or a vtuner (SAT>IP), no tuner's band to record */
 	if (band < 0)
 		return -1;
 	if (!dp->nx) {
@@ -7369,6 +7428,8 @@ static void show_tap_kind(struct seq_file *m, const struct dpath *dp, bool more)
 			seq_printf(m, "recpump on parser band %d refused", band);
 		else if (band == -1)
 			seq_printf(m, "no parser band for demux%d", dp->node);
+		else if (band == NX_VTUNER)
+			seq_printf(m, "demux%d runs from a vtuner", dp->node);
 		else
 			seq_printf(m, "demux%d not set up yet", dp->node);
 	}
