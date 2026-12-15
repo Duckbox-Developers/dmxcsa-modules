@@ -370,7 +370,7 @@ static void uexit(void)
 #endif
 
 /* the playback delay, as a userspace software descrambler has it */
-#define MAX_DELAY_MS		5000
+#define MAX_DELAY_MS		6000
 #define AUTO_START_MS		100	/* small, so zapping stays quick */
 #define RAISE_MARGIN_MS		100
 
@@ -400,7 +400,7 @@ MODULE_PARM_DESC(debug, "0-3");
  * control word measured, 0 holds nothing back. Read when a service starts. */
 static int delay = -1;
 module_param(delay, int, 0644);
-MODULE_PARM_DESC(delay, "ms: -1 auto, 0 off, 1-5000");
+MODULE_PARM_DESC(delay, "ms: -1 auto, 0 off, 1-6000");
 
 /* Some drivers take a pid back only from the one pid channel they
  * last saw for it; a channel freed before that keeps the old service's keys
