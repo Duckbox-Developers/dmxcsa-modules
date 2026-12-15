@@ -302,7 +302,7 @@ void engine_credit(struct engine *e, int ms)
 
 /* ------------------------------------------------------------ the words */
 
-static void set_key(struct engine *e, int par, u8 mode, const u8 *cw)
+static void set_key(struct engine *e, int par, u8 mode, const u8 *cw, u64 arrived)
 {
 	struct parity_state *st = &e->ps[par];
 	struct parity_state *now_out = &e->ps[par ^ 1];
@@ -364,7 +364,7 @@ static void set_key(struct engine *e, int par, u8 mode, const u8 *cw)
 		 * the word opens it - not the first word of a service, that one
 		 * no delay brings forward */
 		if (e->cur_parity == par && had_word && !st->word_late_ns)
-			st->word_late_ns = ktime_get_ns();
+			st->word_late_ns = arrived ? arrived : ktime_get_ns();
 		if (debug)
 			say("%s: %s cw in force, %s", e->dec ? "decoder" : "reader", par ? "odd" : "even",
 			    e->cur_parity != par ? "the output is in the other parity" :
@@ -410,6 +410,7 @@ static void take_words(struct engine *e, struct slot *s)
 	unsigned long flags;
 	u8 cw[2][8];
 	u32 gen[2];
+	u64 arrived[2];
 	bool have[2];
 	u32 epoch;
 	int p;
@@ -418,6 +419,7 @@ static void take_words(struct engine *e, struct slot *s)
 	epoch = s->epoch;
 	for (p = 0; p < 2; p++) {
 		gen[p] = s->cw_gen[p];
+		arrived[p] = s->cw_ns[p];
 		have[p] = s->have_cw[p];
 		memcpy(cw[p], s->cw[p], 8);
 	}
@@ -437,7 +439,7 @@ static void take_words(struct engine *e, struct slot *s)
 			continue;
 		e->seen_gen[p] = gen[p];
 		if (have[p])
-			set_key(e, p, s->ecm_mode, cw[p]);
+			set_key(e, p, s->ecm_mode, cw[p], arrived[p]);
 	}
 	retable(e, s->ecm_mode);
 }

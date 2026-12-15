@@ -267,6 +267,9 @@ struct slot {
 	bool have_cw[2];
 	u32 cw_gen[2];			/* counts the words, never reset */
 	unsigned long cw_jif[2];	/* when each word arrived */
+	u64 cw_ns[2];			/* the same in ns: a reader takes a word only
+					 * with its next read, how late it came counts
+					 * from here */
 
 	u8 ecm_mode;			/* the key table */
 	bool mode_known;

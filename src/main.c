@@ -1383,6 +1383,7 @@ static void cw_store(struct slot *s, int p, const u8 *cw)
 	s->have_cw[p] = true;
 	s->cw_gen[p]++;
 	s->cw_jif[p] = jiffies;
+	s->cw_ns[p] = ktime_get_ns();
 	st_cw[p]++;
 }
 
