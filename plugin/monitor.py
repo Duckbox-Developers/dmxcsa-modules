@@ -64,10 +64,14 @@ class ImageInfo(object):
 		try:
 			result = " ".join(getBoxDisplayName())
 		except Exception:
-			try:
-				result = HardwareInfo().get_device_name()
-			except Exception:
-				result = ""
+			vuModel = readLine("/proc/stb/info/vumodel").strip()
+			if vuModel:  # Vu+ boxes give dm8000 as their model, for old Dreambox plugins.
+				result = "vu{0}".format(vuModel)
+			else:
+				try:
+					result = HardwareInfo().get_device_name().strip()
+				except Exception:
+					result = ""
 		return result or uname()[1]
 
 	def imageName(self):
