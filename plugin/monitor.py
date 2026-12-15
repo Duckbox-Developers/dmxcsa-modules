@@ -128,6 +128,7 @@ class DmxcsaConfig(object):
 	def __init__(self):
 		self.entries = []
 		self.parameters = []
+		self.module = None
 		self.timer = None
 
 	def setup(self):  # Takes the elements of the image and adds only the missing ones, which then also go to the module.
@@ -172,18 +173,31 @@ class DmxcsaConfig(object):
 			else:
 				self.timerConnection = self.timer.timeout.connect(self.check)  # keep reference, otherwise the connection is dropped
 			self.timer.start(self.CHECK, False)
+			self.check()
 
-	def check(self):
-		for element, parameter in self.parameters:
-			want = self.text(element.value)
+	def loadedAnew(self):  # A file of the module stays open: reading it fails once that module is gone, even when the next one is there already.
+		if self.module:
 			try:
-				with open(join(self.PARAMETERS, parameter)) as fd:
-					have = fd.read().strip()
-			except (IOError, OSError):  # Module not loaded.
-				return
-			if have != want:
-				print("[DmxcsaMonitor] dmxcsa {0} is {1}, set to {2} again".format(parameter, have, want))
-				self.write(parameter, want)
+				self.module.seek(0)
+				self.module.read()
+				return False
+			except (IOError, OSError):
+				self.module.close()
+				self.module = None
+		try:
+			self.module = open(join(self.PARAMETERS, "enabled"), "rb", 0)  # Unbuffered, so that every read asks the module.
+		except (IOError, OSError):  # Module not loaded.
+			pass
+		return self.module is not None
+
+	def check(self):  # Only a module loaded anew gets the settings, a parameter set by hand stays.
+		if self.loadedAnew():
+			for element, parameter in self.parameters:
+				want = self.text(element.value)
+				have = readLine(join(self.PARAMETERS, parameter)).strip()
+				if have and have != want:
+					print("[DmxcsaMonitor] dmxcsa {0} is {1}, set to {2}".format(parameter, have, want))
+					self.write(parameter, want)
 
 
 dmxcsaConfig = DmxcsaConfig()
