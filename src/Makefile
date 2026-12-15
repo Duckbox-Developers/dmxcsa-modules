@@ -69,6 +69,13 @@ pace-dm7020hd := 0
 pace-dm7020hdv2 := 0
 pace-dm800se := 0
 pace-dm800sev2 := 0
+# Vu+ on kernel 3.9.6 (Duo, Solo, Uno, Ultimo): one driver module per chip and
+# no recpump, its tap comes in blocks longer than the pace's lead; the decoder
+# ran dry again and again and stopped taking anything after 5-20 minutes
+pace-vuduo := 0
+pace-vusolo := 0
+pace-vuuno := 0
+pace-vuultimo := 0
 # Xcore osmini: only the last demux node leads to the decoder, where
 # userspace plays back too; osminiplus has the same chip and driver release
 shadow-osmini := last
