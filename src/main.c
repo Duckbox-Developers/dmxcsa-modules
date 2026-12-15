@@ -7417,6 +7417,20 @@ static const char *tap_kind_now(void)
 	return tap_as_recording ? "recording" : "demux";
 }
 
+/* why a node runs on the driver's tap where the box has recpumps */
+static const char *nx_why(int band)
+{
+	if (!nx_usable())
+		return NULL;
+	if (band == NX_VTUNER)
+		return "from a vtuner";
+	if (band == -1)
+		return "no parser band";
+	if (band >= 0)
+		return "recpump refused";
+	return NULL;
+}
+
 static void show_tap_kind(struct seq_file *m, const struct dpath *dp, bool more)
 {
 	int band = READ_ONCE(dp->nx_band);
@@ -7429,14 +7443,20 @@ static void show_tap_kind(struct seq_file *m, const struct dpath *dp, bool more)
 		seq_puts(m, ", continuous");
 	} else if (READ_ONCE(dp->tap)) {
 		const char *how = dp->tap_rec ? "recording" : "demux";
+		const char *why = nx_why(band);
 
 		if (tap_blocky && pace_on) {
-			seq_printf(m, TAP_KIND "demux%d (%s), blocks", "paced", dp->node, how);
+			seq_printf(m, TAP_KIND "demux%d (%s)", "paced", dp->node, how);
+			if (why)
+				seq_printf(m, ", %s", why);
+			seq_puts(m, ", blocks");
 			if (gap >= 0)
 				seq_printf(m, " up to %d ms apart", gap);
 			return;
 		}
 		seq_printf(m, TAP_KIND "demux%d", how, dp->node);
+		if (why)
+			seq_printf(m, ", %s", why);
 		if (dp->tap_rec && tap_why)
 			seq_printf(m, ", %s", tap_why);
 		if (tap_blocky) {
