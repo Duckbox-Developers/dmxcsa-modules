@@ -352,3 +352,21 @@ size_t line_take(struct line *l, u8 *out, size_t max, u64 now_ns, int delay_ms)
 	}
 	return got;
 }
+
+size_t line_skip(struct line *l, u64 now_ns, int delay_ms)
+{
+	u64 delay_ns = (u64)delay_ms * NSEC_PER_MSEC;
+	size_t gone = 0;
+
+	while (l->head && settle(l)) {
+		struct chunk_hdr h;
+
+		memcpy(&h, l->head->data + l->rd, HDR);
+		/* the pieces of one chunk carry one stamp, they go together */
+		if (now_ns < h.stamp_ns + delay_ns)
+			break;
+		gone += h.len - l->head_off;
+		piece_done(l, &h);
+	}
+	return gone;
+}

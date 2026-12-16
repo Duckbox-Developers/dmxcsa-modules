@@ -388,6 +388,8 @@ size_t line_used(const struct line *l);
 void line_look_start(const struct line *l, struct line_cur *c);
 /* the next packet and when it arrived, false when there is none yet */
 bool line_look(struct line_cur *c, u8 *pkt, u64 *stamp_ns);
+/* what is older than the delay goes, the bytes of it */
+size_t line_skip(struct line *l, u64 now_ns, int delay_ms);
 
 /* ----------------------------------------------------------- engine.c */
 
@@ -406,7 +408,7 @@ void engine_exit(void);
  * came, so the decoder skips it; a file wants the hole blanked. */
 void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopened);
 /*
- * For a reader that can wait: how much of the stream may go out, up to the
+ * For a path that can wait: how much of the stream may go out, up to the
  * first packet of a period whose word has not come. due_ns is when the packets
  * came due; from here on the engine goes by that instead of the clock, as what
  * was held back goes out faster than it came.
@@ -425,6 +427,11 @@ bool engine_look(struct engine *e, struct look *k, const u8 *pkt);
 /* Wait no longer: for this period, or, the parity having changed in stray
  * packets only, for those due up to until_ns. */
 void engine_pass(struct engine *e, u64 until_ns);
+/* When the word waited for came, 0 when none did, and its parity. */
+u64 engine_waited(const struct engine *e, int *parity);
+/* The period waited for began at due_ns and goes on further ahead: what lies
+ * between is left out. */
+void engine_skip(struct engine *e, u64 due_ns);
 /* What the delay fell short by, in ms, cleared by reading. */
 int engine_take_late(struct engine *e);
 /* A raise pushes the periods in flight that much further out, and what was

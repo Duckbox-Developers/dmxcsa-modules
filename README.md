@@ -162,11 +162,13 @@ The delay is automatic by default:
   up anew after a dark period. Changing to another service starts at 100 ms,
   or at the value set, again.
 
-Recordings, timeshift and streams lose nothing to a late word, whatever the
-delay is set to: where the word of a period is missing, their stream stops at
-its first packet and goes on from there once the word is in, up to 6000 ms
-after that packet came. Only `0` switches this off too. The picture on the
-screen does not wait, its decoder would run dry.
+Nothing is lost to a late word, whatever the delay is set to: where the word
+of a period is missing, the stream stops at its first packet and goes on from
+there once the word is in, up to 6000 ms after that packet came. A recording,
+a timeshift or a stream is complete then, the picture on the screen stands
+once, for as long as the delay grows, and goes on where it stopped. When no
+word comes in that time, the screen skips what was held back and keeps the
+delay it had. Only `0` switches the waiting off too.
 
 Every raise is listed in `latecw` (see above), the delay in force is the
 `delay` line of `/proc/dmxcsa`.

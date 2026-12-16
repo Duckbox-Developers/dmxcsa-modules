@@ -78,11 +78,12 @@ struct engine {
 	unsigned int periods;
 	unsigned int bad_reports;
 	bool after_dark;			/* the last period no word opened */
-	u64 due_ns;			/* a reader that waits: its place in time, see engine_gate() */
+	u64 due_ns;			/* a path that waits: its place in time, see engine_gate() */
 	u64 pass_ns;			/* packets due up to here do not wait */
 	bool pass;			/* the next period does not wait */
 	bool held;			/* it is waited for */
 	u64 held_word_ns;		/* when the word it waited for came */
+	bool skipped;			/* a part of the stream was left out */
 
 	struct dvbcsa_bs_key_s *scratch;	/* for trying a key on one packet */
 	u8 *orig;			/* debug: pes start payloads as they came, per batch place */
@@ -227,7 +228,7 @@ static void engine_clear(struct engine *e)
 	e->pes_pid_count = 0;
 	e->late_ms = 0;
 	e->cnt[0] = e->cnt[1] = 0;
-	e->pass = e->held = false;
+	e->pass = e->held = e->skipped = false;
 	e->pass_ns = e->held_word_ns = 0;
 }
 
@@ -804,8 +805,8 @@ static void probe_period_key(struct engine *e, struct slot *s, int parity,
 		st->probe_armed = false;
 		st->probe_retry = false;
 		/* after a dark period the decoder has lost its time line */
-		if (e->after_dark) {
-			e->after_dark = false;
+		if (e->after_dark || e->skipped) {
+			e->after_dark = e->skipped = false;
 			dmxcsa_resync(slot_dmx(s));
 		}
 	} else if (!known_pes_pid(e, pid)) {
@@ -937,6 +938,26 @@ void engine_pass(struct engine *e, u64 until_ns)
 	else
 		e->pass = true;
 	e->held = false;
+}
+
+u64 engine_waited(const struct engine *e, int *parity)
+{
+	*parity = e->cur_parity ^ 1;
+	return e->cur_parity < 0 ? 0 : e->held_word_ns;
+}
+
+void engine_skip(struct engine *e, u64 due_ns)
+{
+	bool dark = !e->held_word_ns;
+
+	if (e->cur_parity < 0)
+		return;
+	/* entered by hand, so that a word still to come is measured against
+	 * where the period began, not against where the stream goes on */
+	e->due_ns = due_ns;
+	enter_period(e, e->cur_parity ^ 1);
+	e->ps[e->cur_parity].run_dead = dark;
+	e->skipped = true;
 }
 
 void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopened)

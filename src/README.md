@@ -424,12 +424,22 @@ even a late word to be there when they leave.
   goes to the decoder marked as it came; to a reader its payload is dropped and
   the clock kept.
 - Automatic starts at 100 ms. When a word opens its period late, that
-  shortfall plus a fifth of it, at least 100 ms, is added at the next period
-  boundary, in one step, up to 5000 ms. A shortfall that even 5000 ms would
-  not cover leaves the delay as it is, and so does the first word after a
+  shortfall plus a fifth of it, at least 100 ms, is added at once, in one
+  step, up to 6000 ms. A shortfall that even 6000 ms would not cover leaves the delay as it is, and so does the first word after a
   period no word opened: it ends an outage of its source, so how late it
   came says nothing about the delay. All descramblers on the node are
   credited with the step, so the same late word is not counted twice.
+- A period whose word has not come is waited for: the path stops at its first
+  packet and goes on with it once the word is there, until that packet is
+  6000 ms old. The order stays, so the stragglers of the period before still
+  get its word. Only a missing word is waited for, after a period that did
+  open; stray packets of the other parity and a service that keeps its word
+  are told by the packets ahead. For the decoder the delay is raised before
+  anything goes out, so wait and raise are one pause, and when no word came
+  what was held back is left out and the stream goes on at the delay it had.
+  Pictures and sound userspace plays itself do not wait, nor does anything
+  with the delay off or on the SH4 receivers whose driver keeps the parity
+  bits to itself.
 - The delay only grows: a word no later than it covers counts as on time, and
   it is never lowered while the service plays. A path set up anew for the
   same service keeps it; another service starts at 100 ms again.
