@@ -215,3 +215,21 @@ msgstr "Warnung"
 
 msgid "disturbance"
 msgstr "Störung"
+
+msgid "Test: next CW"
+msgstr "Test: nächstes CW"
+
+msgid "%d ms late"
+msgstr "%d ms später"
+
+msgid "The next CW arrives late or wrong (BAD) once. Yellow starts the test, the monitor shows the effect."
+msgstr "Das nächste CW kommt einmal verspätet oder falsch (BAD). Gelb startet den Test, der Monitor zeigt die Wirkung."
+
+msgid "Start test"
+msgstr "Test starten"
+
+msgid "Test: next CW will be wrong ..."
+msgstr "Test: nächstes CW wird falsch ..."
+
+msgid "Test: next CW comes %s ms late ..."
+msgstr "Test: nächstes CW kommt %s ms später ..."
