@@ -677,7 +677,7 @@ class DmxcsaSettings(Screen):
 
 class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
-	VERSION = "1.0.5"
+	VERSION = "1.0.6"
 	INTERVAL = 1000
 
 	def __init__(self, session):

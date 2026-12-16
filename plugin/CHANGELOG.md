@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.6
+
+- The settings can test how the module copes with a late or wrong CW:
+  pick BAD or a number of ms below the settings and press yellow. The
+  monitor then shows the effect. Until now this took a shell on the
+  receiver. The yellow key is only there while a channel is being
+  descrambled.
+
 ## 1.0.5
 
 - The titles and the legend follow the language of the image. Until now
