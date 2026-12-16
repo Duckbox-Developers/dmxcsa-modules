@@ -276,6 +276,7 @@ local function parse(text)
 	if first then
 		status.writeErrors = tonumber(errors)
 	end
+	status.writes = tonumber(service:match("(%d+)%s+writes") or 0) -- to the decoder, by the running service only
 	local dropped
 	first, _, _, _, dropped = text:find("\n%s*line%s+(%d+)%s+of%s+(%d+)%s*KB,%s*(%d+)%s+dropped")
 	if not first then
@@ -446,6 +447,7 @@ end
 
 local RECENT = 10 -- ticks the status pill looks back on
 local HOLD = 2 -- quiet ticks before a service counts as ended
+local SHORT = 0.5 -- seconds, a tick sooner than that after the last one says nothing about a standstill
 local WORSE = "-gar"
 
 local function worse(a, b)
@@ -476,6 +478,7 @@ function Evaluation:update(status, now)
 	self.live = nil
 	self.delta = {}
 	local state = "-"
+	local waiting = false
 	local previous = self.previous
 	if status and previous and status.version == previous.version and status.sections == previous.sections and status.scrambled >= previous.scrambled and status.descrambled >= previous.descrambled then
 		for _, counter in ipairs(COUNTERS) do
@@ -500,8 +503,9 @@ function Evaluation:update(status, now)
 			else
 				state = "g"
 			end
-		elseif status.active then
-			state = events and "a" or "g"
+		elseif status.active then -- nothing for the decoder any more: the module waits for a late CW, a block without data
+			waiting = previous.writes > 0 and status.writes == previous.writes and self.interval > SHORT
+			state = events and "a" or waiting and "-" or "g"
 		end
 	else
 		self.hold = 0
@@ -512,7 +516,7 @@ function Evaluation:update(status, now)
 			self.last = self.cursor
 		end
 		self.recent = {}
-	elseif self.interval and state ~= "-" then -- the first tick, and the one of a switch, have nothing to compare with yet
+	elseif self.interval and (state ~= "-" or waiting) then -- the first tick, and the one of a switch, have nothing to compare with yet
 		table.insert(self.recent, state)
 		if #self.recent > RECENT then
 			table.remove(self.recent, 1)

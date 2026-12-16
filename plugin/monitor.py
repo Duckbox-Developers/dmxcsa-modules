@@ -328,7 +328,7 @@ class DmxcsaStatus(object):
 		return "\n\n".join(parts)
 
 	def parse(self, text):
-		status = {"enabled": False, "active": False, "source": "", "target": "", "delay": "", "delayMs": "", "algo": "", "keys": "", "video": "", "cpu": None}
+		status = {"enabled": False, "active": False, "source": "", "target": "", "delay": "", "delayMs": "", "algo": "", "keys": "", "video": "", "cpu": None, "writes": 0}
 		for counter in self.COUNTERS:
 			status[counter] = 0
 		version = readLine(join(self.MODULE, "version")).strip()
@@ -379,6 +379,9 @@ class DmxcsaStatus(object):
 		io = search(r"(\d+)\s+write errors", text)
 		if io:
 			status["writeErrors"] = int(io.group(1))
+		writes = search(r"(\d+)\s+writes", service)
+		if writes:  # To the decoder, by the running service only.
+			status["writes"] = int(writes.group(1))
 		line = search(r"\n\s*line\s+(\d+)\s+of\s+(\d+)\s*KB,\s*(\d+)\s+dropped", text)
 		if line:
 			status["dropped"] = int(line.group(3))
@@ -477,6 +480,7 @@ class Evaluation(object):
 	RECENT = 10  # Ticks the status pill looks back on.
 	HOLD = 2  # Quiet ticks before a service counts as ended.
 	BLOCK = 1  # Ticks in one history block.
+	SHORT = 0.5  # Seconds, a tick sooner than that after the last one says nothing about a standstill.
 	WORSE = "-gar"
 
 	def __init__(self, size):
@@ -500,6 +504,7 @@ class Evaluation(object):
 		self.live = None
 		self.delta = {}
 		state = "-"
+		waiting = False
 		previous = self.previous
 		if status and previous and status["version"] == previous["version"] and status["sections"] == previous["sections"] and status["scrambled"] >= previous["scrambled"] and status["descrambled"] >= previous["descrambled"]:
 			self.delta = {x: max(0, status[x] - previous[x]) for x in DmxcsaStatus.COUNTERS}
@@ -514,8 +519,9 @@ class Evaluation(object):
 			if status["active"] and self.delta["scrambled"]:
 				self.live = Format.percent(self.delta["descrambled"], self.delta["scrambled"])
 				state = "r" if self.delta["writeErrors"] or self.delta["dropped"] or self.live < 95.0 else "a" if self.delta["noKey"] or events else "g"
-			elif status["active"]:
-				state = "a" if events else "g"
+			elif status["active"]:  # Nothing for the decoder any more: the module waits for a late CW, a block without data.
+				waiting = bool(previous["writes"]) and status["writes"] == previous["writes"] and self.interval > self.SHORT
+				state = "a" if events else "-" if waiting else "g"
 		else:
 			self.hold = 0
 		self.previous = status
@@ -523,7 +529,7 @@ class Evaluation(object):
 			if self.last is None:
 				self.last = self.cursor
 			self.recent = []
-		elif self.interval is not None and state != "-":  # The first tick, and the one of a switch, have nothing to compare with yet.
+		elif self.interval is not None and (state != "-" or waiting):  # The first tick, and the one of a switch, have nothing to compare with yet.
 			self.recent = (self.recent + [state])[-self.RECENT:]
 			current = self.history[self.cursor] if self.blockTicks else "-"
 			self.history[self.cursor] = max(current, state, key=self.WORSE.index)
