@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.5
+
+- The titles and the legend follow the language of the image. Until now
+  they were part of the background pictures and always German.
+- "Data rate" is called "Bitrate".
+- The box line shows the right name on images without BoxInfo: a Vu+
+  under VTi was called dm8000 and broke the line in two, an Xtrend was
+  called dm800se. Now it reads e.g. vuduo4klite or et9500.
+- Module parameters set by hand stay. Until now the plugin set them back
+  after 10 s at most; now it writes the settings only at the start of
+  enigma2, when they are changed and when the module was loaded anew.
+- The CW delay compensation goes up to 6000 ms, and a fixed value is
+  where the delay starts and is raised from there like the automatic
+  one. Both need a dmxcsa newer than 2.0.2; older ones stop at 5000 ms
+  and keep a fixed value. Images that keep this setting themselves offer
+  their own values.
+
 ## 1.0.4
 
 - The dmxcsa load next to the CPU is the share of the whole box in the
