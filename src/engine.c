@@ -875,6 +875,7 @@ size_t engine_gate(struct engine *e, const u8 *data, size_t len, u64 due_ns)
 {
 	struct slot *s = &slots[e->slot];
 	struct parity_state *left, *st;
+	bool older;
 	size_t i;
 
 	if (!s->used || s->algo != ALGO_CSA_ALT)
@@ -887,13 +888,16 @@ size_t engine_gate(struct engine *e, const u8 *data, size_t len, u64 due_ns)
 	st = &e->ps[e->cur_parity ^ 1];
 	if (!left->opened || (s64)(due_ns - left->period_start_ns) < (s64)PERIOD_MIN_MS * NSEC_PER_MSEC)
 		return len;
+	/* a path that starts takes both words over: one set a good while before
+	 * the word in force was for the period before that */
+	older = (s64)(left->arrived_ns - st->arrived_ns) > (s64)PERIOD_MIN_MS * NSEC_PER_MSEC;
 
 	for (i = 0; i + TS_LEN <= len; i += TS_LEN) {
 		if (pkt_parity(s, data + i) != (e->cur_parity ^ 1))
 			continue;
 		if (st->has_waiting)
 			take_waiting(e, e->cur_parity ^ 1);
-		if (!st->live || st->used) {
+		if (!st->live || st->used || older) {
 			e->held = true;
 			return i;
 		}
