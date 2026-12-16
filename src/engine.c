@@ -551,6 +551,44 @@ static bool probe_key(const struct dvbcsa_bs_key_s *key, const u8 *pkt, int off)
 	return probe_payload(key, pkt + off, TS_LEN - off);
 }
 
+/*
+ * The pts of the pes that starts in a scrambled packet, opened on a copy with
+ * the slot's words as they are; the key table may not be known yet. Under the
+ * lock.
+ */
+bool dmxcsa_peek_pts(const struct slot *s, const u8 *pkt, u64 *pts)
+{
+	int off = payload_offset(pkt), len = TS_LEN - off, i, par = (pkt[3] >> 6) & 1;
+	struct dvbcsa_bs_key_s *key;
+	struct dvbcsa_bs_batch_s one[2];
+	u8 q[TS_LEN], cw[8];
+	bool found = false;
+
+	if (!(pkt[1] & 0x40) || !(pkt[3] & 0x10) || off < 4 || len < 14 || !(pkt[3] & 0x80))
+		return false;
+	if (!s->have_cw[par])
+		return false;
+	memcpy(cw, s->cw[par], 8);
+	key = dvbcsa_bs_key_alloc();
+	if (!key)
+		return false;
+	for (i = -1; i < N_ECM_MODES && !found; i++) {
+		dmxcsa_key_set_ecm(i < 0 ? s->ecm_mode : ecm_modes[i], cw, key);
+		memcpy(q, pkt + off, len);
+		one[0].data = q;
+		one[0].len = len;
+		one[1].data = NULL;
+		one[1].len = 0;
+		dmxcsa_decrypt(key, one, 184, pbuf);
+		found = !q[0] && !q[1] && q[2] == 1 && (q[3] & 0xf0) == 0xe0 && (q[7] & 0x80);
+	}
+	dvbcsa_bs_key_free(key);
+	if (found)
+		*pts = ((u64)(q[9] & 0x0e) << 29) | (q[10] << 22) | ((q[11] >> 1) << 15) |
+		       (q[12] << 7) | (q[13] >> 1);
+	return found;
+}
+
 static s64 ms_ago(u64 then, u64 now)
 {
 	return then ? div_s64((s64)(now - then), NSEC_PER_MSEC) : -1;

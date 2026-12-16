@@ -438,6 +438,8 @@ int engine_take_late(struct engine *e);
  * measured so far is covered by it. */
 void engine_credit(struct engine *e, int ms);
 int engine_slot(const struct engine *e);
+/* the pts of the pes that starts in a scrambled packet, under the lock */
+bool dmxcsa_peek_pts(const struct slot *s, const u8 *pkt, u64 *pts);
 /* the parity of the word the last shortfall was measured on */
 int engine_late_parity(const struct engine *e);
 /* the word in force for a parity */

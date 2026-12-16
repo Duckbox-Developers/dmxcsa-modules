@@ -57,7 +57,8 @@ static struct module *vuband_mod;
  * 16, lie below, the numbers it opens fixed, for the video pes and the
  * encoder (44 and 47, 21 on mips), apart from ours.
  */
-#define NX_OWN		4		/* a tap per parser band in use, quad pip */
+#define NX_OWN		8		/* a tap per parser band in use, quad pip, and the
+					 * services kept ready, see ahead_fn(); 4 of 24 */
 #define NX_RECPUMPS_MIN	24
 #define NX_RECPUMPS_MAX	64
 static unsigned int vu_first;		/* our first number */
@@ -313,7 +314,7 @@ struct nxtap *nx_open(int band)
 
 		/* the lowest number of ours not open; one the api refuses,
 		 * taken by someone else, is skipped */
-		for (i = 0; i < NX_OWN && !t->rp; i++) {
+		for (i = 0; i < min_t(int, NX_OWN, vu_first / 4) && !t->rp; i++) {
 			if (test_and_set_bit(i, &nx_own))
 				continue;
 			t->rp = p_open(vu_first + i, s);

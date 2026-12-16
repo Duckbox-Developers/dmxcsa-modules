@@ -148,14 +148,22 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   goes from the tuner to the decoder without any demux filter. For a csa-alt
   service the module does not pass the hand-over on and starts the picture
   through a filter on the service's node instead; free and plain csa services
-  keep the fast change. Starting it freezes the picture first, which on a Vu+
-  waits about 1.7 s whatever comes and cannot be broken off. That goes through
-  a file of the module's own, opened for reading next to userspace's: through
-  userspace's file the decoder stayed open all that time, and a channel
-  change in between left userspace unable to open it for the next service.
+  keep the fast change. On a Vu+ the decoder is stopped before it is frozen
+  and started: userspace has let it go on by then, though no picture has come,
+  and the driver takes it for playing. A freeze then waits 1.8 s for a first
+  picture, and a play does not start it. Userspace's calls wait until it runs.
   The node is found by its tuner, seen when userspace sets it. Loaded while a
   player runs, the module has missed that for a node already in use, and learns
   it from the device instead.
+- **The next services are read along, still scrambled.** Begun at the channel
+  change, the picture waited for the next key frame and then for that one's
+  time, 1.3 to 4.8 s in all. So each csa-alt service a fast channel change
+  device keeps ready has a recpump of its own, and the last 4 s of it are kept.
+  Key frames are told by the random access flag, which is never scrambled. On
+  the change the path takes the recpump over and starts at the youngest key
+  frame whose time has come; how far that is behind is the delay it starts
+  with. On a vuuno4k the picture came 0.7 s after the key instead of 2.8 s. A
+  service not kept ready is read from its start, before its first word.
 - **Some drivers refuse O_NONBLOCK when the dvr is opened** (EINVAL);
   userspace opens it without. There it is set after the open, as fcntl()
   does, so the worker still never waits inside the decoder.
@@ -510,6 +518,7 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `rebind` | what is replayed on a decoder whose filters moved: 1 stop/play, 2 select source, 4 stream type, 16 no clock reference on the shadow, 32 the full start sequence, 64 the path is not set up anew after a dark period (for drivers where stopping the clock filter stops the system time until userspace starts the picture again), 128 with 16 a further decoder (picture in picture, window of a mosaic) still gets its clock reference on its shadow, from the next channel change on; -1 (default) takes the build target's value - 23 Broadcom, 55 HiSilicon, 17 the other Dreamboxes, 64 Amlogic, 0 others - and adds 32 where the driver has fast channel change devices, whose decoders stay paused after a player paused them (55 on the Vu+ Uno 4K); reading gives the value in force; 128 is never set by itself. The decoder hooks are put in at load only when a bit other than 64 is set (writable) |
 | `prebuffer` | ms the decoder's stream starts with in hand, 0-2000: the first packets of a service are held that much longer and then go at once, and the decoder keeps that much buffered for good, for receivers or amplifiers that drop sound when the stream comes just in time (AC3/DTS passthrough). The channel change takes that much longer. Defaults to 0; read when a service starts (writable) |
 | `pace` | 1 paces the decoder's stream by its pcr behind a tap that hands over in blocks, 0 never; from the next channel change. Defaults to 1, 0 where a decoder does not take it (`pace-<box>` in `src/Makefile`: et5x00, et6x00, et9x00, dm500hd, dm500hdv2, dm7020hd, dm7020hdv2, dm800se, dm800sev2) (writable) |
+| `fcc_ahead` | 1 reads the csa-alt services a fast channel change device keeps ready along, for the picture to come at once, 0 begins with the channel change, for testing. Defaults to 1 (writable) |
 | `recpump` | 1 reads the tap from a recpump of our own where the driver has the Nexus api, exported or found by its shape, 0 leaves it to the driver as on a box that has not, for testing; from the next channel change. Defaults to 1 (writable) |
 | `tap_kb` | the tap's buffer in KB, 64-8192; from the next channel change. Defaults to 2048 (`tap-kb-<box>` in `src/Makefile` for another per box). A Vu+ driver hands over no more than the tap has room for, other drivers throw away a block that does not fit (writable) |
 | `tap_recording` | 1 sets the tap up the way a recording sets its own up, for drivers that feed only such a tap; a running tap is set up anew at once. Defaults to 0, 1 on u57 boxes (`tap-rec-<box>` in `src/Makefile`) (writable) |
