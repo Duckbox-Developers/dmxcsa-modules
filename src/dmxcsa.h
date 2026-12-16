@@ -363,6 +363,16 @@ struct line {
 	size_t logged;			/* size last told, for debug */
 	u64 bytes_in, chunks, dropped;
 	unsigned int skips;		/* log rate limit */
+	u64 out_ns;			/* when what was taken last had arrived */
+	int held_ms;			/* how far it may fall behind on top, held */
+};
+
+/* a place in the line, to look at what is still in it; good as long as
+ * nothing is taken */
+struct line_block;
+struct line_cur {
+	const struct line_block *b;
+	size_t pos, off;
 };
 
 int line_init(struct line *l, int delay_ms);
@@ -375,6 +385,9 @@ bool line_empty(const struct line *l);
  * wait_ms past its delay. */
 bool line_ready(const struct line *l, u64 now_ns, int delay_ms, size_t min, int wait_ms);
 size_t line_used(const struct line *l);
+void line_look_start(const struct line *l, struct line_cur *c);
+/* the next packet and when it arrived, false when there is none yet */
+bool line_look(struct line_cur *c, u8 *pkt, u64 *stamp_ns);
 
 /* ----------------------------------------------------------- engine.c */
 
@@ -392,6 +405,26 @@ void engine_exit(void);
 /* keep_unopened: towards a decoder a period nothing opens stays marked as it
  * came, so the decoder skips it; a file wants the hole blanked. */
 void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopened);
+/*
+ * For a reader that can wait: how much of the stream may go out, up to the
+ * first packet of a period whose word has not come. due_ns is when the packets
+ * came due; from here on the engine goes by that instead of the clock, as what
+ * was held back goes out faster than it came.
+ */
+size_t engine_gate(struct engine *e, const u8 *data, size_t len, u64 due_ns);
+/* what is seen of the period ahead while its word is waited for */
+struct look {
+	unsigned int run;		/* packets of it in a row */
+	unsigned int misses;		/* pes starts the word in force did not open */
+	bool turned;			/* enough in a row: the period did change */
+	bool done;			/* nothing more to learn */
+};
+/* A packet further on, true when the word in force opens it: the service goes
+ * on with the same word. */
+bool engine_look(struct engine *e, struct look *k, const u8 *pkt);
+/* Wait no longer: for this period, or, the parity having changed in stray
+ * packets only, for those due up to until_ns. */
+void engine_pass(struct engine *e, u64 until_ns);
 /* What the delay fell short by, in ms, cleared by reading. */
 int engine_take_late(struct engine *e);
 /* A raise pushes the periods in flight that much further out, and what was

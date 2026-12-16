@@ -1203,6 +1203,8 @@ u64 st_pes_ok, st_pes_bad;
 static u64 st_moved, st_back, st_carried, st_stc;
 static u64 st_relinks;
 static u64 st_rd_reads, st_rd_bytes;
+static u64 st_rd_waits;
+static int st_rd_wait_ms;		/* the longest */
 static u32 last_nr[6];
 static int last_nr_i;
 static char lastmsg[160];
@@ -1993,6 +1995,18 @@ static unsigned int pace_blocks;
  * path on it, so that a picture and a sound read from that node stay
  * together. It is set when the first path on the node starts.
  */
+struct rdwait {
+	bool file;			/* this reader can wait, see rdr_gate() */
+	u8 *buf;			/* taken off the line, not to go out yet */
+	size_t off, len;		/* what is left of it */
+	u64 ns;				/* when it had arrived */
+	int slot;			/* whose word it waits for, when on */
+	bool on;
+	u64 since;
+	struct line_cur cur;		/* how far the line was looked through */
+	struct look look;
+};
+
 struct pbpath {
 	int node;
 	bool decoder;			/* the shadow's feed, not a reader */
@@ -2007,6 +2021,7 @@ struct pbpath {
 	struct line line;
 	struct engine *eng[MAX_SLOTS];
 	struct stm_mark mark;		/* sh4 only, see stm_pti_mark() */
+	struct rdwait wait;		/* a reader's, for a word that is late */
 };
 
 struct nodedelay {
@@ -2071,6 +2086,7 @@ static void path_free(struct pbpath *p)
 	vfree(p->pace.buf);
 	if (p->delayed)
 		line_free(&p->line);
+	vfree(p->wait.buf);
 	nd[p->node].paths--;
 	kfree(p);
 }
@@ -5434,6 +5450,121 @@ static void rdr_feed(int r, int node, const u8 *b, size_t n)
 }
 
 /*
+ * A recording, a timeshift or a stream can wait, a decoder cannot: so where a
+ * period starts whose word has not come yet, its stream stops right there and
+ * goes on with the same packet once the word is there. Nothing is lost for a
+ * late word then, whatever the delay is set to, and nothing changes places.
+ * What came meanwhile follows at once, as far as it is due.
+ *
+ * It waits for as long as the delay can grow, then the period goes out as it
+ * does without: marked or blanked. Nor does it wait on when the packets ahead
+ * show that the word in force opens them, the service keeping its word, or
+ * that the parity changed in stray packets only.
+ *
+ * A picture or a sound userspace plays itself reads the same way and has to
+ * stay with the rest of the service. Those take their own pid only, what goes
+ * into a file or over the network has the pat or several pids.
+ */
+#define LOOK_AHEAD_MS	1000		/* the parity has to have changed by then */
+
+static bool rdr_can_wait(struct pbpath *p, const u8 *data, size_t len)
+{
+	u16 first = 0;
+	size_t i;
+
+	for (i = 0; !p->wait.file && i + TS_LEN <= len; i += TS_LEN) {
+		u16 pid = ((data[i + 1] & 0x1f) << 8) | data[i + 2];
+
+		if (data[i] != 0x47)
+			continue;
+		if (!pid)
+			p->wait.file = true;
+		/* two scrambled pids with a payload */
+		if (!(data[i + 3] & 0x80) || !(data[i + 3] & 0x10))
+			continue;
+		if (first && pid != first)
+			p->wait.file = true;
+		first = pid;
+	}
+	return p->wait.file;
+}
+
+static void rdr_wait_over(struct pbpath *p, const char *why)
+{
+	struct rdwait *w = &p->wait;
+	int ms = (int)div_u64(now_ns() - w->since, NSEC_PER_MSEC);
+
+	w->on = false;
+	st_rd_wait_ms = max(st_rd_wait_ms, ms);
+	if (debug)
+		say("demux%d: reader waited %d ms for its cw: %s", p->node, ms, why);
+}
+
+/* How much of what is due may go out. Under the lock. */
+static size_t rdr_gate(struct pbpath *p, const u8 *data, size_t len, u64 arrived_ns, bool kept)
+{
+	u64 due = arrived_ns + (u64)nd[p->node].ms * NSEC_PER_MSEC, at;
+	struct rdwait *w = &p->wait;
+	size_t ok = len, n;
+	int i, who = -1;
+	u8 pkt[TS_LEN];
+
+	/* with the delay switched off a late word costs its period */
+	if (!nd[p->node].automatic || !rdr_can_wait(p, data, len))
+		return len;
+	for (i = 0; i < MAX_SLOTS; i++) {
+		if (!p->eng[i] || slot_dmx(&slots[i]) != p->node)
+			continue;
+		n = engine_gate(p->eng[i], data, len, due);
+		if (n < ok) {
+			ok = n;
+			who = i;
+		}
+	}
+	if (ok) {
+		if (w->on)
+			rdr_wait_over(p, "it came");
+		return ok;
+	}
+	/* kept back first, then waited for */
+	if (!kept)
+		return 0;
+
+	if (!w->on || w->slot != who) {
+		if (!w->on) {
+			w->since = now_ns();
+			st_rd_waits++;
+		}
+		w->on = true;
+		w->slot = who;
+		memset(&w->look, 0, sizeof(w->look));
+		line_look_start(&p->line, &w->cur);
+		p->line.held_ms = MAX_DELAY_MS;
+		for (n = w->off; n + TS_LEN <= w->off + w->len; n += TS_LEN)
+			if (engine_look(p->eng[who], &w->look, w->buf + n))
+				goto same;
+	}
+	while (!w->look.done && line_look(&w->cur, pkt, &at)) {
+		if (engine_look(p->eng[who], &w->look, pkt))
+			goto same;
+		if (!w->look.turned && at > arrived_ns + (u64)LOOK_AHEAD_MS * NSEC_PER_MSEC) {
+			engine_pass(p->eng[who], due);
+			rdr_wait_over(p, "stray packets, not a new period");
+			return len;
+		}
+	}
+	if (now_ns() - arrived_ns < (u64)MAX_DELAY_MS * NSEC_PER_MSEC)
+		return 0;
+	engine_pass(p->eng[who], 0);
+	rdr_wait_over(p, "it did not come");
+	return len;
+same:
+	engine_pass(p->eng[who], 0);
+	rdr_wait_over(p, "the one in force goes on");
+	return len;
+}
+
+/*
  * A recording reads the service's node and would get it scrambled - the
  * hardware cannot help and the node itself is not ours to feed. So what such
  * a reader is handed gets descrambled on its way out: in the reader's thread,
@@ -5505,7 +5636,8 @@ static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
 		if (copy_from_user(rbuf, ubuf + off, chunk))
 			break;
 		rdr_feed(i, node, rbuf, chunk);
-		line_push(&p->line, rbuf, chunk, now_ns(), nd[node].ms);
+		line_push(&p->line, rbuf, chunk, now_ns(),
+			  nd[node].ms + (p->wait.len ? MAX_DELAY_MS : 0));
 		off += chunk;
 	}
 
@@ -5515,22 +5647,48 @@ static ssize_t rdr_through(struct file *f, char __user *ubuf, size_t len,
 	 * read, same as the worker's OUT_BUDGET_MS round. */
 	start = now_ns();
 	while (out + TS_LEN <= len) {
-		size_t m;
+		struct rdwait *w = &p->wait;
+		u8 *b = rbuf;
+		size_t m, ok;
 
 		if (now_ns() - start > (u64)OUT_BUDGET_MS * NSEC_PER_MSEC)
 			break;
-		m = line_take(&p->line, rbuf, min_t(size_t, len - out, RBUFSZ),
-			      now_ns(), nd[node].ms);
+		if (w->len) {
+			/* kept back before: it goes first */
+			if (now_ns() - w->ns < (u64)nd[node].ms * NSEC_PER_MSEC)
+				break;
+			b = w->buf + w->off;
+			m = min(w->len, len - out);
+			m -= m % TS_LEN;
+			m = rdr_gate(p, b, m, w->ns, true);
+			w->off += m;
+			w->len -= m;
+		} else {
+			m = line_take(&p->line, rbuf, min_t(size_t, len - out, RBUFSZ),
+				      now_ns(), nd[node].ms);
+			ok = m ? rdr_gate(p, rbuf, m, p->line.out_ns, false) : 0;
+			if (ok < m && !w->buf)
+				w->buf = vmalloc(RBUFSZ);
+			if (ok < m && w->buf) {
+				memcpy(w->buf, rbuf + ok, m - ok);
+				w->off = 0;
+				w->len = m - ok;
+				w->ns = p->line.out_ns;
+				m = ok;
+				if (!m)
+					continue;
+			}
+		}
 		if (!m)
 			break;
-		path_run(p, rbuf, m);
-		if (copy_to_user(ubuf + out, rbuf, m))
+		path_run(p, b, m);
+		if (copy_to_user(ubuf + out, b, m))
 			break;
 		out += m;
 	}
 	st_rd_reads++;
 	st_rd_bytes += out;
-	*pending = !line_empty(&p->line);
+	*pending = !line_empty(&p->line) || p->wait.len;
 	mutex_unlock(&lock);
 
 	if (out)
@@ -7578,6 +7736,9 @@ static void show_since_load(struct seq_file *m)
 		   div_u64(cost_ns[COST_FEED], NSEC_PER_MSEC), cost_batches, cost_lanes);
 	label(m, "readers");
 	seq_printf(m, "%llu reads, %llu bytes", st_rd_reads, st_rd_bytes);
+	if (st_rd_waits)
+		seq_printf(m, ", waited %llu times for a word, %d ms at most",
+			   st_rd_waits, st_rd_wait_ms);
 	if (st_rd_fed)
 		seq_printf(m, ", %llu KB read along for the decoder", st_rd_fed >> 10);
 	seq_putc(m, '\n');
