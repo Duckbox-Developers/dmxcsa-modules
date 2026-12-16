@@ -1996,7 +1996,7 @@ static unsigned int pace_blocks;
  * together. It is set when the first path on the node starts.
  */
 struct pbwait {
-	bool able;			/* this path can wait, see path_can_wait() */
+	bool file;			/* for a file or the network, see path_plays() */
 	u8 *buf;			/* taken off the line, not to go out yet */
 	size_t off, len;		/* what is left of it */
 	u64 ns;				/* when it had arrived */
@@ -4872,37 +4872,39 @@ static void find_big_cpus(void)
  * a decoder would stay behind by it for good: there it is left out and the
  * stream goes on at the delay it had.
  *
- * A picture or a sound userspace plays itself is read like a recording and has
- * to stay with the rest of the service, it does not wait. Those take their own
- * pid only, what goes into a file or over the network has the pat or several
- * pids.
+ * A picture or a sound userspace plays itself is read like a recording but has
+ * to stay with the rest of the service: it waits by the rules of the decoder.
+ * Those take their own pid only, what goes into a file or over the network has
+ * the pat or several pids.
  */
 #define LOOK_AHEAD_MS	1000		/* the parity has to have changed by then */
 #define WAIT_TELL_MS	20		/* shorter: only looked ahead, not waited */
 #define SKIP_MIN_MS	100		/* not worth a jump in the stream */
+#define SOUND_GAP_MS	500		/* a player's sound, after a wait */
 
-static bool path_can_wait(struct pbpath *p, const u8 *data, size_t len)
+/* what this path carries is played right away, by the decoder or by userspace */
+static bool path_plays(struct pbpath *p, const u8 *data, size_t len)
 {
 	u16 first = 0;
 	size_t i;
 
 	if (p->decoder)
 		return true;
-	for (i = 0; !p->wait.able && i + TS_LEN <= len; i += TS_LEN) {
+	for (i = 0; !p->wait.file && i + TS_LEN <= len; i += TS_LEN) {
 		u16 pid = ((data[i + 1] & 0x1f) << 8) | data[i + 2];
 
 		if (data[i] != 0x47)
 			continue;
 		if (!pid)
-			p->wait.able = true;
+			p->wait.file = true;
 		/* two scrambled pids with a payload */
 		if (!(data[i + 3] & 0x80) || !(data[i + 3] & 0x10))
 			continue;
 		if (first && pid != first)
-			p->wait.able = true;
+			p->wait.file = true;
 		first = pid;
 	}
-	return p->wait.able;
+	return !p->wait.file;
 }
 
 static void wait_over(struct pbpath *p, const char *why)
@@ -4911,7 +4913,7 @@ static void wait_over(struct pbpath *p, const char *why)
 	int ms = (int)div_u64(now_ns() - w->since, NSEC_PER_MSEC);
 
 	w->on = false;
-	if (p->decoder)
+	if (!w->file)
 		p->line.held_ms = 0;
 	if (ms < WAIT_TELL_MS)
 		return;
@@ -4922,14 +4924,15 @@ static void wait_over(struct pbpath *p, const char *why)
 		    p->decoder ? "decoder" : "reader", ms, why);
 }
 
-/* what was held back too long for the decoder is left out */
+/* what was held back too long to be played is left out */
 static void wait_skip(struct pbpath *p)
 {
 	size_t n = p->wait.len + line_skip(&p->line, now_ns(), nd[p->node].ms);
 
 	p->wait.len = 0;
 	if (debug)
-		say("demux%d: decoder goes on %zu KB further ahead", p->node, n >> 10);
+		say("demux%d: %s goes on %zu KB further ahead", p->node,
+		    p->decoder ? "decoder" : "reader", n >> 10);
 }
 
 /* look through what is held back and what follows it: true where the word in
@@ -4960,7 +4963,7 @@ static bool wait_look(struct pbpath *p, struct engine *e, int ahead_ms, bool *st
 	return false;
 }
 
-/* The word a decoder waited for came: true when nothing goes out yet. */
+/* The word a path that plays waited for came: true when nothing goes out yet. */
 static bool wait_came(struct pbpath *p, u64 due)
 {
 	struct pbwait *w = &p->wait;
@@ -4982,6 +4985,13 @@ static bool wait_came(struct pbpath *p, u64 due)
 			engine_cw(e, parity, cw);
 			node_late(p->node, (int)div_u64(word - due, NSEC_PER_MSEC), parity, cw);
 		}
+		if (!p->decoder && now_ns() - w->since > (u64)SKIP_MIN_MS * NSEC_PER_MSEC) {
+			/* userspace went on playing until it ran dry: only a gap in
+			 * the sound makes it take up the clock again */
+			w->len = 0;
+			line_skip(&p->line, w->ns + (u64)SOUND_GAP_MS * NSEC_PER_MSEC, 0);
+			return true;
+		}
 		return now_ns() - w->ns < (u64)nd[p->node].ms * NSEC_PER_MSEC;
 	}
 	/* it does not open the period, or nothing in hand can tell */
@@ -5002,12 +5012,13 @@ static size_t path_gate(struct pbpath *p, const u8 *data, size_t len, u64 arrive
 	u64 due = arrived_ns + (u64)nd[p->node].ms * NSEC_PER_MSEC;
 	struct pbwait *w = &p->wait;
 	int i, who = -1, ahead = LOOK_AHEAD_MS;
-	bool stray = false;
+	bool stray = false, plays;
 	size_t ok = len, n;
 
 	/* with the delay switched off a late word costs its period */
-	if (!nd[p->node].automatic || !path_can_wait(p, data, len))
+	if (!nd[p->node].automatic)
 		return len;
+	plays = path_plays(p, data, len);
 	for (i = 0; i < MAX_SLOTS; i++) {
 		if (!p->eng[i] || slot_dmx(&slots[i]) != p->node)
 			continue;
@@ -5020,7 +5031,7 @@ static size_t path_gate(struct pbpath *p, const u8 *data, size_t len, u64 arrive
 	if (ok) {
 		if (w->on) {
 			wait_over(p, "it came");
-			if (p->decoder && wait_came(p, due))
+			if (plays && wait_came(p, due))
 				return 0;
 		}
 		return ok;
@@ -5037,9 +5048,9 @@ static size_t path_gate(struct pbpath *p, const u8 *data, size_t len, u64 arrive
 		w->looked = false;
 		p->line.held_ms = MAX_DELAY_MS;
 	}
-	/* a decoder is not held up to tell stray packets: what the delay has in
+	/* what plays is not held up to tell stray packets: what the delay has in
 	 * hand has to do */
-	if (p->decoder)
+	if (plays)
 		ahead = clamp(nd[p->node].ms, AUTO_START_MS, LOOK_AHEAD_MS);
 	if (wait_look(p, p->eng[who], ahead, &stray)) {
 		engine_pass(p->eng[who], 0);
@@ -5054,7 +5065,7 @@ static size_t path_gate(struct pbpath *p, const u8 *data, size_t len, u64 arrive
 	if (now_ns() - arrived_ns < (u64)MAX_DELAY_MS * NSEC_PER_MSEC)
 		return 0;
 	wait_over(p, "it did not come");
-	if (p->decoder && now_ns() - due > (u64)SKIP_MIN_MS * NSEC_PER_MSEC) {
+	if (plays && now_ns() - due > (u64)SKIP_MIN_MS * NSEC_PER_MSEC) {
 		engine_skip(p->eng[who], due);
 		wait_skip(p);
 		return 0;

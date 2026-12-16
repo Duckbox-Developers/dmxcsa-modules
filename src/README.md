@@ -437,9 +437,10 @@ even a late word to be there when they leave.
   are told by the packets ahead. For the decoder the delay is raised before
   anything goes out, so wait and raise are one pause, and when no word came
   what was held back is left out and the stream goes on at the delay it had.
-  Pictures and sound userspace plays itself do not wait, nor does anything
-  with the delay off or on the SH4 receivers whose driver keeps the parity
-  bits to itself.
+  Sound userspace plays itself waits by the same rules and leaves out its
+  first 500 ms after a wait: only a gap makes the player take up the clock
+  again. Nothing waits with the delay off or on the SH4 receivers whose
+  driver keeps the parity bits to itself.
 - The delay only grows: a word no later than it covers counts as on time, and
   it is never lowered while the service plays. A path set up anew for the
   same service keeps it; another service starts at 100 ms again.
