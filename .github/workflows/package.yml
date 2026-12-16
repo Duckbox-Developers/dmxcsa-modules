@@ -39,6 +39,9 @@ jobs:
         run: |
           set -e
           VER="${TAG#v}"
+          # a test version counts as older than the release it leads to, which
+          # the package managers read from a ~, and no tag may hold one
+          PVER=$(printf %s "$VER" | sed 's/-next/~next/')
           mkdir -p out
           # the same modules give the same installer, byte for byte: every
           # time stamp is the release's, the archives are sorted, gzip leaves
@@ -70,6 +73,10 @@ jobs:
             esac
             # a Debian installer for the Dream boxes, its architecture from the module
             case "$BOX" in dm[0-9]*|dreamone|dreamtwo) DEB=true ;; *) DEB=false ;; esac
+            # DreamOS runs 4.9.113 on these two: without a module for it, no .deb
+            case "$BOX" in
+              dreamone|dreamtwo) ls "$M"/*-4.9.113*.ko > /dev/null 2>&1 || DEB=false ;;
+            esac
             case "$(readelf -h "$KO" | sed -n 's/^ *Machine: *//p')" in
               AArch64) DA=arm64 ;;
               ARM) DA=armhf ;;
@@ -87,7 +94,7 @@ jobs:
 
             # control + maintainer scripts, which learn the module names
             C="c-$BOX"; rm -rf "$C"; mkdir -p "$C"
-            sed -e "s/@VER@/$VER/" -e "s/@BOX@/$DESC/" -e "s/@ARCH@/$ARCH/" packaging/control.in > "$C/control"
+            sed -e "s/@VER@/$PVER/" -e "s/@BOX@/$DESC/" -e "s/@ARCH@/$ARCH/" packaging/control.in > "$C/control"
             MODS=$(cd "$M" && ls *.ko | tr '\n' ' ' | sed 's/ $//')
             sed -e "s/@MODULES@/$MODS/" "$PK/postinst" > "$C/postinst"; chmod 755 "$C/postinst"
             sed -e "s/@MODULES@/$MODS/" "$PK/prerm" > "$C/prerm"; chmod 755 "$C/prerm"
@@ -120,7 +127,7 @@ jobs:
             if [ "$DEB" = "true" ] && [ -n "$DA" ]; then
               DB="deb-$BOX"; rm -rf "$DB"; mkdir -p "$DB/DEBIAN"
               cp -a "$D/." "$DB/"
-              sed -e "s/@VER@/$VER/" -e "s/@BOX@/$BOX/" -e "s/@ARCH@/$DA/" packaging/control.in > "$DB/DEBIAN/control"
+              sed -e "s/@VER@/$PVER/" -e "s/@BOX@/$BOX/" -e "s/@ARCH@/$DA/" packaging/control.in > "$DB/DEBIAN/control"
               cp "$C/postinst" "$DB/DEBIAN/postinst"
               cp "$C/prerm" "$DB/DEBIAN/prerm"
               fakeroot dpkg-deb -Z xz --build "$DB" "out/dmxcsa_${VER}_${BOX}.deb"

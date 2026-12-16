@@ -20,7 +20,11 @@
 # A replaced asset starts its download count from zero again, so a module that
 # is the same as the one in the release is never uploaded again; the installer
 # workflow does the same with the installers.
-# --boxes=<file>  only the modules of the boxes listed there, one name per line
+# --boxes=<file>  only the modules of the boxes listed there, one name per line;
+#                 <box>-<kernel version> takes just that one of its modules
+#
+# A test version, <version>-next<n>, becomes a prerelease: the latest release
+# stays what it is, and the installers are built from the branch master-next.
 set -euo pipefail
 
 REPO=${MODULES_REPO:-oe-alliance-kernels/dmxcsa-modules}
@@ -56,7 +60,7 @@ done
 # the box of a module: dmxcsa-<box>-<kernel version>[-<variant>].ko
 listed() {
 	local b=${1#dmxcsa-}
-	[ -z "$boxes" ] || tr -d '\r' < "$boxes" | grep -qx "${b%%-*}"
+	[ -z "$boxes" ] || tr -d '\r' < "$boxes" | grep -qxF -e "${b%%-*}" -e "${b%.ko}"
 }
 
 if [ $dry = 1 ]; then
@@ -69,6 +73,9 @@ fi
 top=$(cd "$(dirname "$0")/.." && pwd)
 ver=$(sed -n 's/.*DMXCSA_VERSION[^"]*"\([^"]*\)".*/\1/p' "$top/src/dmxcsa.h" | head -1)
 tag="$ver"
+ref=master
+pre=()
+case $ver in *-next*) ref=master-next; pre=(--prerelease --latest=false) ;; esac
 if [ $add = 1 ]; then
 	gh release view "$tag" -R "$REPO" >/dev/null 2>&1 || { echo "no release $tag in $REPO to add to" >&2; exit 1; }
 else
@@ -131,7 +138,7 @@ if [ $add = 1 ]; then
 		gh release upload "$tag" -R "$REPO" "$@"
 	fi
 	# the installers carry all modules of a box, so they are built again
-	gh workflow run package.yml -R "$REPO" -f tag="$tag"
+	gh workflow run package.yml -R "$REPO" --ref "$ref" -f tag="$tag"
 	echo "added; the installers are being built again: gh run list -R $REPO -w package.yml"
 	exit 0
 fi
@@ -158,11 +165,11 @@ if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
 	gh release edit "$tag" -R "$REPO" --title "$tag" --notes "${badge:+$badge$'\n\n'}$notes"
 	[ $publish = 0 ] || gh release edit "$tag" -R "$REPO" --draft=false
 	# a release that is not published anew does not start the installers
-	gh workflow run package.yml -R "$REPO" -f tag="$tag"
+	gh workflow run package.yml -R "$REPO" --ref "$ref" -f tag="$tag"
 	echo "replaced; the installers are being built again: gh run list -R $REPO -w package.yml"
 	exit 0
 fi
-flags=(--title "$tag" --notes "$notes")
+flags=(--title "$tag" --notes "$notes" ${pre[@]+"${pre[@]}"})
 [ $publish = 1 ] || flags+=(--draft)
 cd "$work"
 # the tag sits on the "src: <version>" commit and has to be pushed first;
