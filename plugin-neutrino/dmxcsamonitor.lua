@@ -354,7 +354,7 @@ end
 
 local function readLogs()
 	local parts = {}
-	for _, entry in ipairs({ { "latecw", "Late control words" }, { "badcw", "Wrong control words" }, { "drops", "Dropouts" } }) do
+	for _, entry in ipairs({ { "latecw", "Late CWs" }, { "badcw", "Wrong CWs" }, { "drops", "Dropouts" } }) do
 		local text = readFile(MODULE .. "/" .. entry[1])
 		text = text and trim(text) or tr("not available")
 		if text == "" then
@@ -960,12 +960,12 @@ function Monitor:updateCounters(status, color, active)
 	local delta = evaluation.delta
 	local hint = ""
 	if (delta.noKey or 0) > 3 then
-		hint = "   ·   " .. tr("packets without key")
+		hint = "   ·   " .. tr("packets without CW")
 	elseif (delta.writeErrors or 0) > 0 then
 		hint = "   ·   " .. tr("write errors")
 	end
 	local keys = status.keys:gsub(" ", " + ")
-	local parts = { "dmxcsa " .. (status.version ~= "" and status.version or "?"), status.algo ~= "" and status.algo or "–", tr("Keys") .. ": " .. (keys ~= "" and keys or "–"), active and tr("ACTIVE") or tr("READY") }
+	local parts = { "dmxcsa " .. (status.version ~= "" and status.version or "?"), status.algo ~= "" and status.algo or "–", tr("CWs") .. ": " .. (keys ~= "" and keys or "–"), active and tr("ACTIVE") or tr("READY") }
 	if active and status.video ~= "" then
 		parts[#parts + 1] = status.video
 	end
@@ -1122,7 +1122,7 @@ local function settingsEntries()
 	end
 	local entries = {
 		{ parameter = "enabled", choices = { { "1", tr("Yes") }, { "0", tr("No") } }, title = tr("Enable dmxcsa"), description = tr("Switches the software descrambling of CSA-ALT channels on or off. Takes effect with the next channel switch.") },
-		{ parameter = "delay", choices = delays, title = tr("CW delay compensation"), description = tr("Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to six seconds. A fixed value is the starting value instead and is raised in the same way when needed. Takes effect with the next channel switch.") },
+		{ parameter = "delay", choices = delays, title = tr("CW delay compensation"), description = tr("Compensates for CWs that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a CW came too late, up to six seconds. A fixed value is the starting value instead and is raised in the same way when needed. Takes effect with the next channel switch.") },
 		{ parameter = "prebuffer", choices = buffers, title = tr("Decoder start delay"), description = tr("Select the delay to buffer descrambled data before starting playback. This can reduce AC3 audio dropouts by ensuring enough data is available when the decoder starts. Higher values are more stable but increase channel switch time.") },
 	}
 	for _, entry in ipairs(entries) do
