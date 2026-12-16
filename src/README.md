@@ -457,6 +457,11 @@ even a late word to be there when they leave.
   pace's schedule does move on by the raise, past the gap, so the lead it
   keeps stays what it was set to at the start; left as it was, every block
   came that much later than its due, and each raise ate the lead for good.
+  On Amlogic the driver's clock runs on through the pause and does not follow
+  the stream back, so the sound counted as late for good and was thrown away
+  after a raise of about a second or more. There the clock is set back by the
+  raise, by the driver's own call, at the moment the raise is decided. The
+  driver ignores steps of 250 ms and less; those are made in two.
 
 ## Status and switches
 

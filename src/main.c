@@ -2013,6 +2013,7 @@ struct pbpath {
 	bool decoder;			/* the shadow's feed, not a reader */
 	bool delayed;
 	int shift_pending;		/* raised, not yet in the pace's schedule */
+	int clock_owed_ms;		/* raised, the clock not yet set back by it */
 	struct tapwatch watch;		/* the tap, see tap_watch() */
 	struct pace pace;		/* the decoder's stream, see pace_out() */
 	bool pace_due;			/* its tap turned out to come in blocks */
@@ -2170,6 +2171,7 @@ static void node_late(int node, int late, int parity, const u8 *cw)
 	 * later than its due and the raise eats the lead for good. */
 	if (live_of(node)) {
 		live_of(node)->shift_pending += want - was;
+		live_of(node)->clock_owed_ms += want - was;
 		/* the late word broke the picture and the sound anyway: the
 		 * decoder's prebuffer, which the gap used up, is laid in again
 		 * in the same go */
@@ -2832,6 +2834,57 @@ static void restore(struct decf *d)
 		p.flags &= ~DMX_IMMEDIATE_START;
 	dmx_call(d->f, DMX_SET_PES_FILTER, &p);
 	st_back++;
+}
+
+/*
+ * A raise stops the stream to the decoder for as long as it buys, and the
+ * clock of most decoders follows the stream again after it. The Amlogic driver
+ * leaves the clock of a demux fed from a dvr running by itself: after the
+ * pause the sound counted as late for good and was thrown away, from a raise
+ * of about a second on. So the clock is set back there by what was raised, by
+ * the driver's own call for it, as soon as that is known: what the decoder has
+ * in hand waits, and goes on with the stream. Under the lock.
+ */
+#ifdef CONFIG_AMLOGIC_DRIVER
+#define RAISE_SETS_CLOCK	1
+#else
+#define RAISE_SETS_CLOCK	0
+#endif
+
+/* the driver takes a step of more than 250 ms only: a smaller one goes past
+ * its mark by this much and back */
+#define CLOCK_STEP_MS		250
+#define CLOCK_PAST_MS		1000
+
+struct aml_clock {
+	__u64 pcr;			/* 90 kHz, its lower 32 bits */
+	__u64 base;
+};
+#define AML_SET_CLOCK		_IOW('o', 55, struct aml_clock)
+
+static void clock_back(struct dpath *dp, struct pbpath *live)
+{
+	struct dmx_stc stc = { 0 };
+	struct aml_clock c = { .base = 1 };
+	int ms = live->clock_owed_ms;
+	u32 to;
+	long r;
+
+	live->clock_owed_ms = 0;
+	if (!dp->stc)
+		return;
+	r = dmx_call(dp->stc, DMX_GET_STC, &stc);
+	to = (u32)(div_u64(stc.stc, stc.base ? stc.base : 1) - (u64)ms * 90);
+	if (!r && ms <= CLOCK_STEP_MS) {
+		c.pcr = (u32)(to - CLOCK_PAST_MS * 90);
+		r = dmx_call(dp->stc, AML_SET_CLOCK, &c);
+	}
+	if (!r) {
+		c.pcr = to;
+		r = dmx_call(dp->stc, AML_SET_CLOCK, &c);
+	}
+	if (r || debug)
+		say("demux%d: clock set back by %d ms (%ld)", live->node, ms, r);
 }
 
 /* a pcr or pes time stamp: 33 bits of 90 kHz */
@@ -5346,6 +5399,8 @@ static int worker_fn(void *arg)
 		if (n > 0 && gathered < GATHER_MAX)
 			goto unlock;
 		gathered = 0;
+		if (RAISE_SETS_CLOCK && live && live->clock_owed_ms)
+			clock_back(dp, live);
 		/* the reader's drops are its own to tell */
 		skipped = live && live->delayed ? live->line.skips : 0;
 		start = now_ns();
