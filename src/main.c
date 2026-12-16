@@ -6978,25 +6978,44 @@ static struct fccdev *fcc_of(struct file *f, bool create)
 	return NULL;
 }
 
-/* the node on the device's tuner that has the picture pid as one of ours */
+/*
+ * The node on the device's tuner that has the picture pid as one of ours.
+ * Loaded while a player runs, we have not seen the tuner of a node in use
+ * since before, and userspace sets it again only when it takes the node anew.
+ * With no node known on the device's tuner, the one such node that has the
+ * pid is on it.
+ */
 static int fcc_node(const struct fccdev *c)
 {
+	int n, unknown = -1, n_unknown = 0;
+	bool alt, tuner_known = false;
 	unsigned long flags;
-	bool alt;
-	int n;
 
 	if (c->fe < 0 || c->vpid <= 0 || c->vpid >= 0x1fff)
 		return -1;
 	for (n = 0; n < n_nodes; n++) {
-		if (is_shadow(n) || foreign_src[n] != c->fe)
+		int src = READ_ONCE(foreign_src[n]);
+
+		if (is_shadow(n) || (src >= 0 && src != c->fe))
 			continue;
+		if (src >= 0)
+			tuner_known = true;
 		spin_lock_irqsave(&slotlock, flags);
 		alt = pid_ours(n, c->vpid, DMX_PES_VIDEO0);
 		spin_unlock_irqrestore(&slotlock, flags);
-		if (alt)
+		if (!alt)
+			continue;
+		if (src >= 0)
 			return n;
+		unknown = n;
+		n_unknown++;
 	}
-	return -1;
+	if (tuner_known || n_unknown != 1)
+		return -1;
+	/* the tap goes by it as well */
+	WRITE_ONCE(foreign_src[unknown], c->fe);
+	say("demux%d: tuner %d, as the fast channel change has it", unknown, c->fe);
+	return unknown;
 }
 
 /* the first picture decoder's file as userspace keeps it open */

@@ -153,6 +153,9 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   a file of the module's own, opened for reading next to userspace's: through
   userspace's file the decoder stayed open all that time, and a channel
   change in between left userspace unable to open it for the next service.
+  The node is found by its tuner, seen when userspace sets it. Loaded while a
+  player runs, the module has missed that for a node already in use, and learns
+  it from the device instead.
 - **Some drivers refuse O_NONBLOCK when the dvr is opened** (EINVAL);
   userspace opens it without. There it is set after the open, as fcntl()
   does, so the worker still never waits inside the decoder.
