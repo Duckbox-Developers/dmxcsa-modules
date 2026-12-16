@@ -1113,7 +1113,7 @@ local function settingsEntries()
 	for value = 250, 2000, 250 do
 		delays[#delays + 1] = { tostring(value), value .. " ms" }
 	end
-	for value = 2500, 5000, 500 do
+	for value = 2500, 6000, 500 do
 		delays[#delays + 1] = { tostring(value), value .. " ms" }
 	end
 	local buffers = { { "0", tr("Disabled") } }
@@ -1122,7 +1122,7 @@ local function settingsEntries()
 	end
 	local entries = {
 		{ parameter = "enabled", choices = { { "1", tr("Yes") }, { "0", tr("No") } }, title = tr("Enable dmxcsa"), description = tr("Switches the software descrambling of CSA-ALT channels on or off. Takes effect with the next channel switch.") },
-		{ parameter = "delay", choices = delays, title = tr("CW delay compensation"), description = tr("Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to five seconds. A fixed value delays every channel switch by that much instead. Takes effect with the next channel switch.") },
+		{ parameter = "delay", choices = delays, title = tr("CW delay compensation"), description = tr("Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to six seconds. A fixed value is the starting value instead and is raised in the same way when needed. Takes effect with the next channel switch.") },
 		{ parameter = "prebuffer", choices = buffers, title = tr("Decoder start delay"), description = tr("Select the delay to buffer descrambled data before starting playback. This can reduce AC3 audio dropouts by ensuring enough data is available when the decoder starts. Higher values are more stable but increase channel switch time.") },
 	}
 	for _, entry in ipairs(entries) do

@@ -159,8 +159,8 @@ msgstr "Schaltet die Software-Entschlüsselung von CSA-ALT-Sendern ein oder aus.
 msgid "CW delay compensation"
 msgstr "CW-Verzögerungsausgleich"
 
-msgid "Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to five seconds. A fixed value delays every channel switch by that much instead. Takes effect with the next channel switch."
-msgstr "Gleicht zu spät eintreffende Entschlüsselungs-Schlüssel (CW) aus, indem die Wiedergabe verzögert wird. 'Automatisch' beginnt mit einer Zehntelsekunde und erhöht die Verzögerung, wenn ein Schlüssel zu spät kam, bis maximal fünf Sekunden. Ein fester Wert verzögert stattdessen jede Umschaltung um genau diese Zeit. Wirkt ab dem nächsten Umschalten."
+msgid "Compensates for descrambling keys (CW) that arrive too late by delaying playback. 'Automatic' starts at a tenth of a second and raises the delay when a key came too late, up to six seconds. A fixed value is the starting value instead and is raised in the same way when needed. Takes effect with the next channel switch."
+msgstr "Gleicht zu spät eintreffende Entschlüsselungs-Schlüssel (CW) aus, indem die Wiedergabe verzögert wird. 'Automatisch' beginnt mit einer Zehntelsekunde und erhöht die Verzögerung, wenn ein Schlüssel zu spät kam, bis maximal sechs Sekunden. Ein fester Wert ist stattdessen der Startwert und wird bei Bedarf genauso erhöht. Wirkt ab dem nächsten Umschalten."
 
 msgid "Decoder start delay"
 msgstr "Decoderstartverzögerung"
