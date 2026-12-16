@@ -224,6 +224,7 @@ static void engine_clear(struct engine *e)
 	e->cur_parity = -1;
 	e->turning = -1;
 	e->turn_count = 0;
+	e->periods = 0;
 	/* another service brings other pids, and a stale one could condemn a word */
 	e->pes_pid_count = 0;
 	e->late_ms = 0;
@@ -886,7 +887,12 @@ size_t engine_gate(struct engine *e, const u8 *data, size_t len, u64 due_ns)
 		return len;
 	left = &e->ps[e->cur_parity];
 	st = &e->ps[e->cur_parity ^ 1];
-	if (!left->opened || (s64)(due_ns - left->period_start_ns) < (s64)PERIOD_MIN_MS * NSEC_PER_MSEC)
+	if (!left->opened)
+		return len;
+	/* the first period began before this path did, nobody knows when: it is
+	 * not told by its length, the packets ahead tell stragglers there */
+	if (e->periods > 1 &&
+	    (s64)(due_ns - left->period_start_ns) < (s64)PERIOD_MIN_MS * NSEC_PER_MSEC)
 		return len;
 	/* a path that starts takes both words over: one set a good while before
 	 * the word in force was for the period before that */
