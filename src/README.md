@@ -298,9 +298,11 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   shape (`src/nexus_find.c`), against the same Nexus of the vuuno4k that
   names them, and the parser band is again the demux node's number. On an
   E4HD Ultra the tap came in blocks of 188 KB up to 331 ms apart before, now
-  evenly with at most 11 KB waiting. Where the functions are not found, the
-  driver hands the tap over in blocks as before, and the pace spreads them
-  out.
+  evenly with at most 11 KB waiting. The Xtrend et5x00, et6x00 and et9x00
+  carry an older Nexus within their driver module, whose recpump is looked for
+  the same way (`recpump-<box>` in `src/Makefile`). Where the functions are not
+  found, the driver hands the tap over in blocks as before, and the pace
+  spreads them out.
 - **The tap's buffer stays at 2048 KB.** Some drivers throw away a block the
   tap has no room for (a Gigablue went silent below about 200 KB).
   `tap-kb-<box>` in `src/Makefile` is left for a box that needs another size.
@@ -332,6 +334,7 @@ belong in the build matrix, not in the sources:
 | `-DDMXCSA_SHADOW_LAST` | for boxes whose driver leads only the last demux node to its decoder: the shadow is that node (see the `shadow` switch). |
 | `-DDMXCSA_RELINK=1` | for drivers that leave a freed pid channel on old keys (see the `relink` switch). |
 | `-DDMXCSA_TAP_RECORDING` | for boxes whose driver feeds only a tap set up like a recording's (see the `tap_recording` switch); `tap-rec-<box>` in `src/Makefile`. |
+| `-DDMXCSA_RECPUMP` | for boxes with the older Nexus within their driver module, whose recpump is then looked for; `recpump-<box>` in `src/Makefile`. |
 | `-DDMXCSA_FEED_BIG`, `-DDMXCSA_FEED_WAIT_MS=<ms>` | set by `src/Makefile` for the families whose decoders take large writes, HiSilicon and Amlogic; what has come due goes to the decoder once 32 KB are there (4 KB while the sound is MPEG), 64 KB in these families, or after 100 ms at the latest; HiSilicon waits 20 ms, as its sound otherwise comes about 100 ms ahead of its time on some services. |
 | `-DDMXCSA_SOFTDEP='"demux …"'` | the dvb driver module(s) to load before this one, as the `MODULE_SOFTDEP` pre-dependency. Default `"demux"`; where the driver is a separate module, name it too so the load order holds. |
 

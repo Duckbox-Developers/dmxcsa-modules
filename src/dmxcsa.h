@@ -476,6 +476,8 @@ enum nx_fn {
 struct module *nx_find(unsigned long *fn, bool tell);
 int nx_init(void);
 void nx_exit(void);
+struct dvb_device;
+void nx_demux(struct dvb_device *d);
 bool nx_usable(void);
 bool nx_sound_short(void);
 int nx_band(int node, int src, int dvr_base);
@@ -487,6 +489,7 @@ void nx_clock(struct module *drv);
 #else
 static inline int nx_init(void) { return 0; }
 static inline void nx_exit(void) { }
+static inline void nx_demux(struct dvb_device *d) { }
 static inline bool nx_usable(void) { return false; }
 static inline bool nx_sound_short(void) { return false; }
 static inline int nx_band(int node, int src, int dvr_base) { return -1; }

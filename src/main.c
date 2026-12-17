@@ -6979,6 +6979,7 @@ static int hook_dmx(void)
 		dmx_orig = fops_ioctl(ref->fops);
 		dmx_release_orig = ref->fops->release;
 		dmx_read_orig = ref->fops->read;
+		nx_demux(ref);
 	}
 	for (a = 0; a < n; a++) {
 		struct dvb_adapter *adap = adaps[a];
