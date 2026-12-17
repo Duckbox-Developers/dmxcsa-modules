@@ -139,13 +139,14 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   Not while the pace runs: the tap's blocks come due whole, and the rest of
   one kept back came out as a late block of its own.
 - **Where the sound decoder has next to nothing in hand, the batch is opened
-  ahead of its time.** The gfutures drivers on ARM (hd51, e4hd and their kin)
-  decode AC3 passed through with two frames or less in hand and skip one each
-  time they are used up, which writes of 32 KB did. Writes of 4 KB kept it fed,
-  at twice the cpu for batches three quarters empty. So the stream is opened in
-  full batches while it waits out the delay, as long as the word in force opens
-  it, and goes out in pieces of 16 packets as they come due. With the delay
-  off, 4 KB go out.
+  ahead of its time.** The gfutures drivers for Broadcom ARM chips (hd51, e4hd
+  and their kin) decode AC3 passed through with two frames or less in hand and
+  skip one each time they are used up, which writes of 32 KB did. Writes of
+  4 KB kept it fed, at twice the cpu for batches three quarters empty. So the
+  stream is opened in full batches while it waits out the delay, as long as the
+  word in force opens it, and goes out in pieces of 16 packets as they come due.
+  With the delay off, 4 KB go out. The `feed_steady` switch turns it off there
+  and on elsewhere.
 - **On big and little cores the workers keep to the big ones.** Left to
   itself, the scheduler put them on the little cores, where a batch took twice
   as long. The little cores are known by their part numbers.
@@ -528,6 +529,7 @@ Parameters, under `/sys/module/dmxcsa/parameters/`:
 | `pace` | 1 paces the decoder's stream by its pcr behind a tap that hands over in blocks, 0 never; from the next channel change. Defaults to 1, 0 where a decoder does not take it (`pace-<box>` in `src/Makefile`: et5x00, et6x00, et9x00, dm500hd, dm500hdv2, dm7020hd, dm7020hdv2, dm800se, dm800sev2) (writable) |
 | `fcc_ahead` | 1 reads the csa-alt services a fast channel change device keeps ready along, for the picture to come at once, 0 begins with the channel change, for testing. Defaults to 1 (writable) |
 | `recpump` | 1 reads the tap from a recpump of our own where the driver has the Nexus api, exported or found by its shape, 0 leaves it to the driver as on a box that has not, for testing; from the next channel change. Defaults to 1 (writable) |
+| `feed_steady` | 1 descrambles the decoder's stream ahead of its time, in full batches while it waits out the delay, and hands it over in many small pieces; 0 gathers what has come due, as on most receivers; -1 (default) is 1 where the decoder needs it, the ARM drivers whose Nexus is found by its shape, else 0. Not used while the pace runs; with the delay off, 4 KB go out at a time, at more cpu. Read when a service starts (writable) |
 | `tap_kb` | the tap's buffer in KB, 64-8192; from the next channel change. Defaults to 2048 (`tap-kb-<box>` in `src/Makefile` for another per box). A Vu+ driver hands over no more than the tap has room for, other drivers throw away a block that does not fit (writable) |
 | `tap_recording` | 1 sets the tap up the way a recording sets its own up, for drivers that feed only such a tap; a running tap is set up anew at once. Defaults to 0, 1 on u57 boxes (`tap-rec-<box>` in `src/Makefile`) (writable) |
 | `relink` | 1 links csa-alt pids to their slot and takes them back after every filter start, for drivers that leave a freed pid channel on old keys. Defaults to 1 on Dreamboxes other than DreamOne and DreamTwo, 0 elsewhere (`relink-<box>` in `src/Makefile`) (writable) |

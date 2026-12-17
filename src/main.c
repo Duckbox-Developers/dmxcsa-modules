@@ -438,6 +438,20 @@ static int prebuffer;
 module_param(prebuffer, int, 0644);
 MODULE_PARM_DESC(prebuffer, "ms: 0 off, 1-2000");
 
+/* The decoder's stream is descrambled ahead of its time and goes out in many
+ * small pieces, see live_early(). -1: where the decoder needs it. Read when a
+ * service starts. */
+static int feed_steady = -1;
+module_param(feed_steady, int, 0644);
+MODULE_PARM_DESC(feed_steady, "-1 auto, 0/1");
+
+static bool steady_wanted(void)
+{
+	int want = READ_ONCE(feed_steady);
+
+	return want < 0 ? nx_sound_short() : want > 0;
+}
+
 /* The tap's buffer. Most drivers hand the tap over whatever their own buffer
  * holds and need room for it; the Vu+ driver fills its buffer up to 376 KB and
  * hands over no more than the tap has room for, so a smaller one gives it
@@ -2050,7 +2064,7 @@ struct pbpath {
 	bool prebuffer_again;		/* raised, the prebuffer not yet laid in again */
 	struct line line;
 	struct line out;		/* opened ahead of its time, see live_early() */
-	bool smooth;			/* what goes out goes through it */
+	bool steady;			/* what goes out goes through it */
 	u64 took_ns, took_end_ns;	/* when what live_take() gave had arrived */
 	struct engine *eng[MAX_SLOTS];
 	struct stm_mark mark;		/* sh4 only, see stm_pti_mark() */
@@ -2105,7 +2119,7 @@ static struct pbpath *path_new(int node, bool decoder)
 		pr_warn("dmxcsa: no memory for a delay line, running without\n");
 	else
 		p->delayed = true;
-	p->smooth = decoder && p->delayed && nx_sound_short() && !line_init(&p->out, AUTO_START_MS);
+	p->steady = decoder && p->delayed && steady_wanted() && !line_init(&p->out, AUTO_START_MS);
 	return p;
 }
 
@@ -2120,7 +2134,7 @@ static void path_free(struct pbpath *p)
 	vfree(p->pace.buf);
 	if (p->delayed)
 		line_free(&p->line);
-	if (p->smooth)
+	if (p->steady)
 		line_free(&p->out);
 	vfree(p->wait.buf);
 	nd[p->node].paths--;
@@ -4824,9 +4838,9 @@ static bool mosaic_starting(void)
 #endif
 /* what goes out in one round of the worker at most, in ms of its time */
 #define OUT_BUDGET_MS	20
+#define FEED_MIN_SMALL	(4 * 1024)
 #ifndef DMXCSA_FEED_BIG
 #define FEED_MIN	(32 * 1024)
-#define FEED_MIN_SMALL	(4 * 1024)
 #define BYPASS_MPEG	1	/* enigma2's AUDIO_SET_BYPASS_MODE for MPEG audio */
 
 /* the sound decoder of the path's own decoder plays MPEG audio */
@@ -4845,12 +4859,15 @@ static bool audio_mpeg(void)
 }
 #endif
 
-static size_t feed_min(void)
+/* steady: in small pieces whatever the sound, see the feed_steady switch */
+static size_t feed_min(bool steady)
 {
+	if (steady)
+		return FEED_MIN_SMALL;
 #ifdef DMXCSA_FEED_BIG
 	return BUFSZ;
 #else
-	return nx_sound_short() || audio_mpeg() ? FEED_MIN_SMALL : FEED_MIN;
+	return audio_mpeg() ? FEED_MIN_SMALL : FEED_MIN;
 #endif
 }
 
@@ -5157,7 +5174,7 @@ static int live_early(const struct pbpath *live)
 	int i, ms = min(nd[live->node].ms, AUTO_START_MS);
 	bool open = false;
 
-	if (!live->smooth || live->pace.buf || live->prebuffer_ms || live->wait.on ||
+	if (!live->steady || live->pace.buf || live->prebuffer_ms || live->wait.on ||
 	    ms <= EARLY_LAST_MS)
 		return 0;
 	for (i = 0; i < MAX_SLOTS; i++) {
@@ -5218,7 +5235,7 @@ static size_t live_take(struct pbpath *live, u8 *buf)
 			memcpy(buf, w->buf + w->off, m);
 			live->took_ns = w->ns;
 			live->took_end_ns = part_ns(w->ns, w->end_ns, m, w->len);
-			if (live->smooth)
+			if (live->steady)
 				w->ns = live->took_end_ns;
 			w->off += m;
 			WRITE_ONCE(w->len, w->len - m);
@@ -5241,7 +5258,7 @@ static size_t live_take(struct pbpath *live, u8 *buf)
 	if (early ? !line_ready(&live->line, now_ns(), ms - early, EARLY_BATCH,
 				early - EARLY_LAST_MS) :
 		    !line_ready(&live->line, now_ns(), ms,
-				live->pace.buf ? 1 : feed_min(),
+				live->pace.buf ? 1 : feed_min(live->steady),
 				live->pace.buf ? 0 : DMXCSA_FEED_WAIT_MS))
 		return 0;
 	m = line_take(&live->line, buf, early ? EARLY_BATCH : BUFSZ, now_ns(), ms - early);
@@ -5250,7 +5267,7 @@ static size_t live_take(struct pbpath *live, u8 *buf)
 	ok = m ? path_gate(live, buf, m, live->line.out_ns, false) : 0;
 	if (ok == m || !path_keep(live, buf, ok, m))
 		return m;
-	if (live->smooth) {
+	if (live->steady) {
 		live->took_end_ns = part_ns(live->took_ns, live->took_end_ns, ok, m);
 		w->ns = live->took_end_ns;
 	}
@@ -5555,7 +5572,7 @@ static int worker_fn(void *arg)
 				busy = true;
 				break;
 			}
-			if (live->smooth && live->pace.buf)
+			if (live->steady && live->pace.buf)
 				out_due(dp, live);
 			u64 t = now_ns();
 
@@ -5589,7 +5606,7 @@ static int worker_fn(void *arg)
 					    live->node, live->prebuffer_set);
 			}
 			path_run(live, (u8 *)dp->obuf, m);
-			if (live->smooth && !live->pace.buf) {
+			if (live->steady && !live->pace.buf) {
 				out_push(live, (u8 *)dp->obuf, m);
 				out_due(dp, live);
 			} else if (!live->pace.buf) {
@@ -5607,7 +5624,7 @@ static int worker_fn(void *arg)
 					pace_out(dp, live);
 			}
 		}
-		if (live && live->smooth && dp->dvr && !hold)
+		if (live && live->steady && dp->dvr && !hold)
 			out_due(dp, live);
 		/* taken past a head that had fallen behind for good */
 		if (live && live->delayed && live->line.skips > skipped)
@@ -8711,6 +8728,9 @@ static void show_service(struct seq_file *m, int npaths, const char *video)
 			   live->line.dropped,
 			   FEED_STOPS_WITH_OWNER && READ_ONCE(dp->feed_held) ?
 			   ", held back while the owner stopped its filters" : "");
+		if (live->steady && !live->pace.buf && nd[dp->node].ms > EARLY_LAST_MS)
+			seq_printf(m, CONT "descrambled ahead, %zu KB ready\n",
+				   line_used(&live->out) >> 10);
 	}
 
 	label(m, "tap");
@@ -8918,10 +8938,11 @@ static int show(struct seq_file *m, void *v)
 		seq_puts(m, "off");
 	seq_printf(m, ", rebind %d, relink %d, pace %d, tap %d KB, feed ", rebind,
 		   relink, pace_on, clamp(READ_ONCE(tap_kb), 64, 8192));
-	if (nx_sound_short())
-		seq_puts(m, "even, opened ahead");
+	if (steady_wanted() && (READ_ONCE(delay) < 0 || READ_ONCE(delay) > EARLY_LAST_MS))
+		seq_puts(m, "steady, descrambled ahead");
 	else
-		seq_printf(m, "%zu KB/%d ms", feed_min() >> 10, DMXCSA_FEED_WAIT_MS);
+		seq_printf(m, "%zu KB/%d ms", feed_min(steady_wanted()) >> 10,
+			   DMXCSA_FEED_WAIT_MS);
 	if (READ_ONCE(prebuffer))
 		seq_printf(m, ", prebuffer %d ms", clamp(READ_ONCE(prebuffer), 0, PREBUFFER_MAX_MS));
 	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
