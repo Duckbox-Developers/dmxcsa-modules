@@ -138,6 +138,14 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   while the sound is MPEG, whose Broadcom decoders run dry on large writes.
   Not while the pace runs: the tap's blocks come due whole, and the rest of
   one kept back came out as a late block of its own.
+- **Where the sound decoder has next to nothing in hand, the batch is opened
+  ahead of its time.** The gfutures drivers on ARM (hd51, e4hd and their kin)
+  decode AC3 passed through with two frames or less in hand and skip one each
+  time they are used up, which writes of 32 KB did. Writes of 4 KB kept it fed,
+  at twice the cpu for batches three quarters empty. So the stream is opened in
+  full batches while it waits out the delay, as long as the word in force opens
+  it, and goes out in pieces of 16 packets as they come due. With the delay
+  off, 4 KB go out.
 - **On big and little cores the workers keep to the big ones.** Left to
   itself, the scheduler put them on the little cores, where a batch took twice
   as long. The little cores are known by their part numbers.

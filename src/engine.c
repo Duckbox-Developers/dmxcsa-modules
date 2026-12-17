@@ -953,6 +953,11 @@ size_t engine_gate(struct engine *e, const u8 *data, size_t len, u64 due_ns)
 	return len;
 }
 
+bool engine_open(const struct engine *e)
+{
+	return e->cur_parity >= 0 && e->ps[e->cur_parity].opened;
+}
+
 bool engine_look(struct engine *e, struct look *k, const u8 *pkt)
 {
 	const struct slot *s = &slots[e->slot];

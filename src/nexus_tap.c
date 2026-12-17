@@ -627,3 +627,9 @@ bool nx_usable(void)
 {
 	return driver != NX_NONE && READ_ONCE(recpump);
 }
+
+/* the sound decoder has next to nothing in hand, see feed_min() */
+bool nx_sound_short(void)
+{
+	return IS_ENABLED(CONFIG_ARM) && driver == NX_HIDDEN;
+}

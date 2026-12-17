@@ -364,6 +364,7 @@ struct line {
 	u64 bytes_in, chunks, dropped;
 	unsigned int skips;		/* log rate limit */
 	u64 out_ns;			/* when what was taken last had arrived */
+	u64 out_end_ns;			/* and its last chunk */
 	int held_ms;			/* how far it may fall behind on top, held */
 };
 
@@ -427,6 +428,8 @@ bool engine_look(struct engine *e, struct look *k, const u8 *pkt);
 /* Wait no longer: for this period, or, the parity having changed in stray
  * packets only, for those due up to until_ns. */
 void engine_pass(struct engine *e, u64 until_ns);
+/* The word in force opened the period coming out. */
+bool engine_open(const struct engine *e);
 /* When the word waited for came, 0 when none did, and its parity. */
 u64 engine_waited(const struct engine *e, int *parity);
 /* The period waited for began at due_ns and goes on further ahead: what lies
@@ -474,6 +477,7 @@ struct module *nx_find(unsigned long *fn, bool tell);
 int nx_init(void);
 void nx_exit(void);
 bool nx_usable(void);
+bool nx_sound_short(void);
 int nx_band(int node, int src, int dvr_base);
 struct nxtap *nx_open(int band);
 void nx_close(struct nxtap *t);
@@ -484,6 +488,7 @@ void nx_clock(struct module *drv);
 static inline int nx_init(void) { return 0; }
 static inline void nx_exit(void) { }
 static inline bool nx_usable(void) { return false; }
+static inline bool nx_sound_short(void) { return false; }
 static inline int nx_band(int node, int src, int dvr_base) { return -1; }
 static inline struct nxtap *nx_open(int band) { return NULL; }
 static inline void nx_close(struct nxtap *t) { }

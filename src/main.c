@@ -2027,7 +2027,7 @@ struct pbwait {
 	bool file;			/* for a file or the network, see path_plays() */
 	u8 *buf;			/* taken off the line, not to go out yet */
 	size_t off, len;		/* what is left of it */
-	u64 ns;				/* when it had arrived */
+	u64 ns, end_ns;			/* when it had arrived, its end */
 	int slot;			/* whose word it waits for, when on */
 	bool on;
 	u64 since;
@@ -2049,6 +2049,9 @@ struct pbpath {
 	int prebuffer_set;		/* as asked for at the start, laid in again by a raise */
 	bool prebuffer_again;		/* raised, the prebuffer not yet laid in again */
 	struct line line;
+	struct line out;		/* opened ahead of its time, see live_early() */
+	bool smooth;			/* what goes out goes through it */
+	u64 took_ns, took_end_ns;	/* when what live_take() gave had arrived */
 	struct engine *eng[MAX_SLOTS];
 	struct stm_mark mark;		/* sh4 only, see stm_pti_mark() */
 	struct pbwait wait;		/* for a word that is late, see path_gate() */
@@ -2102,6 +2105,7 @@ static struct pbpath *path_new(int node, bool decoder)
 		pr_warn("dmxcsa: no memory for a delay line, running without\n");
 	else
 		p->delayed = true;
+	p->smooth = decoder && p->delayed && nx_sound_short() && !line_init(&p->out, AUTO_START_MS);
 	return p;
 }
 
@@ -2116,6 +2120,8 @@ static void path_free(struct pbpath *p)
 	vfree(p->pace.buf);
 	if (p->delayed)
 		line_free(&p->line);
+	if (p->smooth)
+		line_free(&p->out);
 	vfree(p->wait.buf);
 	nd[p->node].paths--;
 	kfree(p);
@@ -4803,7 +4809,11 @@ static bool mosaic_starting(void)
  *
  * HiSilicon and Amlogic decoders take large pieces. Elsewhere - Broadcom - the
  * sizes are enigma2's SoftCSA ones: 32 KB, and 4 KB while the sound is MPEG,
- * whose decoders there have tiny buffers and run dry on large, rare writes.
+ * whose decoders there have tiny buffers and run dry on large, rare writes. So
+ * does the one that passes AC3 through on the ARM drivers that hide their names:
+ * it keeps two frames or less in hand and skips one each time they are used up.
+ * There full batches are opened ahead of their time, see live_early(), and 4 KB
+ * go out where that cannot be.
  *
  * Not while the pace runs: it spreads its writes out in small pieces anyway,
  * and the rest of a block kept back for the least would come out as a late
@@ -4816,7 +4826,7 @@ static bool mosaic_starting(void)
 #define OUT_BUDGET_MS	20
 #ifndef DMXCSA_FEED_BIG
 #define FEED_MIN	(32 * 1024)
-#define FEED_MIN_MPEG	(4 * 1024)
+#define FEED_MIN_SMALL	(4 * 1024)
 #define BYPASS_MPEG	1	/* enigma2's AUDIO_SET_BYPASS_MODE for MPEG audio */
 
 /* the sound decoder of the path's own decoder plays MPEG audio */
@@ -4840,7 +4850,7 @@ static size_t feed_min(void)
 #ifdef DMXCSA_FEED_BIG
 	return BUFSZ;
 #else
-	return audio_mpeg() ? FEED_MIN_MPEG : FEED_MIN;
+	return nx_sound_short() || audio_mpeg() ? FEED_MIN_SMALL : FEED_MIN;
 #endif
 }
 
@@ -5125,22 +5135,91 @@ static bool path_keep(struct pbpath *p, const u8 *data, size_t ok, size_t len)
 	memcpy(w->buf, data + ok, len - ok);
 	w->off = 0;
 	w->ns = p->line.out_ns;
+	w->end_ns = p->line.out_end_ns;
 	WRITE_ONCE(w->len, len - ok);
 	return true;
+}
+
+/*
+ * Small pieces at an even pace and full batches for the descrambler at once:
+ * what waits out the delay is opened while it waits, a batch at a time, and goes
+ * out piece by piece as it comes due. Only as long as the word in force opens
+ * the stream. A word that is not there yet has until then to come, and only then
+ * is it late.
+ */
+#define EARLY_BATCH	(128 * TS_LEN)
+#define EARLY_LAST_MS	20		/* opened this long before it is due, full or not */
+#define OUT_PIECE	(16 * TS_LEN)
+
+/* how far ahead of its time, 0 = not */
+static int live_early(const struct pbpath *live)
+{
+	int i, ms = min(nd[live->node].ms, AUTO_START_MS);
+	bool open = false;
+
+	if (!live->smooth || live->pace.buf || live->prebuffer_ms || live->wait.on ||
+	    ms <= EARLY_LAST_MS)
+		return 0;
+	for (i = 0; i < MAX_SLOTS; i++) {
+		if (!live->eng[i] || !slots[i].used || slot_dmx(&slots[i]) != live->node ||
+		    slots[i].algo != ALGO_CSA_ALT)
+			continue;
+		if (!engine_open(live->eng[i]))
+			return 0;
+		open = true;
+	}
+	return open ? ms : 0;
+}
+
+/* when the part up to n of len bytes had arrived */
+static u64 part_ns(u64 from, u64 to, size_t n, size_t len)
+{
+	return to > from && len ? from + div_u64((to - from) * n, len) : from;
+}
+
+static void out_push(struct pbpath *live, const u8 *b, size_t len)
+{
+	size_t n, m;
+
+	for (n = 0; n < len; n += m) {
+		m = min_t(size_t, len - n, OUT_PIECE);
+		if (!line_push(&live->out, b + n, m,
+			       part_ns(live->took_ns, live->took_end_ns, n, len),
+			       nd[live->node].ms))
+			drop_note(live->node, DROP_LINE_FULL, 1, m,
+				  line_used(&live->out) >> 10, live->out.size >> 10);
+	}
+}
+
+/* to the decoder with what has come due; a pace that took over finds it empty */
+static void out_due(struct dpath *dp, struct pbpath *live)
+{
+	int ms = live->pace.buf ? 0 : nd[live->node].ms;
+	size_t m;
+
+	while ((m = line_take(&live->out, (u8 *)dp->obuf, BUFSZ, now_ns(), ms)))
+		feed(dp, dp->obuf, m);
 }
 
 /* What goes on to the decoder next, into buf. Under the lock and rd_lock. */
 static size_t live_take(struct pbpath *live, u8 *buf)
 {
 	struct pbwait *w = &live->wait;
+	int early = live_early(live), ms = nd[live->node].ms;
 	size_t m, ok;
 
 	if (w->len) {
-		if (now_ns() - w->ns < (u64)nd[live->node].ms * NSEC_PER_MSEC)
+		bool due = now_ns() - w->ns >= (u64)ms * NSEC_PER_MSEC;
+
+		if (!due && !early)
 			return 0;
-		m = path_gate(live, w->buf + w->off, w->len, w->ns, true);
+		m = path_gate(live, w->buf + w->off, w->len, w->ns, due);
 		if (m) {
 			memcpy(buf, w->buf + w->off, m);
+			live->took_ns = w->ns;
+			live->took_end_ns = part_ns(w->ns, w->end_ns, m, w->len);
+			if (live->smooth)
+				w->ns = live->took_end_ns;
 			w->off += m;
 			WRITE_ONCE(w->len, w->len - m);
 			return m;
@@ -5148,6 +5227,8 @@ static size_t live_take(struct pbpath *live, u8 *buf)
 		/* still held, unless it was left out */
 		if (w->len)
 			return 0;
+		ms = nd[live->node].ms;
+		early = live_early(live);
 	}
 	/* the prebuffer: nothing goes before the first packets are that much
 	 * older than the delay, then all that is due; behind the pace it is the
@@ -5157,14 +5238,22 @@ static size_t live_take(struct pbpath *live, u8 *buf)
 		live->prebuffer_ms = 0;
 	if (live->prebuffer_ms && !live->pace.buf)
 		return 0;
-	if (!line_ready(&live->line, now_ns(), nd[live->node].ms,
-			live->pace.buf ? 1 : feed_min(),
-			live->pace.buf ? 0 : DMXCSA_FEED_WAIT_MS))
+	if (early ? !line_ready(&live->line, now_ns(), ms - early, EARLY_BATCH,
+				early - EARLY_LAST_MS) :
+		    !line_ready(&live->line, now_ns(), ms,
+				live->pace.buf ? 1 : feed_min(),
+				live->pace.buf ? 0 : DMXCSA_FEED_WAIT_MS))
 		return 0;
-	m = line_take(&live->line, buf, BUFSZ, now_ns(), nd[live->node].ms);
+	m = line_take(&live->line, buf, early ? EARLY_BATCH : BUFSZ, now_ns(), ms - early);
+	live->took_ns = live->line.out_ns;
+	live->took_end_ns = live->line.out_end_ns;
 	ok = m ? path_gate(live, buf, m, live->line.out_ns, false) : 0;
 	if (ok == m || !path_keep(live, buf, ok, m))
 		return m;
+	if (live->smooth) {
+		live->took_end_ns = part_ns(live->took_ns, live->took_end_ns, ok, m);
+		w->ns = live->took_end_ns;
+	}
 	/* all of it kept: looked into at once, it may go out after all */
 	return ok ? ok : live_take(live, buf);
 }
@@ -5466,6 +5555,8 @@ static int worker_fn(void *arg)
 				busy = true;
 				break;
 			}
+			if (live->smooth && live->pace.buf)
+				out_due(dp, live);
 			u64 t = now_ns();
 
 			mutex_lock(&dp->rd_lock);
@@ -5498,7 +5589,10 @@ static int worker_fn(void *arg)
 					    live->node, live->prebuffer_set);
 			}
 			path_run(live, (u8 *)dp->obuf, m);
-			if (!live->pace.buf) {
+			if (live->smooth && !live->pace.buf) {
+				out_push(live, (u8 *)dp->obuf, m);
+				out_due(dp, live);
+			} else if (!live->pace.buf) {
 				feed(dp, dp->obuf, m);
 			} else {
 				size_t lost = pace_push(live, (u8 *)dp->obuf, m, now_ns());
@@ -5513,6 +5607,8 @@ static int worker_fn(void *arg)
 					pace_out(dp, live);
 			}
 		}
+		if (live && live->smooth && dp->dvr && !hold)
+			out_due(dp, live);
 		/* taken past a head that had fallen behind for good */
 		if (live && live->delayed && live->line.skips > skipped)
 			drop_note(live->node, DROP_LINE_SKIP, live->line.skips - skipped, 0, 0, 0);
@@ -8820,10 +8916,12 @@ static int show(struct seq_file *m, void *v)
 		seq_printf(m, "%d ms", delay);
 	else
 		seq_puts(m, "off");
-	seq_printf(m, ", rebind %d, relink %d, pace %d, tap %d KB, feed %zu KB/%d ms", rebind,
-		   relink, pace_on,
-		   clamp(READ_ONCE(tap_kb), 64, 8192), feed_min() >> 10,
-		   DMXCSA_FEED_WAIT_MS);
+	seq_printf(m, ", rebind %d, relink %d, pace %d, tap %d KB, feed ", rebind,
+		   relink, pace_on, clamp(READ_ONCE(tap_kb), 64, 8192));
+	if (nx_sound_short())
+		seq_puts(m, "even, opened ahead");
+	else
+		seq_printf(m, "%zu KB/%d ms", feed_min() >> 10, DMXCSA_FEED_WAIT_MS);
 	if (READ_ONCE(prebuffer))
 		seq_printf(m, ", prebuffer %d ms", clamp(READ_ONCE(prebuffer), 0, PREBUFFER_MAX_MS));
 	seq_puts(m, dvr_by_open ? ", dvr taken by opening it\n" : "\n");
