@@ -1,49 +1,49 @@
 # Changelog
 
-## 2.1.0-next2
+## 2.1.0
 
-A test version, for a few receivers only. 2.0.2 stays the latest release.
-Once installed it is listed as 2.1.0~next2, the same version: the `~` lets
-2.1.0 come as an update, GitHub allows none in a file name.
-
+- A control word that comes late no longer costs a piece of the stream. Live
+  playback, recordings, timeshift and streams stop where the new period
+  begins and go on at the same packet once the word is there, for up to 6
+  seconds, also right after they have started. Live, the picture stands for
+  that long once, and the delay is raised in the same go.
+- The playback delay goes up to 6000 ms, before 5000. A delay set by hand is
+  where it starts: a late word raises it like the automatic one. 0 still
+  holds nothing back.
+- How late a word came is counted from when it arrived, also for recordings.
+- `enabled=0` switches off recordings, timeshift and streams as well.
+- Xtrend ET9x00: the picture no longer stands still for good after some
+  minutes. Where the module's writes met the driver's own bookkeeping, the
+  driver lost count of what it had played; the module now writes with both
+  of the driver's locks held. The stream also comes evenly, from a recording
+  pump of the module's own instead of in blocks. The ET5x00 and ET6x00 run
+  the same driver release and get the same.
+- Vu+ Solo² clones (driver dvb-bcm7356 of March 2017): channels are
+  descrambled. The module for the Solo² serves the original and the clone.
 - Vu+ with fast channel change: the picture of a CSA-ALT channel that was
   kept ready comes after some 0.7 s, before 2.8 s on average. The module
   reads such a channel along while it is kept ready and starts at its
   latest key frame. `fcc_ahead=0` turns that off.
 - Vu+ with fast channel change: a picture could stay black until the next
   channel change. The decoder is now always stopped before it is started.
-- Vu+ with fast channel change: the picture is taken over as well where the
-  module was loaded while a channel was already playing.
+  The picture is also taken over where the module was loaded while a
+  channel was already playing.
 - Reading `/proc/dmxcsa` in the very moment of a fast channel change no
   longer locks up the receiver. The monitor plugin reads it all the time.
 - Gigablue 4K, AC3 passed through: the sound comes with the picture. It
-  took up to 20 s on the Quad 4K Pro.
-- A control word that comes late right after a recording, timeshift or
-  channel has started is waited for, too.
-- DreamOS: the sound waits for a late control word like the picture, and
-  is back with it after the delay was raised.
+  took up to 20 s on the Quad 4K Pro, and seconds on the UE 4K and Quad 4K.
+- hd51, e4hd and their kin, AC3 passed through: the sound no longer skips.
+  Its decoder keeps two frames or less in hand and is now fed evenly in
+  small pieces. `feed_steady=0` turns that off.
+- DreamOne and DreamTwo: the sound comes back by itself after the delay was
+  raised. It stayed away until the next channel change.
+- DreamOS: the sound waits for a late control word like the picture, and is
+  back with it after the delay was raised.
 - Packets without a payload are no longer counted as scrambled: the status
   showed up to a third of the packets as not descrambled on a channel that
   played cleanly.
-
-## 2.1.0-next1
-
-A test version, for a few receivers only. 2.0.2 stays the latest release.
-Once installed it is listed as 2.1.0~next1, the same version: the `~` lets
-2.1.0 come as an update, GitHub allows none in a file name.
-
-- A control word that comes late no longer costs a piece of the stream. Live
-  playback, recordings, timeshift and streams stop where the new period
-  begins and go on at the same packet once the word is there, for up to 6
-  seconds. Live, the picture stands for that long once, and the delay is
-  raised in the same go.
-- The playback delay goes up to 6000 ms, before 5000.
-- A delay set by hand is where it starts: it is raised by a late word like
-  the automatic one. 0 still holds nothing back.
-- DreamOne and DreamTwo: the sound comes back by itself after the delay was
-  raised. It stayed away until the next channel change.
-- How late a word came is counted from when it arrived, also for recordings.
-- `enabled=0` switches off recordings, timeshift and streams as well.
+- `/proc/dmxcsa`: where a service runs on the driver's tap although the box
+  has recpumps, its tap line says why.
 
 ## 2.0.2
 
