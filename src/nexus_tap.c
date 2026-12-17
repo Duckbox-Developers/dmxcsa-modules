@@ -301,11 +301,13 @@ int nx_init(void)
  * The driver sets it at each start of a decoder, so does this, after it.
  *
  * Its module keeps the handles of its clocks at fixed places, looked for once.
- * Each Nexus object names its type at NX_OBJ_TYPE; a driver that keeps it
- * elsewhere shows none and is left as it is.
+ * Each Nexus object points to a description of its type, which begins with an
+ * offset and the type's name. A debug build of Nexus has the pointer one word
+ * further on. A driver that keeps it elsewhere shows none and is left as it is.
  */
 #ifdef CONFIG_ARM
-#define NX_OBJ_TYPE	76
+#define NX_OBJ_DESC	24
+#define NX_DESC_NAME	4
 #define NX_CLOCKS	16		/* one per decoder, some kept twice */
 #define NX_CLOCK_TRIES	3
 #define NX_STC_MODE	0		/* words of the clock's settings */
@@ -320,21 +322,36 @@ enum { SYNC_OFF, SYNC_MUTED, SYNC_UNMUTED };	/* what is out of step meanwhile */
 static u32 *clocks[NX_CLOCKS];
 static int nclocks, clock_tries;
 
+/* the word at that place if it points into the driver, else 0 */
+static u32 nx_own_word(u32 at)
+{
+	struct module *mod;
+	bool in;
+	u32 v;
+
+	if ((at & 3) || p_peek(&v, (void *)at, sizeof(v)))
+		return 0;
+	preempt_disable();
+	mod = v ? dmxcsa_module_at(v) : NULL;
+	in = mod && mod == dmxcsa_module_at((unsigned long)p_stcset);
+	preempt_enable();
+	return in ? v : 0;
+}
+
 static bool nx_is_clock(u32 obj)
 {
-	static const char type[] = "#NEXUS_SimpleStcChannel";
+	static const char type[] = "NEXUS_SimpleStcChannel";
 	char name[sizeof(type)];
-	bool in;
 	u32 at;
 
 	/* ordinary memory only, what else is there may be a register */
-	if ((obj & 3) || !virt_addr_valid(obj) ||
-	    p_peek(&at, (void *)(obj + NX_OBJ_TYPE), sizeof(at)))
+	if ((obj & 3) || !virt_addr_valid(obj))
 		return false;
-	preempt_disable();
-	in = at && dmxcsa_module_at(at) == dmxcsa_module_at((unsigned long)p_stcset);
-	preempt_enable();
-	return in && !p_peek(name, (void *)at, sizeof(name)) &&
+	at = nx_own_word(obj + NX_OBJ_DESC);
+	if (!at)
+		at = nx_own_word(obj + NX_OBJ_DESC + sizeof(at));
+	at = at ? nx_own_word(at + NX_DESC_NAME) : 0;
+	return at && !p_peek(name, (void *)at, sizeof(name)) &&
 	       !memcmp(name, type, sizeof(type));
 }
 
