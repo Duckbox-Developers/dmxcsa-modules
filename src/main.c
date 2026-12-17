@@ -8665,14 +8665,14 @@ static void show_decoders(struct seq_file *m)
 	if (n_fcc_fops) {
 		label(m, "fcc");
 		seq_printf(m, "%d devices\n", n_fcc_fops);
-		mutex_lock(&fcc_mtx);
+		/* a look without fcc_mtx: that is taken before the lock we are
+		 * under, and whoever holds it may wait for the lock */
 		for (i = 0; debug && i < MAX_FCC; i++)
 			if (fcc[i].f && fcc[i].vpid > 0)
 				seq_printf(m, CONT "tuner %d pid %04x %s\n", fcc[i].fe, fcc[i].vpid,
 					   fcc[i].taken ? "taken over" :
 					   fcc[i].pending ? "waiting for the decoder" :
 					   fcc[i].driving ? "on the decoder" : "kept ready");
-		mutex_unlock(&fcc_mtx);
 	}
 	label(m, "in use");
 	first = true;
