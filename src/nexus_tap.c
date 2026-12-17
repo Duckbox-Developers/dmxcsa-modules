@@ -22,6 +22,8 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
 #include "dmxcsa.h"
 
 #define NEXUS_ANY_ID	0xFEFEFEFE
@@ -93,10 +95,18 @@ static void (*p_close)(void *);
 static int (*p_getbuf)(void *, const void **, size_t *);
 static int (*p_readcomplete)(void *, size_t);
 
-static const char *got[17];
+static const char *got[22];
 static int ngot;
 static int driver;
 static struct module *hidden_mod;
+
+/* the decoder's clock, see nx_clock(); all of them or none */
+static void (*p_stcget)(void *, void *);
+static int (*p_stcset)(void *, const void *);
+static void (*p_syncof)(void *, void **);
+static void (*p_syncget)(void *, void *);
+static int (*p_syncset)(void *, const void *);
+static long (*p_peek)(void *, const void *, size_t);
 
 static void *nx_get(const char *name)
 {
@@ -254,6 +264,16 @@ int nx_init(void)
 		nx_put_all();
 		return 0;
 	}
+	if (driver == NX_GIGABLUE) {
+		p_peek = (void *)dmxcsa_ksym("probe_kernel_read");
+		if (!p_peek)
+			p_peek = (void *)dmxcsa_ksym("copy_from_kernel_nofault");
+		p_stcget = nx_get("NEXUS_SimpleStcChannel_GetSettings");
+		p_stcset = nx_get("NEXUS_SimpleStcChannel_SetSettings");
+		p_syncof = nx_get("NEXUS_SimpleStcChannel_GetSyncChannel");
+		p_syncget = nx_get("NEXUS_SyncChannel_GetSettings");
+		p_syncset = nx_get("NEXUS_SyncChannel_SetSettings");
+	}
 	if (driver == NX_HIDDEN)
 		pr_info("dmxcsa: the tap comes from a recpump of our own, its api found in %s by its shape\n",
 			hidden_mod->name);
@@ -264,6 +284,144 @@ int nx_init(void)
 		pr_info("dmxcsa: the tap comes from a recpump of our own\n");
 	return 0;
 }
+
+/*
+ * A decoder fed from a dvr runs without a clock reference, and the Gigablue
+ * driver has its clock follow the sound: every correction of the sound it
+ * decodes sets the clock anew. The decoder that passes AC3 through corrects by
+ * whole frames only and drops frame after frame while the clock jumps - silence
+ * for up to 20 seconds after a channel change. Following whichever stream came
+ * first, Nexus' own default, it leaves the clock alone within its tolerance.
+ * And as the picture is running when the sound is started beside it, the sound
+ * is kept muted until Nexus has both in step, another two seconds. Without that
+ * mute both are there at once. Once in step it moves the sound by the time the
+ * picture takes to the screen, some 30 ms in two goes: whole frames of AC3 are
+ * missing each time. So the sound is taken out of that, its time stamps alone
+ * keep it with the picture. Its next start puts it back in.
+ * The driver sets it at each start of a decoder, so does this, after it.
+ *
+ * Its module keeps the handles of its clocks at fixed places, looked for once.
+ * Each Nexus object names its type at NX_OBJ_TYPE; a driver that keeps it
+ * elsewhere shows none and is left as it is.
+ */
+#ifdef CONFIG_ARM
+#define NX_OBJ_TYPE	76
+#define NX_CLOCKS	16		/* one per decoder, some kept twice */
+#define NX_CLOCK_TRIES	3
+#define NX_STC_MODE	0		/* words of the clock's settings */
+#define NX_STC_FOLLOWS	8
+#define NX_STC_SYNC	13
+#define NX_SYNC_AUDIO	1		/* the sounds in the sync settings */
+#define NX_SYNC_AUDIOS	6
+enum { STC_PCR, STC_AUTO };
+enum { FOLLOWS_FIRST, FOLLOWS_VIDEO, FOLLOWS_AUDIO };
+enum { SYNC_OFF, SYNC_MUTED, SYNC_UNMUTED };	/* what is out of step meanwhile */
+
+static u32 *clocks[NX_CLOCKS];
+static int nclocks, clock_tries;
+
+static bool nx_is_clock(u32 obj)
+{
+	static const char type[] = "#NEXUS_SimpleStcChannel";
+	char name[sizeof(type)];
+	bool in;
+	u32 at;
+
+	/* ordinary memory only, what else is there may be a register */
+	if ((obj & 3) || !virt_addr_valid(obj) ||
+	    p_peek(&at, (void *)(obj + NX_OBJ_TYPE), sizeof(at)))
+		return false;
+	preempt_disable();
+	in = at && dmxcsa_module_at(at) == dmxcsa_module_at((unsigned long)p_stcset);
+	preempt_enable();
+	return in && !p_peek(name, (void *)at, sizeof(name)) &&
+	       !memcmp(name, type, sizeof(type));
+}
+
+static bool nx_within(struct module *mod, unsigned long at)
+{
+	bool in;
+
+	preempt_disable();
+	in = dmxcsa_module_at(at) == mod;
+	preempt_enable();
+	return in;
+}
+
+/* the module's struct lies within its own data */
+static void nx_find_clocks(struct module *mod)
+{
+	unsigned long at = (unsigned long)mod & PAGE_MASK;
+	u32 v;
+
+	if (!mod || !nx_within(mod, (unsigned long)mod))
+		return;
+	while (nx_within(mod, at - sizeof(v)))
+		at -= PAGE_SIZE;
+	for (; nclocks < NX_CLOCKS; at += sizeof(v)) {
+		if (!(at & ~PAGE_MASK) && !nx_within(mod, at))
+			break;
+		if (!p_peek(&v, (void *)at, sizeof(v)) && nx_is_clock(v))
+			clocks[nclocks++] = (u32 *)at;
+	}
+	if (debug)
+		pr_info("dmxcsa: the driver keeps %d clocks\n", nclocks);
+}
+
+static int nx_sound_alone(void *clock, u32 *set)
+{
+	void *sync = NULL;
+
+	if (!p_syncof || !p_syncget || !p_syncset)
+		return 0;
+	p_syncof(clock, &sync);
+	if (!sync)
+		return 0;
+	memset(set, 0, NX_SETTINGS);
+	p_syncget(sync, set);
+	memset(set + NX_SYNC_AUDIO, 0, NX_SYNC_AUDIOS * sizeof(*set));
+	return p_syncset(sync, set);
+}
+
+/* drv: the driver of the decoders, which are running */
+void nx_clock(struct module *drv)
+{
+	static DEFINE_MUTEX(lock);
+	u32 *set, h;
+	int i, r;
+
+	if (driver != NX_GIGABLUE || !p_peek || !p_stcget || !p_stcset)
+		return;
+	set = kmalloc(NX_SETTINGS, GFP_KERNEL);
+	if (!set)
+		return;
+	mutex_lock(&lock);
+	if (!nclocks && clock_tries < NX_CLOCK_TRIES) {
+		clock_tries++;
+		nx_find_clocks(drv);
+	}
+	for (i = 0; i < nclocks; i++) {
+		if (p_peek(&h, clocks[i], sizeof(h)) || !nx_is_clock(h))
+			continue;
+		memset(set, 0, NX_SETTINGS);
+		p_stcget((void *)h, set);
+		if (set[NX_STC_MODE] != STC_AUTO || set[NX_STC_FOLLOWS] != FOLLOWS_AUDIO)
+			continue;
+		set[NX_STC_FOLLOWS] = FOLLOWS_FIRST;
+		if (set[NX_STC_SYNC] == SYNC_MUTED)
+			set[NX_STC_SYNC] = SYNC_UNMUTED;
+		r = p_stcset((void *)h, set);
+		if (!r)
+			r = nx_sound_alone((void *)h, set);
+		if (r || debug)
+			pr_info("dmxcsa: the decoder's clock no longer follows the sound (%d)\n", r);
+	}
+	mutex_unlock(&lock);
+	kfree(set);
+}
+#else
+void nx_clock(struct module *drv) { }
+#endif
 
 void nx_exit(void)
 {

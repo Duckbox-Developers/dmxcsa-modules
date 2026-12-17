@@ -479,6 +479,7 @@ struct nxtap *nx_open(int band);
 void nx_close(struct nxtap *t);
 int nx_pids(struct nxtap *t, const u16 *want, int n);
 ssize_t nx_read(struct nxtap *t, char *buf, size_t len);
+void nx_clock(struct module *drv);
 #else
 static inline int nx_init(void) { return 0; }
 static inline void nx_exit(void) { }
@@ -488,6 +489,7 @@ static inline struct nxtap *nx_open(int band) { return NULL; }
 static inline void nx_close(struct nxtap *t) { }
 static inline int nx_pids(struct nxtap *t, const u16 *want, int n) { return -ENODEV; }
 static inline ssize_t nx_read(struct nxtap *t, char *buf, size_t len) { return -ENODEV; }
+static inline void nx_clock(struct module *drv) { }
 #endif
 
 #ifdef __sh__

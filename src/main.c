@@ -611,6 +611,8 @@ static void av_note(struct avdev *a, struct file *f, unsigned int cmd, unsigned 
 	spin_unlock_irqrestore(&avlock, flags);
 }
 
+static bool av_on_shadow(int id);
+
 static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct avdev *a = av_of(f);
@@ -638,6 +640,8 @@ static long av_ioctl_hook(struct file *f, unsigned int cmd, unsigned long arg)
 		av_note(a, f, cmd, arg);
 		if (a->video && READ_ONCE(fcc_waiting))
 			fcc_kick();
+		if ((cmd == VIDEO_PLAY || cmd == AUDIO_PLAY) && av_on_shadow(a->id))
+			nx_clock(a->fops->owner);
 	}
 	atomic_dec(&av_inflight);
 	return ret;
@@ -749,6 +753,8 @@ static void av_release_held(void)
 		av[i].held = NULL;
 		st_restarts++;
 	}
+	if (nav)
+		nx_clock(av[0].fops->owner);
 }
 
 /*
@@ -935,6 +941,18 @@ struct decf {
 };
 
 static struct decf dec[MAX_DEC];
+
+/* does a filter of this decoder run on our shadow; a look without the lock */
+static bool av_on_shadow(int id)
+{
+	int i;
+
+	for (i = 0; i < MAX_DEC; i++)
+		if (READ_ONCE(dec[i].sh) && dec[i].par.pes_type % 5 <= 1 &&
+		    dec[i].par.pes_type / 5 == id)
+			return true;
+	return false;
+}
 
 /* somebody else's transport stream tap on a demux node: a recording, a
  * timeshift, a stream going out over the network */
