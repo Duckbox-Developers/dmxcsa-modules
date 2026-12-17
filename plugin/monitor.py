@@ -254,7 +254,7 @@ class Layout(object):
 
 	def __init__(self):
 		width = getDesktop(0).size().width()
-		self.factor, self.suffix = (4.0 / 3.0, "fhd") if width >= 1900 else (8.0 / 9.0, "hd")
+		self.factor, self.suffix = (16.0 / 9.0, "wqhd") if width >= 2500 else (4.0 / 3.0, "fhd") if width >= 1900 else (8.0 / 9.0, "hd")
 
 	def scale(self, value):
 		return int(round(value * self.factor))
