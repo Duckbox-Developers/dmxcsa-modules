@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.1.0-next2
+
+A test version, for a few receivers only. 2.0.2 stays the latest release.
+Once installed it is listed as 2.1.0~next2, the same version: the `~` lets
+2.1.0 come as an update, GitHub allows none in a file name.
+
+- Vu+ with fast channel change: the picture of a CSA-ALT channel that was
+  kept ready comes after some 0.7 s, before 2.8 s on average. The module
+  reads such a channel along while it is kept ready and starts at its
+  latest key frame. `fcc_ahead=0` turns that off.
+- Vu+ with fast channel change: a picture could stay black until the next
+  channel change. The decoder is now always stopped before it is started.
+- Vu+ with fast channel change: the picture is taken over as well where the
+  module was loaded while a channel was already playing.
+- Reading `/proc/dmxcsa` in the very moment of a fast channel change no
+  longer locks up the receiver. The monitor plugin reads it all the time.
+- Gigablue 4K, AC3 passed through: the sound comes with the picture. It
+  took up to 20 s on the Quad 4K Pro.
+- A control word that comes late right after a recording, timeshift or
+  channel has started is waited for, too.
+- DreamOS: the sound waits for a late control word like the picture, and
+  is back with it after the delay was raised.
+- Packets without a payload are no longer counted as scrambled: the status
+  showed up to a third of the packets as not descrambled on a channel that
+  played cleanly.
+
 ## 2.1.0-next1
 
 A test version, for a few receivers only. 2.0.2 stays the latest release.
