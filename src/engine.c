@@ -1022,6 +1022,7 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 		u8 *pkt = data + i;
 		struct parity_state *st;
 		int sc, parity, off;
+		bool full;
 
 		if (pkt[0] != 0x47)
 			continue;
@@ -1030,12 +1031,16 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 			continue;
 		if (!slot_has_pid(s, ts_pid(pkt)))
 			continue;		/* another service's */
-		st_scrambled++;
-		s->pkts_in++;
-
 		parity = sc == 2 ? 0 : 1;
 		st = &e->ps[parity];
 		off = payload_offset(pkt);
+		/* some carry the marking and no payload: nothing to descramble,
+		 * counted they would pass for packets that did not open */
+		full = (pkt[3] & 0x10) && off < TS_LEN;
+		if (full) {
+			st_scrambled++;
+			s->pkts_in++;
+		}
 
 		/* the pids do not turn at the same instant, so the parity flaps at
 		 * a boundary; a real period fills the stream with its parity at
@@ -1069,7 +1074,8 @@ void engine_descramble(struct engine *e, u8 *data, size_t len, bool keep_unopene
 		} else if (!st->live || st->run_dead) {
 			/* nothing opens this period; the marking is what lets the
 			 * decoder skip it, blanking is for a file */
-			st_nokey++;
+			if (full)
+				st_nokey++;
 			if (!keep_unopened)
 				discard_payload(pkt);
 		} else if (off >= TS_LEN) {
