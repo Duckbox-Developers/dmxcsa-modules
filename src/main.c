@@ -1175,6 +1175,14 @@ static long (*dmx_orig)(struct file *, unsigned int, unsigned long);
 static int (*dmx_release_orig)(struct inode *, struct file *);
 static ssize_t (*dmx_read_orig)(struct file *, char __user *, size_t, loff_t *);
 static int dmx_minor[MAX_NODES];
+/*
+ * The one node whose dvr leads to the decoder, -1 = any does. A Solo2 clone's
+ * driver (dvb-bcm7356 of March 2017) runs its ordinary nodes on dvb-core's
+ * functions, which take what is written to their dvr for a software demux, and
+ * nothing of it gets to the decoder. Its own functions, with the playback pump
+ * behind the dvr, run one extra node, the last.
+ */
+static int dvr_node = -1;
 
 /*
  * The shadow can be set while running, to try another node: it is taken from
@@ -2294,10 +2302,20 @@ static long kcall(long (*fn)(struct file *, unsigned int, unsigned long),
 #endif
 }
 
+static int node_of(struct file *f);
+
+/* a demux file's own ioctl, past our hook: a node left out has another one */
+static long dmx_raw(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	if (dvr_node >= 0 && node_of(f) == dvr_node)
+		return fops_ioctl(f->f_op)(f, cmd, arg);
+	return dmx_orig(f, cmd, arg);
+}
+
 /* an ioctl on a demux file, past our own hook, with a kernel argument */
 static long dmx_call(struct file *f, unsigned int cmd, void *karg)
 {
-	return kcall(dmx_orig, f, cmd, karg);
+	return kcall(dmx_raw, f, cmd, karg);
 }
 
 /*
@@ -6767,7 +6785,7 @@ static bool stc_ioctl(struct file *f, unsigned long arg, long *ret)
 	if (!sh)
 		return false;
 
-	*ret = dmx_orig(sh, DMX_GET_STC, arg);
+	*ret = dmx_raw(sh, DMX_GET_STC, arg);
 	fput(sh);
 	if (*ret)
 		return false;
@@ -6919,11 +6937,23 @@ static bool dmx_usable(const struct dvb_device *d)
 	return d->type == DVB_DEVICE_DEMUX && fo && fops_ioctl(fo) && fo->release && fo->read;
 }
 
+/* functions out of a module, where the ordinary nodes run dvb-core's */
+static bool driver_own(const struct file_operations *fo)
+{
+	struct module *m, *core;
+
+	preempt_disable();
+	m = dmxcsa_module_at((unsigned long)fops_ioctl(fo));
+	core = dmxcsa_module_at((unsigned long)dmx_orig);
+	preempt_enable();
+	return m && m != core;
+}
+
 static int hook_dmx(void)
 {
 	struct dvb_adapter *adaps[MAX_ADAPTERS];
-	struct dvb_device *ref = NULL;
-	int i, a, n, ret = 0, nodes = 0;
+	struct dvb_device *ref = NULL, *own = NULL;
+	int i, a, n, ret = 0, nodes = 0, n_own = 0;
 	u32 reg = 0, nofile = 0;
 
 	for (i = 0; i < MAX_NODES; i++)
@@ -6965,6 +6995,10 @@ static int hook_dmx(void)
 			 * add: left out, as a node without a device file */
 			if (fops_ioctl(fo) != dmx_orig || fo->release != dmx_release_orig ||
 			    fo->read != dmx_read_orig) {
+				if (driver_own(fo)) {
+					own = d;
+					n_own++;
+				}
 				say("demux%d runs other functions (ioctl %ps, read %ps, release %ps), it is left out",
 				    d->id, fops_ioctl(fo), fo->read, fo->release);
 				if (d->id < MAX_NODES) {
@@ -7002,6 +7036,15 @@ static int hook_dmx(void)
 			dmx_minor[i] = -1;
 			say("demux%d has no device file, it is left out", i);
 		}
+	}
+	/* the only node of the driver's own, behind all others: that one */
+	if (n_own == 1 && own->id == nodes - 1 && own->id > 0 && own->id < MAX_NODES &&
+	    (shadow < 0 || shadow == own->id) && (!nofile || dev_file(own, "demux"))) {
+		dvr_node = shadow = own->id;
+		shadow_fixed = true;
+		dmx_minor[shadow] = node_minor(own, "demux");
+		dvr_refused = ~(u64)(1U << shadow);
+		say("demux%d is the driver's own, only its dvr leads to the decoder", shadow);
 	}
 	/* "last", given at load or built in for a box whose driver leads only
 	 * the last node to its decoder */

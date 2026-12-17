@@ -117,6 +117,26 @@ static void *nx_get(const char *name)
 	return p;
 }
 
+/*
+ * A Vu+ driver in one piece (dvb-bcm7356 and its kin up to 2019, dvb-bcm7362)
+ * carries Nexus within the chip module and exports none of it: its functions
+ * are looked up by name like the parser band, whose module is held. Nothing
+ * else will do on a driver that clears the scrambling bits of what it records
+ * itself (a vusolo2 one of 2017): its own tap names no parity.
+ */
+static void *nx_named(const char *name)
+{
+	unsigned long a = dmxcsa_ksym(name);
+	bool in;
+
+	if (!a || !vuband_mod)
+		return NULL;
+	preempt_disable();
+	in = dmxcsa_module_at(a) == vuband_mod;
+	preempt_enable();
+	return in ? (void *)a : NULL;
+}
+
 static void nx_put_all(void)
 {
 	while (ngot)
@@ -126,6 +146,38 @@ static void nx_put_all(void)
 static void nx_data_ready(void *ctx, int param)
 {
 	/* never called for a client in the kernel, see above */
+}
+
+static bool vuband_get(void);
+static void vuband_put(void);
+
+/* the api of a Vu+ driver in one piece; all of it or none */
+static bool nx_whole(void)
+{
+	if (!vuband_get())
+		return false;
+	p_getdefopen = nx_named("NEXUS_Recpump_GetDefaultOpenSettings");
+	p_open = nx_named("NEXUS_Recpump_Open");
+	p_getsettings = nx_named("NEXUS_Recpump_GetSettings");
+	p_setsettings = nx_named("NEXUS_Recpump_SetSettings");
+	p_pcgetdef = nx_named("NEXUS_PidChannel_GetDefaultSettings");
+	p_pcopen = nx_named("NEXUS_PidChannel_Open");
+	p_pcclose = nx_named("NEXUS_PidChannel_Close");
+	p_addpc = nx_named("NEXUS_Recpump_AddPidChannel");
+	p_rmpc = nx_named("NEXUS_Recpump_RemovePidChannel");
+	p_start = nx_named("NEXUS_Recpump_Start");
+	p_stop = nx_named("NEXUS_Recpump_Stop");
+	p_removeall = nx_named("NEXUS_Recpump_RemoveAllPidChannels");
+	p_close = nx_named("NEXUS_Recpump_Close");
+	p_getbuf = nx_named("NEXUS_Recpump_GetDataBuffer");
+	p_readcomplete = nx_named("NEXUS_Recpump_DataReadComplete");
+	if (p_getdefopen && p_open && p_getsettings && p_setsettings &&
+	    p_pcgetdef && p_pcopen && p_pcclose && p_addpc && p_rmpc &&
+	    p_start && p_stop && p_removeall && p_close && p_getbuf &&
+	    p_readcomplete)
+		return true;
+	vuband_put();
+	return false;
 }
 
 /* the module the api comes from: the drivers the parser band is known for */
@@ -184,7 +236,8 @@ static int vuband(int src)
 /* the first number of ours on the Vu+ driver, 0 = not known */
 static unsigned int vu_first_get(void)
 {
-	void (*caps)(void *) = nx_get("NEXUS_GetTransportCapabilities");
+	void (*caps)(void *) = ngot ? nx_get("NEXUS_GetTransportCapabilities") :
+				      nx_named("NEXUS_GetTransportCapabilities");
 	u32 *c;
 	unsigned int n = 0;
 
@@ -223,7 +276,9 @@ int nx_init(void)
 	p_readcomplete = nx_get("NEXUS_Recpump_DataReadComplete");
 	if (ngot == 15)
 		driver = nx_driver(p_open);
-	if (!ngot) {
+	if (!ngot && nx_whole()) {
+		driver = NX_VUPLUS;
+	} else if (!ngot) {
 		/* a driver that hides its names: found by their shape, its
 		 * module held for as long as they are used */
 		unsigned long fn[NXF_N];
@@ -248,7 +303,7 @@ int nx_init(void)
 			driver = NX_HIDDEN;
 		}
 	}
-	if (driver == NX_VUPLUS && !vuband_get()) {
+	if (driver == NX_VUPLUS && !p_vuband && !vuband_get()) {
 		pr_info("dmxcsa: the Vu+ driver tells no parser band, the tap stays its own\n");
 		driver = NX_NONE;
 	}
