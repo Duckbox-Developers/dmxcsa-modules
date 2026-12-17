@@ -464,6 +464,17 @@ struct stm_mark {
 unsigned long dmxcsa_ksym(const char *name);
 struct module *dmxcsa_module_at(unsigned long addr);
 
+/* playpump.c */
+struct file;
+#ifdef DMXCSA_PLAYPUMP_LOCK
+ssize_t playpump_write(struct file *f, const char *b, size_t n);
+#else
+static inline ssize_t playpump_write(struct file *f, const char *b, size_t n)
+{
+	return -ENODEV;
+}
+#endif
+
 /* the tap from a nexus recpump of our own, see nexus_tap.c */
 struct nxtap;
 #ifndef __sh__

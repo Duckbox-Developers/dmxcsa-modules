@@ -303,6 +303,11 @@ byte-identical to upstream and can be refreshed without carrying a patch.
   the same way (`recpump-<box>` in `src/Makefile`). Where the functions are not
   found, the driver hands the tap over in blocks as before, and the pace
   spreads them out.
+- **The playback pump of the et5x00, et6x00 and et9x00 is fed under both its
+  locks** (`src/playpump.c`, `playpump-lock-<box>` in `src/Makefile`). Their
+  driver writes to the pump under one lock, while its scheduler counts off what
+  has been played under another. Where the two met, the pump lost count, took
+  itself for full some minutes later and the picture stood still for good.
 - **The tap's buffer stays at 2048 KB.** Some drivers throw away a block the
   tap has no room for (a Gigablue went silent below about 200 KB).
   `tap-kb-<box>` in `src/Makefile` is left for a box that needs another size.
@@ -335,6 +340,7 @@ belong in the build matrix, not in the sources:
 | `-DDMXCSA_RELINK=1` | for drivers that leave a freed pid channel on old keys (see the `relink` switch). |
 | `-DDMXCSA_TAP_RECORDING` | for boxes whose driver feeds only a tap set up like a recording's (see the `tap_recording` switch); `tap-rec-<box>` in `src/Makefile`. |
 | `-DDMXCSA_RECPUMP` | for boxes with the older Nexus within their driver module, whose recpump is then looked for; `recpump-<box>` in `src/Makefile`. |
+| `-DDMXCSA_PLAYPUMP_LOCK` | for boxes whose playback pump loses count without its scheduler's lock held; `playpump-lock-<box>` in `src/Makefile`. |
 | `-DDMXCSA_FEED_BIG`, `-DDMXCSA_FEED_WAIT_MS=<ms>` | set by `src/Makefile` for the families whose decoders take large writes, HiSilicon and Amlogic; what has come due goes to the decoder once 32 KB are there (4 KB while the sound is MPEG), 64 KB in these families, or after 100 ms at the latest; HiSilicon waits 20 ms, as its sound otherwise comes about 100 ms ahead of its time on some services. |
 | `-DDMXCSA_SOFTDEP='"demux …"'` | the dvb driver module(s) to load before this one, as the `MODULE_SOFTDEP` pre-dependency. Default `"demux"`; where the driver is a separate module, name it too so the load order holds. |
 

@@ -3439,6 +3439,13 @@ static void out_pause(struct dpath *dp)
 	dp->wrote_ns = now;
 }
 
+static ssize_t dvr_write(struct file *f, const char *b, size_t n)
+{
+	ssize_t w = playpump_write(f, b, n);
+
+	return w == -ENODEV ? kwrite(f, b, n) : w;
+}
+
 static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b, size_t n,
 		     bool patient)
 {
@@ -3458,7 +3465,7 @@ static void feed_one(struct dpath *dp, struct file **dvr, int sh, const char *b,
 		get_file(out);
 		if (FEED_STOPS_WITH_OWNER)
 			mutex_unlock(&lock);
-		w = kwrite(out, b + done, n - done);
+		w = dvr_write(out, b + done, n - done);
 		if (FEED_STOPS_WITH_OWNER)
 			mutex_lock(&lock);
 		fput(out);
