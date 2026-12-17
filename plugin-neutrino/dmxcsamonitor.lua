@@ -1101,11 +1101,20 @@ local function hideMonitor() -- as in Enigma2, the monitor gives way to a window
 	n:PaintBox(OX, OY, scale(1280), scale(720), 0x00000000)
 end
 
+local function drawKeys(x, y, keys) -- the colour keys of a window, { text, color, position }
+	for _, key in ipairs(keys) do
+		box(x + scale(key[3] - 30), y + scale(524), scale(16), scale(16), key[2])
+		drawText(key[1], x + scale(key[3] - 6), y + scale(518), scale(190), scale(28), 20, 0xffffff)
+	end
+end
+
 local function showText(title, text)
 	hideMonitor()
 	local x, y = window()
 	local size = 17
-	local lines = wrap(text, scale(940), size)
+	local masked, cws = text:gsub("%f[%w]cw=(%x+)", function(cw) return "cw=" .. string.rep("*", #cw) end)
+	local showCws = false
+	local lines = wrap(masked, scale(940), size)
 	local lineHeight = math.floor(size * factor * 1.35 + 0.5)
 	local rows = math.floor(scale(415) / lineHeight)
 	local top = 1
@@ -1115,10 +1124,21 @@ local function showText(title, text)
 		for row = 0, rows - 1 do
 			drawText(lines[top + row], x + scale(30), y + scale(75) + row * lineHeight, scale(940), lineHeight, size, WHITE)
 		end
-		drawText(tr("UP/DOWN scroll") .. "  ·  " .. tr("OK/EXIT close"), x + scale(30), y + scale(520), scale(940), scale(28), 15, GREY, "right")
+		local keys = { { tr("Close"), 0xe11423, 60 } }
+		if cws > 0 then
+			keys[2] = { showCws and tr("Hide CWs") or tr("Show CWs"), 0x46d778, 280 }
+		end
+		drawKeys(x, y, keys)
+		drawText(tr("UP/DOWN scroll") .. "  ·  " .. tr("OK/EXIT close"), x + scale(490), y + scale(520), scale(480), scale(28), 15, GREY, "right")
 		local msg = waitKey()
-		if isExit(msg) or msg == RC.ok then
+		if isExit(msg) or msg == RC.ok or msg == RC.red then
 			break
+		elseif msg == RC.green and cws > 0 then
+			showCws = not showCws
+			lines = wrap(showCws and text or masked, scale(940), size)
+			while top > #lines do
+				top = math.max(1, top - rows)
+			end
 		elseif (msg == RC.down or msg == RC.right) and top + rows <= #lines then
 			top = top + rows
 		elseif (msg == RC.up or msg == RC.left) and top > 1 then
@@ -1260,10 +1280,7 @@ local function showSettings()
 			end
 			drawText(line, x + scale(30), y + scale(rowY(#rows + 1) + 10) + (row - 1) * lineHeight, scale(940), lineHeight, 17, GREY)
 		end
-		for index, key in ipairs(keys) do
-			box(x + scale(key[3] - 30), y + scale(524), scale(16), scale(16), key[2])
-			drawText(key[1], x + scale(key[3] - 6), y + scale(518), scale(190), scale(28), 20, 0xffffff)
-		end
+		drawKeys(x, y, keys)
 		drawText(tr("UP/DOWN select") .. "  ·  " .. tr("LEFT/RIGHT change"), x + scale(690), y + scale(520), scale(280), scale(28), 15, GREY, "right")
 		local msg = waitKey()
 		if isExit(msg) or msg == RC.red then
