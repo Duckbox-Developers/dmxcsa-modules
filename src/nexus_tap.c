@@ -799,5 +799,9 @@ bool nx_usable(void)
 /* the sound decoder has next to nothing in hand, see feed_min() */
 bool nx_sound_short(void)
 {
-	return IS_ENABLED(CONFIG_ARM) && driver == NX_HIDDEN;
+#ifdef CONFIG_ARM
+	return driver == NX_HIDDEN;
+#else
+	return false;
+#endif
 }
