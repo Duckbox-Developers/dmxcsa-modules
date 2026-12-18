@@ -397,7 +397,8 @@ function render() {
 	const others = document.createElement("div");
 	others.className = "tiles";
 	others.append(...hits.filter(b => b !== open).map(tile));
-	list.append(card(open), others);
+	// the other hits above the box, at hand without scrolling past it
+	list.append(others, card(open));
 }
 
 // the receivers of a release with their files
