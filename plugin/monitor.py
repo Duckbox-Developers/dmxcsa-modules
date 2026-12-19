@@ -383,6 +383,7 @@ class DmxcsaStatus(object):
 			"frontend": path.get("fe"),
 			"parity": path.get("key"),
 			"raised": number(path, "raised") if "raised" in path else None,
+			"ahead": number(path, "ahead") if "ahead" in path else None,  # The delay a start on a key frame of the fast channel change came with.
 			"lead": int(path["lead"]) if match(r"-?\d+$", path.get("lead", "")) else None,  # How long before its period the word came, negative when late.
 			"decoders": path.get("dec", "")
 		})
@@ -1428,6 +1429,8 @@ class DmxcsaMonitor(Screen):
 			shadow = "+{0} ms".format(status["delayMs"])
 			if status["delay"] == "automatic" and status.get("raised"):
 				shadow = "{0}  ·  {1}".format(shadow, _("%d× raised") % status["raised"])
+			elif status.get("ahead"):  # Raised it says more, both do not fit.
+				shadow = "{0}  ·  FCC".format(shadow)
 		noise = _("%s without CW") % Format.thousands(status["noKey"]) if status["noKey"] else ""  # Once there were some, they stay for this service.
 		decoder = "  ·  ".join(x for x in (status["video"], noise) if x)
 		return tuner, descrambler, shadow, decoder

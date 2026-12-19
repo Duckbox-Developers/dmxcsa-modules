@@ -446,6 +446,7 @@ local function pathStatus(status, path, shadows)
 	result.frontend = path.fe
 	result.parity = path.key
 	result.raised = path.raised and number(path, "raised") or nil
+	result.ahead = path.ahead and number(path, "ahead") or nil -- the delay a start on a key frame of the fast channel change came with
 	result.lead = path.lead and path.lead:match("^%-?%d+$") and tonumber(path.lead) or nil -- how long before its period the word came, negative when late
 	result.decoders = path.dec or ""
 	local delay = number(path, "delay")
@@ -1468,6 +1469,8 @@ function Monitor:nodeInfos(status, evaluation)
 		shadow = "+" .. status.delayMs .. " ms"
 		if status.delay == "automatic" and status.raised and status.raised > 0 then
 			shadow = shadow .. "  ·  " .. string.format(tr("%d× raised"), status.raised)
+		elseif status.ahead and status.ahead > 0 then -- raised it says more, both do not fit
+			shadow = shadow .. "  ·  FCC"
 		end
 	end
 	local decoder = {}
