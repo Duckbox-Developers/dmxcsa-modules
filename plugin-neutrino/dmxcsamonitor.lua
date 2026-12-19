@@ -1505,7 +1505,7 @@ local function showText(title, text)
 			keys[2] = { showCws and tr("Hide CWs") or tr("Show CWs"), 0x46d778, 280 }
 		end
 		drawKeys(x, y, keys)
-		local help = tr("scroll") .. "  ·  " .. tr("OK/EXIT close")
+		local help = tr("Scroll") .. "  ·  " .. tr("OK/EXIT close")
 		drawText(help, x + scale(490), y + scale(520), scale(480), scale(28), 15, GREY, "right")
 		icon("arrowsgrey", x + scale(490 + 480) - textWidth(15, help) - scale(17 + 6), y + scale(523)) -- a picture, as not every font has the arrows
 		local msg = waitKey()

@@ -788,7 +788,7 @@ class DmxcsaText(Screen):
 		self.pages = []
 		self["header"] = Label(title)
 		self["text"] = ScrollLabel(self.texts[0])
-		self["help"] = Label("{0}  ·  {1}".format(_("scroll"), _("OK/EXIT close")))
+		self["help"] = Label("{0}  ·  {1}".format(_("Scroll"), _("OK/EXIT close")))
 		self["arrows"] = Pixmap()
 		self["key_red"] = StaticText(_("Close"))
 		self["key_green"] = StaticText(_("Show CWs") if self.texts[0] != text else "")
