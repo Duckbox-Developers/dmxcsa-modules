@@ -4,6 +4,7 @@
 
 local VERSION = "1.1.0"
 local INTERVAL = 1.0 -- seconds between two readings
+local ECM_INTERVAL = 0.1 -- the softcam rewrites the ecm.info for each service it serves, often a few 100 ms apart
 
 local PROC = "/proc/dmxcsa"
 local MODULE = "/sys/module/dmxcsa"
@@ -466,14 +467,17 @@ local function idleStatus(status)
 end
 
 -- reader, ECM time and the CAID:ECM PID pair from the ecm.info of the softcam
-local function readEcm()
-	local text
+local function readEcmText()
 	for _, path in ipairs({ "/tmp/ecm.info", "/tmp/.oscam/ecm.info", "/var/tmp/.oscam/ecm.info", "/tmp/.ncam/ecm.info", "/var/tmp/.ncam/ecm.info", "/var/tmp/ecm.info" }) do
-		text = readFile(path)
+		local text = readFile(path)
 		if text then
-			break
+			return text
 		end
 	end
+	return nil
+end
+
+local function readEcm(text)
 	if not text then
 		return nil, nil
 	end
@@ -483,10 +487,13 @@ local function readEcm()
 	if milliseconds and value:find(".", 1, true) then -- in ms, or in seconds with a decimal point
 		milliseconds = milliseconds * 1000
 	end
-	local reader = text:match("\n%s*reader%s*:%s*([^\n]-)%s*\n") or text:match("\n%s*from%s*:%s*([^\n]-)%s*\n")
 	local lower = text:lower()
-	local caid = tonumber(lower:match("\n%s*caid%s*[:=]%s*0x(%x+)") or lower:match("\n%s*caid%s*[:=]%s*(%x+)") or "", 16)
-	local pid = tonumber(lower:match("\n%s*pid%s*[:=]%s*0x(%x+)") or lower:match("\n%s*pid%s*[:=]%s*(%x+)") or "", 16)
+	milliseconds = milliseconds or tonumber(lower:match("\n%s*(%d+)%s*msec") or "") -- wicardd and mgcamd
+	local reader = text:match("\n%s*reader%s*:%s*([^\n]-)%s*\n") or text:match("\n%s*[Ff][Rr][Oo][Mm]%s*:%s*([^\n]-)%s*\n")
+		or text:match("\n%s*source%s*:%s*([^\n]-)%s*\n")
+	reader = reader and reader:gsub("%s*%(.*$", "") -- the source line of wicardd and mgcamd adds protocol and address in brackets
+	local caid = tonumber(lower:match("\n%s*caid%s*[:=]%s*0x(%x+)") or lower:match("\n%s*caid%s*[:=]%s*(%x+)") or lower:match("caid%s*[:=]?%s*0x(%x+)") or "", 16)
+	local pid = tonumber(lower:match("\n%s*pid%s*[:=]%s*0x(%x+)") or lower:match("\n%s*pid%s*[:=]%s*(%x+)") or lower:match("[^%a]pid%s*[:=]?%s*0x(%x+)") or "", 16)
 	return reader ~= "" and reader or nil, milliseconds and math.floor(milliseconds + 0.5), caid and pid and string.format("%04X:%04X", caid, pid)
 end
 
@@ -1086,6 +1093,23 @@ function Monitor:channelName(sid, tsid, onid) -- the name of a program number fr
 	return name
 end
 
+-- reads the ecm.info only when it changed, so that no entry of a service is missed between two readings
+function Monitor:pollEcm()
+	local text = readEcmText()
+	if text == self.ecmText then
+		return
+	end
+	self.ecmText = text
+	local reader, milliseconds, pair = readEcm(text)
+	if text and not pair and not milliseconds then -- a file the softcam is just writing
+		return
+	end
+	self.ecm = { reader = reader, milliseconds = milliseconds, caid = pair and pair:sub(1, 4) }
+	if pair then
+		self.ecms[pair] = self.ecm
+	end
+end
+
 -- a page for each path of the module, the one of the main picture always first
 function Monitor:refresh()
 	local status = readStatus()
@@ -1102,12 +1126,6 @@ function Monitor:refresh()
 		paths = services
 	end
 	self.paths = paths and #paths -- how many the module runs, nil for a module that does not tell
-	-- the softcam writes its ecm.info in turn for each service it serves, the ECM PID tells which
-	local reader, milliseconds, pair = readEcm()
-	self.ecm = { reader = reader, milliseconds = milliseconds, caid = pair and pair:sub(1, 4) }
-	if pair then
-		self.ecms[pair] = self.ecm
-	end
 	if not paths then -- without the paths of the module the page shows its numbers as one
 		pages[1] = { key = "main", status = status, name = current, role = "" }
 	else
@@ -1672,11 +1690,13 @@ local function now()
 end
 
 local monitor = Monitor.new()
+monitor:pollEcm()
 monitor.now = now()
 monitor:paint()
 local nextTick = now() + INTERVAL
+local nextEcm = now() + ECM_INTERVAL
 while true do
-	local wait = math.max(10, math.floor((nextTick - now()) * 1000))
+	local wait = math.max(10, math.floor((math.min(nextTick, nextEcm) - now()) * 1000))
 	local msg = n:GetInput(wait)
 	local reopened = false
 	if isExit(msg) or msg == RC.red then
@@ -1696,6 +1716,13 @@ while true do
 		if not ok then
 			print("[dmxcsamonitor] " .. tostring(problem))
 		end
+	end
+	if now() >= nextEcm then
+		local ok, problem = pcall(monitor.pollEcm, monitor)
+		if not ok then
+			print("[dmxcsamonitor] " .. tostring(problem))
+		end
+		nextEcm = now() + ECM_INTERVAL
 	end
 	if reopened then
 		monitor.now = now()

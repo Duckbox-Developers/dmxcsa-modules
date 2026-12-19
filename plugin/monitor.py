@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Python 2.7 compatible (VTI) and Python 3.
 from math import cos, radians, sin
-from os import uname
+from os import stat, uname
 from os.path import dirname, exists, join
 from re import findall, match, search, sub
 from time import time
@@ -402,22 +402,37 @@ class DmxcsaStatus(object):
 				return name
 		return _("Softcam")
 
+	ECM_FILES = ("/tmp/ecm.info", "/tmp/.oscam/ecm.info", "/var/tmp/.oscam/ecm.info", "/tmp/.ncam/ecm.info", "/var/tmp/.ncam/ecm.info", "/var/tmp/ecm.info")
+
+	def ecmStamp(self):  # Changes with every write of the ecm.info, None without one.
+		for path in self.ECM_FILES:
+			try:
+				info = stat(path)
+			except OSError:
+				continue
+			return path, info.st_mtime, info.st_size, info.st_ino
+		return None
+
 	def readEcm(self):  # Reader, ECM time, CAID and ECM PID from the ecm.info of the softcam, all None without one.
-		for path in ("/tmp/ecm.info", "/tmp/.oscam/ecm.info", "/var/tmp/.oscam/ecm.info", "/tmp/.ncam/ecm.info", "/var/tmp/.ncam/ecm.info", "/var/tmp/ecm.info"):
+		for path in self.ECM_FILES:
 			text = self.readFile(path)
 			if text is not None:
 				break
 		else:
 			return None, None, None, None
+		# OSCam writes it in the format of ecminfo_type: oscam, oscam ms, wicardd, mgcamd, cccam, camd3 or gbox.
 		found = search(r"(?im)^\s*ecm\s*time\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", text)
 		milliseconds = None
 		if found:
 			value = float(found.group(1))
 			milliseconds = int(round(value * 1000 if "." in found.group(1) else value))  # In ms, or in seconds with a decimal point.
-		found = search(r"(?im)^\s*(?:reader|from)\s*:\s*(\S.*?)\s*$", text)
-		reader = found.group(1) if found else None
-		caid, pid = (search(r"(?im)^\s*{0}\s*[:=]\s*(?:0x)?([0-9A-F]+)\s*$".format(x), text) for x in ("caid", "pid"))
-		return reader, milliseconds, caid and int(caid.group(1), 16), pid and int(pid.group(1), 16)
+		else:
+			found = search(r"(?im)^\s*([0-9]+)\s*msec\b", text)  # wicardd and mgcamd.
+			milliseconds = int(found.group(1)) if found else None
+		found = search(r"(?im)^\s*(?:reader|from|source)\s*:\s*(\S.*?)\s*$", text)
+		reader = sub(r"\s*\(.*$", "", found.group(1)) if found else None  # The source line of wicardd and mgcamd adds protocol and address in brackets.
+		caid, pid = (search(r"(?im)^\s*{0}\s*[:=]\s*(?:0x)?([0-9A-F]+)\s*$".format(x), text) or search(r"(?i)(?<![a-z]){0}\s*[:=]?\s*0x([0-9A-F]+)".format(x), text) for x in ("caid", "pid"))
+		return reader or None, milliseconds, caid and int(caid.group(1), 16), pid and int(pid.group(1), 16)
 
 	def readLogs(self):
 		parts = []
@@ -919,6 +934,7 @@ class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
 	VERSION = "1.1.0"
 	INTERVAL = 1000
+	ECM_INTERVAL = 100  # The softcam rewrites the ecm.info for each service it serves, often a few 100 ms apart.
 
 	def __init__(self, session):
 		self.layout = Layout()
@@ -932,6 +948,7 @@ class DmxcsaMonitor(Screen):
 		self.paths = None  # How many the module runs, None for a module that does not tell.
 		self.ecm = (None, None, None)  # The last reader, ECM time and CAID of the softcam, of whichever service.
 		self.ecms = {}  # The last reader, ECM time and CAID of each CAID and ECM PID the pages descramble.
+		self.ecmStamp = None
 		self.cache = {}
 		self.cpuPrevious = None
 		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)):
@@ -963,16 +980,22 @@ class DmxcsaMonitor(Screen):
 			"up": lambda: self.turn(-1),
 			"down": lambda: self.turn(1)
 		}, -1)
-		self.timer = eTimer()
-		# OpenATV/OpenPLi: callback, VTI/old images: timeout.get(), DreamOS 2.x: timeout.connect()
-		if hasattr(self.timer, "callback"):
-			self.timer.callback.append(self.tick)
-		elif hasattr(self.timer.timeout, "get"):
-			self.timer.timeout.get().append(self.tick)
-		else:
-			self.timerConnection = self.timer.timeout.connect(self.tick)  # keep reference, otherwise the connection is dropped
+		self.connections = []
+		self.timer = self.createTimer(self.tick)
+		self.ecmTimer = self.createTimer(self.pollEcm)
 		self.onLayoutFinish.append(self.start)
 		self.onClose.append(self.timer.stop)
+		self.onClose.append(self.ecmTimer.stop)
+
+	def createTimer(self, callback):  # OpenATV/OpenPLi: callback, VTI/old images: timeout.get(), DreamOS 2.x: timeout.connect()
+		timer = eTimer()
+		if hasattr(timer, "callback"):
+			timer.callback.append(callback)
+		elif hasattr(timer.timeout, "get"):
+			timer.timeout.get().append(callback)
+		else:
+			self.connections.append(timer.timeout.connect(callback))  # keep reference, otherwise the connection is dropped
+		return timer
 
 	def buildSkin(self):
 		layout = self.layout
@@ -1063,8 +1086,23 @@ class DmxcsaMonitor(Screen):
 		except Exception:  # An image without calculateSize keeps the estimate.
 			print_exc()
 		self["boxinfo"].setText(imageInfo.text())
+		self.pollEcm()
 		self.tick()
 		self.timer.start(self.INTERVAL, False)
+		self.ecmTimer.start(self.ECM_INTERVAL, False)
+
+	def pollEcm(self):  # Reads the ecm.info only when it changed, so that no entry of a service is missed between two ticks.
+		try:
+			stamp = dmxcsaStatus.ecmStamp()
+			if stamp != self.ecmStamp:
+				self.ecmStamp = stamp
+				reader, milliseconds, caid, pid = dmxcsaStatus.readEcm()
+				if stamp is None or caid is not None or milliseconds is not None:  # Not a file the softcam is just writing.
+					self.ecm = (reader, milliseconds, caid)
+				if caid is not None and pid is not None:
+					self.ecms[(caid, pid)] = self.ecm
+		except Exception:
+			print_exc()
 
 	def tick(self):
 		try:
@@ -1088,11 +1126,6 @@ class DmxcsaMonitor(Screen):
 		if paths is not None:  # The sound of the main picture on a path of its own (DreamNextGen) is no service of its own.
 			paths = [x for x in paths if x.get("role") != "audio"]
 		self.paths = None if paths is None else len(paths)
-		# The softcam writes its ecm.info in turn for each service it serves, the ECM PID tells which.
-		reader, milliseconds, caid, pid = dmxcsaStatus.readEcm()
-		self.ecm = (reader, milliseconds, caid)
-		if caid is not None and pid is not None:
-			self.ecms[(caid, pid)] = self.ecm
 		if paths is None:  # Without the paths of the module the page shows its numbers as one.
 			pages = [("main", status, self.serviceName(), "")]
 		else:
