@@ -39,6 +39,7 @@ from . import _
 COLORS = {"g": 0x46d778, "a": 0xf0b428, "r": 0xe11423, "d": 0x2d2d32, "-": 0x2d2d32}
 WHITE = 0xf5f5f5
 GREY = 0x96969b
+SECOND_COLORS = {"g": 0x12502a, "a": 0x5a420a, "r": 0xffd2d2, "d": 0x6e6e74, "-": 0x6e6e74}  # The second in a block of the bar, readable on its colour.
 
 
 def readLines(path):
@@ -264,9 +265,9 @@ class Layout(object):
 	HISTORY_X1 = 1220
 	HISTORY = 30
 	HISTORY_HEIGHT = 38
-	TEST = (72, 612, 1148, 26)
+	TEST = (395, 528, 500, 22)  # In the middle of the title line of the bar.
 	LEGEND_RIGHT = 1219
-	LEGEND_Y = 529
+	LEGEND_Y = 527.7  # Its larger text on the baseline of the title of the bar.
 	LEGEND_BOX = 11
 	LEGEND = (("no data", 0x3d3d42), ("ok", COLORS["g"]), ("warning", COLORS["a"]), ("disturbance", COLORS["r"]))
 	CHAIN_TITLES = ("Tuner", "dmxcsa", "Shadow", "Video/Audio")
@@ -728,6 +729,15 @@ class Evaluation(object):
 		self.previousTime = None
 		self.interval = None
 		self.history = ["-"] * size  # Written from right to left.
+		self.seconds = [""] * size  # The second of the service each block stands for.
+		self.count = 0
+		self.periods = [None] * size  # The key that came into force in a block and its colour.
+		self.flipped = None
+		self.lead = None
+		self.late = False  # A word came too late for the delay, the next period is the one it opened.
+		self.noKey = None
+		self.bad = False  # Packets without a key in the period that began last: its word was wrong.
+		self.marked = None  # The block of the period that began last.
 		self.cursor = size - 1
 		self.last = None  # The block written last, it gets the frame.
 		self.blockTicks = 0
@@ -778,6 +788,18 @@ class Evaluation(object):
 		elif self.interval is not None and (state != "-" or waiting):  # The first tick, and the one of a switch, have nothing to compare with yet.
 			self.recent = (self.recent + [state])[-self.RECENT:]
 			current = self.history[self.cursor] if self.blockTicks else "-"
+			if not self.blockTicks:
+				if self.count and self.cursor == self.size - 1:  # A new round of the bar starts empty, its seconds count on.
+					self.seconds = [""] * self.size
+					self.periods = [None] * self.size
+				self.count += 1
+				self.seconds[self.cursor] = str(self.count)
+				self.periods[self.cursor] = self.flipped
+				if self.flipped:
+					self.marked = self.cursor
+					self.flipped = None
+			if self.bad and self.marked is not None and self.periods[self.marked]:  # Red before yellow.
+				self.periods[self.marked] = (self.periods[self.marked][0], "r")
 			self.history[self.cursor] = max(current, state, key=self.WORSE.index)
 			self.blockTicks += 1
 			if self.blockTicks == self.BLOCK:
@@ -787,13 +809,24 @@ class Evaluation(object):
 
 	def updatePeriod(self, status, now):  # The crypto period from the changes of the key in force, the same for every provider.
 		parity = status.get("parity") if status else None
-		if parity not in ("even", "odd"):
-			return
-		if self.parity and parity != self.parity:
-			if self.flips and now - self.flips[1] > self.GAP:
-				self.flips = None
-			self.flips = (self.flips[0], now, self.flips[2] + 1) if self.flips else (now, now, 1)
-		self.parity = parity
+		lead = status.get("lead") if status else None
+		if lead != self.lead:  # Negative only while the delay did not cover the word, set before its period begins.
+			self.lead = lead
+			self.late = self.late or (lead is not None and lead < 0)
+		flipped = False
+		if parity in ("even", "odd"):
+			if self.parity and parity != self.parity:
+				if self.flips and now - self.flips[1] > self.GAP:
+					self.flips = None
+				self.flips = (self.flips[0], now, self.flips[2] + 1) if self.flips else (now, now, 1)
+				self.flipped = (parity, "a" if self.late else "g")
+				self.late = self.bad = False
+				flipped = True
+			self.parity = parity
+		noKey = status.get("noKey") if status else None
+		if not flipped and noKey is not None and self.noKey is not None and noKey > self.noKey:  # Not in the tick of the change: those can be the last of the period before.
+			self.bad = True
+		self.noKey = noKey
 
 	def period(self):  # Seconds, once a whole period lay between two changes.
 		return (self.flips[1] - self.flips[0]) / (self.flips[2] - 1) if self.flips and self.flips[2] > 1 else None
@@ -1031,7 +1064,7 @@ class DmxcsaMonitor(Screen):
 		self.capacity = None  # What the descrambler could do on one core, in Mbit/s.
 		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)) + tuple("frame{0}".format(x) for x in Layout.FRAMES):
 			self[name] = Pixmap()
-		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "lead", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
+		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "lead", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyline{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyperiod{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
 		self["ringtitle"] = Label(_("% descrambled"))
 		for index, text in enumerate(Layout.CHAIN_TITLES):
@@ -1043,7 +1076,7 @@ class DmxcsaMonitor(Screen):
 			self["legendbox{0}".format(index)] = Label("")
 		self["subtitle"] = Label(_("Live descrambling"))
 		self["pagehelp"] = Label("")
-		self["historytitle"] = Label(_("LAST %d SECONDS") % (Layout.HISTORY * Evaluation.BLOCK * self.INTERVAL // 1000))
+		self["historytitle"] = Label(_("Last %d seconds") % (Layout.HISTORY * Evaluation.BLOCK * self.INTERVAL // 1000))
 		self["author"] = Label("v{0}  ·  original by keggy6893".format(self.VERSION))
 		self["key_red"] = StaticText(_("Close"))
 		self["key_green"] = StaticText(_("Details"))
@@ -1101,8 +1134,8 @@ class DmxcsaMonitor(Screen):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "center"))
 		x, y, w, h = Layout.RING_TITLE
 		skin.append(label % ("ringtitle", scale(x), scale(y), scale(w), scale(h), scale(17), GREY, "center"))
-		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY), ("test", Layout.TEST, 17, COLORS["a"])):
-			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "left"))
+		for name, (x, y, w, h), size, color, align in (("service", Layout.SERVICE, 27, WHITE, "left"), ("subline", Layout.SUBLINE, 16, GREY, "left"), ("test", Layout.TEST, 15, COLORS["a"], "center")):
+			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, align))
 		x, y = layout.chainX(1), Layout.SOFTCAM_Y
 		skin.append(pixmap % ("softcam", scale(x), scale(y), scale(165.5), scale(Layout.SOFTCAM_ARROW + Layout.CHAIN_HEIGHT), 1))
 		skin.append(label % ("lead", scale(x + Layout.CHAIN_WIDTH / 2 + 8), scale(y + (Layout.SOFTCAM_ARROW - 18) / 2.0), scale(Layout.CHAIN_WIDTH / 2 - 8), scale(18), scale(12), COLORS["g"], "left"))  # Beside the arrow.
@@ -1143,7 +1176,10 @@ class DmxcsaMonitor(Screen):
 		for index in range(Layout.HISTORY):
 			x, w = layout.historyX(index)
 			x, y, w, h = scale(x + 2), scale(Layout.HISTORY_Y + 70 - Layout.HISTORY_HEIGHT), max(2, scale(w - 6)), scale(Layout.HISTORY_HEIGHT)
-			skin.append("<widget name=\"history{0}\" position=\"{1},{2}\" size=\"{3},{4}\" backgroundColor=\"#002d2d32\" zPosition=\"2\" />".format(index, x, y, w, h))
+			skin.append("<widget name=\"history{0}\" position=\"{1},{2}\" size=\"{3},{4}\" font=\"Regular;{5}\" foregroundColor=\"#006e6e74\" backgroundColor=\"#002d2d32\" halign=\"center\" valign=\"center\" zPosition=\"2\" />".format(index, x, y, w, h, scale(11)))
+			line = max(2, scale(1.3))  # In the gap to the older block on its right, where the new period begins.
+			skin.append("<widget name=\"historyline{0}\" position=\"{1},{2}\" size=\"{3},{4}\" backgroundColor=\"#00ffffff\" zPosition=\"2\" />".format(index, x + w + scale(3) - line // 2, y - scale(3), line, h + scale(9)))
+			skin.append(label % ("historyperiod{0}".format(index), x - scale(6), y + h + scale(2), w + scale(12), scale(14), scale(11), WHITE, "center"))
 			self.framePositions.append((x - frame, y - frame))
 		skin.append("<widget name=\"historyframe\" position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00ffffff\" zPosition=\"1\" />".format(self.framePositions[0][0], self.framePositions[0][1], w + 2 * frame, h + 2 * frame))
 		for name, color, x in Layout.KEYS:
@@ -1354,6 +1390,19 @@ class DmxcsaMonitor(Screen):
 				self.setPixmap("led{0}".format(index), "led_{0}".format((color if color != 'd' else 'g') if active else 'd'))
 		for index, state in enumerate(evaluation.history):
 			self.setColor("history{0}".format(index), COLORS[state], background=True)
+			self.setColor("history{0}".format(index), SECOND_COLORS[state])
+			self.setText("history{0}".format(index), evaluation.seconds[index])
+			period, periodColor = evaluation.periods[index] or ("", "d")
+			self.setText("historyperiod{0}".format(index), period)
+			periodColor = COLORS[periodColor] if periodColor in ("a", "r") else WHITE  # Yellow when the word came too late for the delay, red when it was wrong.
+			self.setColor("historyperiod{0}".format(index), periodColor)
+			self.setColor("historyline{0}".format(index), periodColor, background=True)
+			if self.cache.get("historyline{0}".format(index)) != bool(period):
+				self.cache["historyline{0}".format(index)] = bool(period)
+				if period:
+					self["historyline{0}".format(index)].show()
+				else:
+					self["historyline{0}".format(index)].hide()
 		if evaluation.last is None:
 			self["historyframe"].hide()
 		else:

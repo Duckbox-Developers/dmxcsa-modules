@@ -21,6 +21,7 @@ local IMAGES = HERE .. "dmxcsamonitor/"
 local COLORS = { g = 0x46d778, a = 0xf0b428, r = 0xe11423, d = 0x2d2d32, ["-"] = 0x2d2d32 }
 local WHITE = 0xf5f5f5
 local GREY = 0x96969b
+local SECOND_COLORS = { g = 0x12502a, a = 0x5a420a, r = 0xffd2d2, d = 0x6e6e74, ["-"] = 0x6e6e74 } -- the second in a block of the bar, readable on its colour
 local OPAQUE = 0xff000000
 
 -- texts -----------------------------------------------------------------
@@ -630,6 +631,15 @@ function Evaluation.new(size)
 	for index = 0, size - 1 do
 		self.history[index] = "-"
 	end
+	self.seconds = {} -- the second of the service each block stands for
+	self.periods = {} -- the key that came into force in a block and its colour
+	self.count = 0
+	self.flipped = nil
+	self.lead = nil
+	self.late = false -- a word came too late for the delay, the next period is the one it opened
+	self.noKey = nil
+	self.bad = false -- packets without a key in the period that began last: its word was wrong
+	self.marked = nil -- the block of the period that began last
 	self.cursor = size - 1
 	self.last = nil -- the block written last, it gets the frame
 	self.recent = {}
@@ -693,6 +703,19 @@ function Evaluation:update(status, now)
 		if #self.recent > RECENT then
 			table.remove(self.recent, 1)
 		end
+		if self.count > 0 and self.cursor == self.size - 1 then -- a new round of the bar starts empty, its seconds count on
+			self.seconds, self.periods = {}, {}
+		end
+		self.count = self.count + 1
+		self.seconds[self.cursor] = tostring(self.count)
+		self.periods[self.cursor] = self.flipped
+		if self.flipped then
+			self.marked = self.cursor
+			self.flipped = nil
+		end
+		if self.bad and self.marked and self.periods[self.marked] then -- red before yellow
+			self.periods[self.marked] = { self.periods[self.marked][1], "r" }
+		end
 		self.history[self.cursor] = state -- one block per tick
 		self.last = self.cursor
 		self.cursor = (self.cursor - 1) % self.size
@@ -702,16 +725,29 @@ end
 -- the crypto period from the changes of the key in force, the same for every provider
 function Evaluation:updatePeriod(status, now)
 	local parity = status and status.parity
-	if parity ~= "even" and parity ~= "odd" then
-		return
+	local lead = status and status.lead
+	if lead ~= self.lead then -- negative only while the delay did not cover the word, set before its period begins
+		self.lead = lead
+		self.late = self.late or (lead ~= nil and lead < 0)
 	end
-	if self.parity and parity ~= self.parity then
-		if self.flips and now - self.flips[2] > GAP then
-			self.flips = nil
+	local flipped = false
+	if parity == "even" or parity == "odd" then
+		if self.parity and parity ~= self.parity then
+			if self.flips and now - self.flips[2] > GAP then
+				self.flips = nil
+			end
+			self.flips = self.flips and { self.flips[1], now, self.flips[3] + 1 } or { now, now, 1 }
+			self.flipped = { parity, self.late and "a" or "g" }
+			self.late, self.bad = false, false
+			flipped = true
 		end
-		self.flips = self.flips and { self.flips[1], now, self.flips[3] + 1 } or { now, now, 1 }
+		self.parity = parity
 	end
-	self.parity = parity
+	local noKey = status and status.noKey
+	if not flipped and noKey and self.noKey and noKey > self.noKey then -- not in the tick of the change: those can be the last of the period before
+		self.bad = true
+	end
+	self.noKey = noKey
 end
 
 -- seconds, once a whole period lay between two changes
@@ -812,9 +848,9 @@ local Layout = {
 	HISTORY_X1 = 1220,
 	HISTORY = 30,
 	HISTORY_HEIGHT = 38,
-	TEST = { 72, 612, 1148, 26 },
+	TEST = { 395, 528, 500, 22 }, -- in the middle of the title line of the bar
 	LEGEND_RIGHT = 1219,
-	LEGEND_Y = 529,
+	LEGEND_Y = 527.7, -- its larger text on the baseline of the title of the bar
 	LEGEND_BOX = 11,
 	LEGEND = { { "no data", 0x3d3d42 }, { "ok", 0x46d778 }, { "warning", 0xf0b428 }, { "disturbance", 0xe11423 } },
 	CHAIN_TITLES = { "Tuner", "dmxcsa", "Shadow", "Video/Audio" },
@@ -946,7 +982,7 @@ function Monitor.new()
 		page = label(Layout.PAGE, 20, WHITE, "center"),
 		pagehelp = label(Layout.PAGE_HELP, 20, WHITE),
 		subline = label(Layout.SUBLINE, 16, GREY),
-		test = label(Layout.TEST, 17, COLORS.a),
+		test = label(Layout.TEST, 15, COLORS.a, "center"),
 		author = label(Layout.AUTHOR, 14, GREY, "right"),
 	}
 	local pill = Layout.PILL
@@ -995,7 +1031,9 @@ function Monitor.new()
 		self.blocks[index] = { OX + scale(x + 2), OY + scale(Layout.HISTORY_Y + 70 - Layout.HISTORY_HEIGHT), math.max(2, scale(width - 6)), scale(Layout.HISTORY_HEIGHT) }
 	end
 	local first, last = self.blocks[0], self.blocks[Layout.HISTORY - 1]
-	self:region("history", first[1] - self.frame, first[2] - self.frame, last[1] + last[3] - first[1] + 2 * self.frame, first[4] + 2 * self.frame)
+	self.line = math.max(2, scale(1.3)) -- in the gap to the older block on its right, where the new period begins
+	local left, top = first[1] - scale(6), first[2] - scale(3) - 1
+	self:region("history", left, top, last[1] + last[3] + scale(6) - left, first[2] + first[4] + scale(16) - top)
 	-- the dots of the ring and the leds that reach into a text: in Enigma2 they lie on
 	-- top of it, here restoring the text's background would wipe them
 	self.overlaps = {}
@@ -1019,7 +1057,7 @@ end
 function Monitor:paintBackground()
 	n:PaintBox(OX, OY, scale(1280), scale(720), 0x00000000) -- the image is translucent, it must not blend with what was there
 	icon("bg", OX, OY)
-	drawText(string.format(tr("LAST %d SECONDS"), math.floor(Layout.HISTORY * INTERVAL)), self.labels.historytitle.x, self.labels.historytitle.y, self.labels.historytitle.w, self.labels.historytitle.h, 14, GREY)
+	drawText(string.format(tr("Last %d seconds"), math.floor(Layout.HISTORY * INTERVAL)), self.labels.historytitle.x, self.labels.historytitle.y, self.labels.historytitle.w, self.labels.historytitle.h, 14, GREY)
 	local author = self.labels.author
 	drawText(string.format("v%s  ·  original by keggy6893", VERSION), author.x, author.y, author.w, author.h, 14, GREY, "right")
 	-- the titles in the background, in the language set
@@ -1524,9 +1562,10 @@ function Monitor:updateHistory()
 	local evaluation = self.evaluation
 	local parts = {}
 	for index = 0, Layout.HISTORY - 1 do
-		parts[#parts + 1] = evaluation.history[index]
+		local period = evaluation.periods[index]
+		parts[#parts + 1] = evaluation.history[index] .. (evaluation.seconds[index] or "") .. (period and period[1] .. period[2] or "")
 	end
-	local key = table.concat(parts) .. tostring(evaluation.last)
+	local key = table.concat(parts, ",") .. tostring(evaluation.last)
 	if self.cache.history ~= key then
 		self.cache.history = key
 		self:clear("history")
@@ -1536,7 +1575,15 @@ function Monitor:updateHistory()
 		end
 		for index = 0, Layout.HISTORY - 1 do
 			local block = self.blocks[index]
-			box(block[1], block[2], block[3], block[4], COLORS[evaluation.history[index]])
+			local state = evaluation.history[index]
+			box(block[1], block[2], block[3], block[4], COLORS[state])
+			drawText(evaluation.seconds[index], block[1], block[2], block[3], block[4], 11, SECOND_COLORS[state], "center")
+			local period = evaluation.periods[index]
+			if period then -- yellow when the word came too late for the delay, red when it was wrong
+				local color = (period[2] == "a" or period[2] == "r") and COLORS[period[2]] or WHITE
+				box(block[1] + block[3] + scale(3) - math.floor(self.line / 2), block[2] - scale(3), self.line, block[4] + scale(9), color)
+				drawText(period[1], block[1] - scale(6), block[2] + block[4] + scale(2), block[3] + scale(12), scale(14), 11, color, "center")
+			end
 		end
 	end
 end

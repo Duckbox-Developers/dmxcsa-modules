@@ -123,8 +123,8 @@ msgstr "dmxcsa ist nicht geladen."
 msgid "Live descrambling"
 msgstr "Live-Entschlüsselung"
 
-msgid "LAST %d SECONDS"
-msgstr "LETZTE %d SEKUNDEN"
+msgid "Last %d seconds"
+msgstr "Letzte %d Sekunden"
 
 msgid "WARNING"
 msgstr "WARNUNG"
