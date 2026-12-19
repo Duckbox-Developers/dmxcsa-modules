@@ -266,3 +266,21 @@ msgstr "1 Sender"
 
 msgid "%d services"
 msgstr "%d Sender"
+
+msgid "packets dropped"
+msgstr "Pakete verworfen"
+
+msgid "%d× raised"
+msgstr "%d× angehoben"
+
+msgid "%s without CW"
+msgstr "%s ohne CW"
+
+msgid "%d %% capacity"
+msgstr "%d %% Kapazität"
+
+msgid "period %d s"
+msgstr "Periode %d s"
+
+msgid "Capacity %s Mbit/s"
+msgstr "Kapazität %s Mbit/s"

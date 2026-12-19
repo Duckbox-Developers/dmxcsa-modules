@@ -243,18 +243,20 @@ class Layout(object):
 	RING_TITLE = (115, 316, 230, 22)
 	PACKETS = (95, 343, 270, 24)
 	LIVE = (60, 458, 340, 30)
-	SERVICE = (420, 130, 530, 40)  # Left of the system line.
+	SERVICE = (420, 139, 530, 40)  # Left of the system line.
 	PAGE = (450, 60, 510, 40)  # Between the title and the status pill.
 	PAGE_ARROWS = (860, 646, 23, 16)  # Right of the colour keys, which keys the page takes, as a picture as not every skin font has the arrows.
 	PAGE_HELP = (891, 640, 164, 28)
-	SUBLINE = (420, 170, 800, 26)
+	SUBLINE = (420, 179, 800, 26)
 	CHAIN_X = 420
-	CHAIN_Y = 208
-	SOFTCAM_Y = 278.5  # The box of the softcam under the dmxcsa box, its picture starts with the arrow up.
+	CHAIN_Y = 217
+	CHAIN_HEIGHT = 70.5
+	SOFTCAM_Y = 287.5  # The box of the softcam under the dmxcsa box, as high as the chain, its picture starts with the arrow up.
+	SOFTCAM_ARROW = 20
 	CHAIN_WIDTH = 165
 	CHAIN_GAP = 40
 	ROWS_X = 420
-	ROWS_Y = 342
+	ROWS_Y = 405
 	ROWS_DX = 410
 	ROWS_DY = 58
 	HISTORY_Y = 532
@@ -269,7 +271,8 @@ class Layout(object):
 	LEGEND = (("no data", 0x3d3d42), ("ok", COLORS["g"]), ("warning", COLORS["a"]), ("disturbance", COLORS["r"]))
 	CHAIN_TITLES = ("Tuner", "dmxcsa", "Shadow", "Video/Audio")
 	ROLES = {"main": "Main picture", "pip": "PiP", "recording": "Recording", "stream": "Stream", "timeshift": "Timeshift", "dvr": "Stream/Recording"}
-	ROW_TITLES = ("BITRATE", "PACKETS/S", "DATA", "TOTAL PACKETS", "ERRORS", "DELAY")
+	ROW_TITLES = ("BITRATE", "PACKETS/S", "DATA", "TOTAL PACKETS")
+	FRAMES = (0, 2, 3)  # The boxes with a frame of their own colour, the one of dmxcsa stays red.
 	KEYS_Y = 642
 	KEYS = (("key_red", 0xe11423, 60), ("key_green", 0x46d778, 260), ("key_yellow", 0xf4c400, 460), ("key_blue", 0x3c78f0, 660))
 	AUTHOR = (900, 642, 320, 24)
@@ -375,7 +378,11 @@ class DmxcsaStatus(object):
 			"writes": number(path, "bytes"),  # Stands still while the module holds the path for a late CW.
 			"keys": " ".join(x for x in ("even", "odd") if number(path, x)),
 			"sections": ("path",),
-			"events": self.pathEvents(status, path)
+			"events": self.pathEvents(status, path),
+			"frontend": path.get("fe"),
+			"parity": path.get("key"),
+			"raised": number(path, "raised") if "raised" in path else None,
+			"decoders": path.get("dec", "")
 		})
 		delay = number(path, "delay")
 		result["delayMs"] = str(delay) if delay else ""
@@ -532,6 +539,9 @@ class DmxcsaStatus(object):
 			found = search(r"delay\s+(automatic|off|\d+\s*ms)", text)
 			if found:
 				status["delay"] = found.group(1).strip()
+		found = search(r"\bcsa\s+(\d+),\s*written\s+\d+\s*ms,\s*\d+\s+batches,\s*(\d+)\s+packets", full)
+		if found:  # The time the descrambler took and the packets it did, for all paths since the module came up.
+			status["csaMs"], status["csaPackets"] = int(found.group(1)), int(found.group(2))
 		found = search(r"\b(CSA-ALT|CSA|AES|DES)\b", text) or search(r"\b(CSA-ALT|CSA|AES|DES)\b", full)
 		if found:
 			status["algo"] = found.group(1)
@@ -708,6 +718,8 @@ class Evaluation(object):
 	BLOCK = 1  # Ticks in one history block.
 	SHORT = 0.5  # Seconds, a tick sooner than that after the last one says nothing about a standstill.
 	WORSE = "-gar"
+	MARK = 10  # Seconds a box keeps the colour of a problem, so that it does not flicker.
+	GAP = 60  # Seconds without a change of the key in force, after that the period is measured anew.
 
 	def __init__(self, size):
 		self.size = size
@@ -722,6 +734,11 @@ class Evaluation(object):
 		self.live = None
 		self.delta = {}
 		self.hold = 0
+		self.marks = {}  # The colour of a problem of each box and until when it stays.
+		self.raised = None
+		self.empty = 0  # Ticks in a row without packets from the tuner.
+		self.parity = None
+		self.flips = None  # First and last change of the key in force and how many.
 
 	def update(self, status):
 		now = time()
@@ -751,6 +768,8 @@ class Evaluation(object):
 		else:
 			self.hold = 0
 		self.previous = status
+		self.updateMarks(status, now)
+		self.updatePeriod(status, now)
 		if not (status and status["active"]):  # Nothing descrambled: the bar and its frame stand still, from the start on the first block.
 			if self.last is None:
 				self.last = self.cursor
@@ -764,6 +783,46 @@ class Evaluation(object):
 				self.blockTicks = 0
 				self.last = self.cursor
 				self.cursor = (self.cursor - 1) % self.size
+
+	def updatePeriod(self, status, now):  # The crypto period from the changes of the key in force, the same for every provider.
+		parity = status.get("parity") if status else None
+		if parity not in ("even", "odd"):
+			return
+		if self.parity and parity != self.parity:
+			if self.flips and now - self.flips[1] > self.GAP:
+				self.flips = None
+			self.flips = (self.flips[0], now, self.flips[2] + 1) if self.flips else (now, now, 1)
+		self.parity = parity
+
+	def period(self):  # Seconds, once a whole period lay between two changes.
+		return (self.flips[1] - self.flips[0]) / (self.flips[2] - 1) if self.flips and self.flips[2] > 1 else None
+
+	def updateMarks(self, status, now):  # Tuner without packets, the delay raised or packets dropped, noise or write errors for the decoder.
+		raised = status.get("raised") if status else None
+		if status and status["active"] and self.delta:
+			delta = self.delta
+			events = {}
+			self.empty = 0 if delta["scrambled"] else self.empty + 1
+			if self.empty > 2:
+				events[0] = "r"
+			if delta["dropped"]:
+				events[2] = "r"
+			elif raised is not None and self.raised is not None and raised > self.raised:
+				events[2] = "a"
+			if delta["writeErrors"]:
+				events[3] = "r"
+			elif delta["noKey"]:
+				events[3] = "a"
+			for index, color in events.items():
+				mark = self.marks.get(index)
+				if mark and mark[1] > now:
+					color = max(color, mark[0], key=self.WORSE.index)
+				self.marks[index] = (color, now + self.MARK)
+		self.raised = raised
+
+	def boxColor(self, index, active):
+		mark = self.marks.get(index)
+		return "d" if not active else mark[0] if mark and mark[1] > time() else "g"
 
 	def state(self, status):
 		if status is None:
@@ -966,9 +1025,11 @@ class DmxcsaMonitor(Screen):
 		self.ecmStamp = None
 		self.cache = {}
 		self.cpuPrevious = None
-		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)):
+		self.csa = []  # The time of the descrambler and its packets of the last ticks.
+		self.capacity = None  # What the descrambler could do on one core, in Mbit/s.
+		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)) + tuple("frame{0}".format(x) for x in Layout.FRAMES):
 			self[name] = Pixmap()
-		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(6)) + tuple("extra{0}".format(x) for x in range(6)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
+		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
 		self["ringtitle"] = Label(_("% descrambled"))
 		for index, text in enumerate(Layout.CHAIN_TITLES):
@@ -1041,23 +1102,27 @@ class DmxcsaMonitor(Screen):
 		for name, (x, y, w, h), size, color in (("service", Layout.SERVICE, 27, WHITE), ("subline", Layout.SUBLINE, 16, GREY), ("test", Layout.TEST, 17, COLORS["a"])):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "left"))
 		x, y = layout.chainX(1), Layout.SOFTCAM_Y
-		skin.append(pixmap % ("softcam", scale(x), scale(y), scale(165.5), scale(52), 1))
-		skin.append(pixmap % ("softcamled", scale(x + Layout.CHAIN_WIDTH - 18), scale(y + 19), scale(10), scale(10), 2))
-		skin.append(label % ("softcamname", scale(x + 7), scale(y + 15), scale(60), scale(14), scale(10), GREY, "left"))
-		skin.append(label % ("softcamvalue", scale(x + 4), scale(y + 14), scale(Layout.CHAIN_WIDTH - 8), scale(22), scale(17), COLORS["g"], "center"))
-		skin.append(label % ("softcamtitle", scale(x + 4), scale(y + 33), scale(Layout.CHAIN_WIDTH - 8), scale(16), scale(12), GREY, "center"))
+		skin.append(pixmap % ("softcam", scale(x), scale(y), scale(165.5), scale(Layout.SOFTCAM_ARROW + Layout.CHAIN_HEIGHT), 1))
+		y += Layout.SOFTCAM_ARROW  # Inside the same as the boxes of the chain.
+		skin.append(pixmap % ("softcamled", scale(x + Layout.CHAIN_WIDTH - 18), scale(y + 8), scale(10), scale(10), 2))
+		skin.append((label % ("softcamname", scale(x + 7), scale(y + 3), scale(80), scale(16), scale(11), GREY, "left")).replace("Regular;", bold + ";"))
+		skin.append(label % ("softcamvalue", scale(x + 4), scale(y + 15), scale(Layout.CHAIN_WIDTH - 8), scale(26), scale(19), WHITE, "center"))
+		skin.append(label % ("softcamtitle", scale(x + 4), scale(y + 39), scale(Layout.CHAIN_WIDTH - 8), scale(18), scale(12), GREY, "center"))
 		x, y, w, h = Layout.PAGE
 		skin.append(label % ("page", scale(x), scale(y), scale(w), scale(h), scale(20), WHITE, "center"))
 		x, y, w, h = Layout.PAGE_ARROWS
 		skin.append(pixmap % ("pagearrows", scale(x), scale(y), scale(w), scale(h), 2))
 		x, y, w, h = Layout.PAGE_HELP
 		skin.append(label % ("pagehelp", scale(x), scale(y), scale(w), scale(h), scale(20), WHITE, "left"))
-		for index in range(4):
+		for index in range(4):  # The type small in the corner, the node large, what it does below.
 			x = layout.chainX(index)
-			skin.append(label % ("node{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 8), scale(Layout.CHAIN_WIDTH - 8), scale(36), scale(19), WHITE, "center"))
+			if index in Layout.FRAMES:
+				skin.append(pixmap % ("frame{0}".format(index), scale(x), scale(Layout.CHAIN_Y), scale(165.5), scale(Layout.CHAIN_HEIGHT), 1))
+			skin.append((label % ("nodetitle{0}".format(index), scale(x + 7), scale(Layout.CHAIN_Y + 3), scale(Layout.CHAIN_WIDTH - 30), scale(16), scale(11), 0xaa787d if index == 1 else GREY, "left")).replace("Regular;", bold + ";"))
+			skin.append(label % ("node{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 15), scale(Layout.CHAIN_WIDTH - 8), scale(26), scale(19), WHITE, "center"))
+			skin.append(label % ("nodeinfo{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 39), scale(Layout.CHAIN_WIDTH - 8), scale(18), scale(12), 0xaa787d if index == 1 else GREY, "center"))
 			skin.append(pixmap % ("led{0}".format(index), scale(x + Layout.CHAIN_WIDTH - 18), scale(Layout.CHAIN_Y + 8), scale(10), scale(10), 2))
-			skin.append(label % ("nodetitle{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 34), scale(Layout.CHAIN_WIDTH - 8), scale(20), scale(15), GREY, "center"))
-		for index in range(6):
+		for index in range(len(Layout.ROW_TITLES)):
 			x, y = layout.rowXY(index)
 			skin.append(label % ("value{0}".format(index), scale(x + 16), scale(y + 16), scale(250), scale(30), scale(23), WHITE, "left"))
 			skin.append(label % ("extra{0}".format(index), scale(x + 200), scale(y + 20), scale(180), scale(24), scale(14), GREY, "right"))
@@ -1138,6 +1203,7 @@ class DmxcsaMonitor(Screen):
 	def refresh(self):  # A page for each path of the module, the one of the main picture always first.
 		status = dmxcsaStatus.read()
 		paths = dmxcsaStatus.readPaths() if status else None
+		self.updateCapacity(status)
 		if paths is not None:  # The sound of the main picture on a path of its own (DreamNextGen) is no service of its own.
 			paths = [x for x in paths if x.get("role") != "audio"]
 		self.paths = None if paths is None else len(paths)
@@ -1195,6 +1261,16 @@ class DmxcsaMonitor(Screen):
 		if self.page not in evaluations:
 			self.page = "main"
 
+	def updateCapacity(self, status):  # From the time the descrambler took over the last ticks, what it could do on one core.
+		sample = (status.get("csaMs"), status.get("csaPackets")) if status else (None, None)
+		if sample[0] is None or (self.csa and (sample[0] < self.csa[-1][0] or sample[1] < self.csa[-1][1])):
+			self.csa = []
+		if sample[0] is not None:
+			self.csa = (self.csa + [sample])[-6:]
+			milliseconds, packets = self.csa[-1][0] - self.csa[0][0], self.csa[-1][1] - self.csa[0][1]
+			if milliseconds >= 20 and packets:  # Below that a millisecond more or less moves it too much.
+				self.capacity = packets * 188 * 8 / (milliseconds / 1000.0) / 1e6
+
 	def setPixmap(self, widget, name):
 		if self.cache.get(widget) != name:
 			self.cache[widget] = name
@@ -1251,17 +1327,28 @@ class DmxcsaMonitor(Screen):
 				self.setPixmap("ring{0}".format(index), "dot_d")
 			for widget, value in (("percent", "–"), ("packets", ""), ("live", "")):
 				self.setText(widget, value)
-			for index in range(6):
+			for index in range(len(Layout.ROW_TITLES)):
 				self.setText("value{0}".format(index), "–")
 				self.setText("extra{0}".format(index), "")
 			nodes = ("–", _("off"), "–", _("Decoder"))
 		else:
 			self.updateCounters(status, evaluation, color, active)
-			sink = _("Decoder") if decoder else _("Reader")
+			numbers = [x for x in status.get("decoders", "").split(",") if x.isdigit()]
+			sink = ("{0} {1}".format(_("Decoder"), " + ".join(numbers)) if numbers else _("Decoder")) if decoder else _("Reader")
 			nodes = (status["source"] or "–", status["algo"] or "CSA", status["target"] or "–", sink) if active else ("–", _("ready") if status["enabled"] else _("off"), "–", sink)
+		infos = self.nodeInfos(status, evaluation) if active else ("", "", "", "")
 		for index, node in enumerate(nodes):
 			self.setText("node{0}".format(index), node)
-			self.setPixmap("led{0}".format(index), "led_{0}".format((color if color != 'd' else 'g') if active else 'd'))
+			self.setText("nodeinfo{0}".format(index), infos[index])
+			if index in Layout.FRAMES:
+				boxColor = evaluation.boxColor(index, active)
+				self.setPixmap("frame{0}".format(index), "box_{0}".format(boxColor))
+				self.setPixmap("led{0}".format(index), "led_{0}".format(boxColor))
+				problem = boxColor in ("a", "r")  # The node and the line below in the colour of the frame, the corner stays.
+				self.setColor("node{0}".format(index), COLORS[boxColor] if problem else WHITE)
+				self.setColor("nodeinfo{0}".format(index), COLORS[boxColor] if problem else GREY)
+			else:
+				self.setPixmap("led{0}".format(index), "led_{0}".format((color if color != 'd' else 'g') if active else 'd'))
 		for index, state in enumerate(evaluation.history):
 			self.setColor("history{0}".format(index), COLORS[state], background=True)
 		if evaluation.last is None:
@@ -1272,6 +1359,26 @@ class DmxcsaMonitor(Screen):
 		self.updateEcm(status, active, key)
 		self.updateTest(status)
 		self.updateSystem(status)
+
+	def nodeInfos(self, status, evaluation):  # What each box of the chain adds below its node, from fields older modules do not have.
+		frontend = status.get("frontend") or ""
+		tuner = "Tuner {0}".format(chr(65 + int(frontend))) if frontend.isdigit() else ""
+		parts = []
+		interval = evaluation.interval
+		if self.capacity and interval and 0.3 <= interval <= 30 and "descrambled" in evaluation.delta:  # This service of what the box can descramble.
+			parts.append(_("%d %% capacity") % int(round(100 * evaluation.delta["descrambled"] * 188 * 8 / interval / 1e6 / self.capacity)))
+		period = evaluation.period()
+		if period:
+			parts.append(_("period %d s") % int(round(period)))
+		descrambler = " · ".join(parts)  # Single spaces, the line is tight.
+		shadow = ""
+		if status["delayMs"]:
+			shadow = "+{0} ms".format(status["delayMs"])
+			if status["delay"] == "automatic" and status.get("raised"):
+				shadow = "{0}  ·  {1}".format(shadow, _("%d× raised") % status["raised"])
+		noise = _("%s without CW") % Format.thousands(status["noKey"]) if status["noKey"] else ""  # Once there were some, they stay for this service.
+		decoder = "  ·  ".join(x for x in (status["video"], noise) if x)
+		return tuner, descrambler, shadow, decoder
 
 	def updateTest(self, status):
 		waiting, target = dmxcsaConfig.testWaiting()
@@ -1289,7 +1396,9 @@ class DmxcsaMonitor(Screen):
 		self.setPixmap("softcam", "softcam_{0}".format(color))
 		self.setPixmap("softcamled", "led_{0}".format(color))
 		self.setText("softcamvalue", "–" if milliseconds is None else "{0} ms".format(milliseconds))
-		self.setColor("softcamvalue", GREY if color == "d" else COLORS[color])
+		problem = color in ("a", "r")  # Coloured only on a problem, like the boxes of the chain.
+		self.setColor("softcamvalue", COLORS[color] if problem else WHITE if color == "g" else GREY)
+		self.setColor("softcamtitle", COLORS[color] if problem else GREY)
 		self.setText("softcamname", dmxcsaStatus.softcamName() or "")
 		self.updateEcmTitle(reader, None if caid is None else "{0:04X}".format(caid))
 
@@ -1310,13 +1419,13 @@ class DmxcsaMonitor(Screen):
 	def updateCounters(self, status, evaluation, color, active):
 		delta = evaluation.delta
 		hint = ""
-		if delta.get("noKey", 0) > 3:
-			hint = "   ·   {0}".format(_('packets without CW'))
-		elif delta.get("writeErrors", 0):
+		if delta.get("writeErrors", 0):
 			hint = "   ·   {0}".format(_('write errors'))
-		parts = ["dmxcsa {0}".format(status['version'] or '?'), status["algo"] or "–", "{0}: {1}".format(_('CWs'), ' + '.join(status['keys'].split()) or '–'), _("ACTIVE") if active else _("READY")]
-		if active and status["video"]:
-			parts.append(status["video"])
+		elif delta.get("dropped", 0):
+			hint = "   ·   {0}".format(_('packets dropped'))
+		elif delta.get("noKey", 0) > 3:
+			hint = "   ·   {0}".format(_('packets without CW'))
+		parts = ["dmxcsa {0}".format(status['version'] or '?'), _("ACTIVE") if active else _("READY")]  # Algorithm, CWs and picture stand in the boxes.
 		self.setText("subline", "{0}{1}".format('   ·   '.join(parts), hint))
 		percent = Format.percent(status["descrambled"], status["scrambled"])
 		ringColor = color if color in ("a", "r") else "g" if percent is None or percent >= 99.9 else "a" if percent >= 98.0 else "r"
@@ -1326,7 +1435,7 @@ class DmxcsaMonitor(Screen):
 		self.setText("percent", Format.percentText(percent))
 		self.setText("packets", "{0} / {1}".format(Format.thousands(status['descrambled']), Format.thousands(status['scrambled'])) if status["scrambled"] else _("0 scrambled packets"))
 		self.setColor("packets", COLORS[ringColor])
-		self.setText("live", "LIVE {0} s:  {1} %".format(self.INTERVAL // 1000, Format.percentText(evaluation.live)) if evaluation.live is not None else "LIVE {0} s:  –".format(self.INTERVAL // 1000))
+		self.setText("live", "Live {0}s:  {1} %".format(self.INTERVAL // 1000, Format.percentText(evaluation.live)) if evaluation.live is not None else "Live {0}s:  –".format(self.INTERVAL // 1000))
 		interval = evaluation.interval or self.INTERVAL / 1000.0
 		if interval < 0.3 or interval > 30:
 			interval = self.INTERVAL / 1000.0
@@ -1337,27 +1446,11 @@ class DmxcsaMonitor(Screen):
 			perSecond = ("{0} /s".format(Format.thousands(int(round(packets / interval)))), "")
 		else:
 			rate = perSecond = ("–", "")
-		errors = status["writeErrors"] + status["dropped"]
-		if delta.get("writeErrors", 0) or delta.get("dropped", 0):
-			errorText, errorColor = _("disturbance now"), COLORS["r"]
-		else:
-			errorText, errorColor = _("none") if errors == 0 else _("in total"), COLORS["g"]
-		mode = status["delay"].lower()
-		if status["delayMs"]:
-			delay = ("{0} ms".format(status['delayMs']), _("automatic") if "auto" in mode else _("fixed"))
-		elif "auto" in mode:
-			delay = (_("Automatic"), "")
-		elif mode in ("off", "0"):
-			delay = (_("Off"), "")
-		else:
-			delay = (status["delay"][:20] or "–", "")
 		values = (
 			(rate[0], rate[1], COLORS["g"], GREY),
 			(perSecond[0], perSecond[1], COLORS["g"], GREY),
 			(Format.size(status["descrambled"] * 188), Format.growth(packets * 188), WHITE, COLORS["g"]),
-			(Format.thousands(status["descrambled"]), _("descrambled"), COLORS["g"], COLORS["g"]),
-			(Format.thousands(errors), errorText, errorColor, errorColor),
-			(delay[0], delay[1], WHITE, GREY)
+			(Format.thousands(status["descrambled"]), _("descrambled"), COLORS["g"], COLORS["g"])
 		)
 		for index, (value, extra, valueColor, extraColor) in enumerate(values):
 			self.setText("value{0}".format(index), value)
@@ -1376,6 +1469,8 @@ class DmxcsaMonitor(Screen):
 				cpuText = "{0} %".format(int(round(100.0 * (elapsed - (idle - self.cpuPrevious[1])) / elapsed)))
 		self.cpuPrevious = (total, idle) if total is not None else None
 		parts = ["CPU {0}".format(cpuText), "dmxcsa {0}".format(moduleText)]
+		if self.capacity:  # Of the whole box, the same on every page.
+			parts.append(_("Capacity %s Mbit/s") % Format.thousands(int(round(self.capacity))))
 		if ram is not None:
 			parts.append(_("RAM %s free") % Format.size(ram))
 		self.setText("sysinfo", "   ·   ".join(parts))

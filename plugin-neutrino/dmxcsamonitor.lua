@@ -306,6 +306,9 @@ local function parse(text)
 			end
 		end
 	end
+	-- the time the descrambler took and the packets it did, for all paths since the module came up
+	local csaMs, csaPackets = full:match("csa%s+(%d+),%s*written%s+%d+%s*ms,%s*%d+%s+batches,%s*(%d+)%s+packets")
+	status.csaMs, status.csaPackets = tonumber(csaMs), tonumber(csaPackets)
 	status.algo = algorithm(text) or algorithm(full) or ""
 	local even, odd = text:match("words%s+even%s+(%d+),%s*odd%s+(%d+)")
 	if even then
@@ -438,6 +441,10 @@ local function pathStatus(status, path, shadows)
 	result.keys = table.concat(keys, " ")
 	result.sections = "path"
 	result.events = pathEvents(status, path)
+	result.frontend = path.fe
+	result.parity = path.key
+	result.raised = path.raised and number(path, "raised") or nil
+	result.decoders = path.dec or ""
 	local delay = number(path, "delay")
 	result.delayMs = delay > 0 and tostring(delay) or ""
 	result.delay = delay == 0 and "off" or path.auto == "1" and "automatic" or "fixed"
@@ -604,6 +611,8 @@ local RECENT = 10 -- ticks the status pill looks back on
 local HOLD = 2 -- quiet ticks before a service counts as ended
 local SHORT = 0.5 -- seconds, a tick sooner than that after the last one says nothing about a standstill
 local WORSE = "-gar"
+local MARK = 10 -- seconds a box keeps the colour of a problem, so that it does not flicker
+local GAP = 60 -- seconds without a change of the key in force, after that the period is measured anew
 
 local function worse(a, b)
 	return WORSE:find(b, 1, true) > WORSE:find(a, 1, true) and b or a
@@ -624,6 +633,10 @@ function Evaluation.new(size)
 	self.recent = {}
 	self.delta = {}
 	self.hold = 0
+	self.marks = {} -- the colour of a problem of each box and until when it stays
+	self.empty = 0 -- ticks in a row without packets from the tuner
+	self.parity = nil
+	self.flips = nil -- first and last change of the key in force and how many
 	return self
 end
 
@@ -666,6 +679,8 @@ function Evaluation:update(status, now)
 		self.hold = 0
 	end
 	self.previous = status
+	self:updateMarks(status, now)
+	self:updatePeriod(status, now)
 	if not (status and status.active) then -- nothing descrambled: the bar and its frame stand still, from the start on the first block
 		if self.last == nil then
 			self.last = self.cursor
@@ -680,6 +695,65 @@ function Evaluation:update(status, now)
 		self.last = self.cursor
 		self.cursor = (self.cursor - 1) % self.size
 	end
+end
+
+-- the crypto period from the changes of the key in force, the same for every provider
+function Evaluation:updatePeriod(status, now)
+	local parity = status and status.parity
+	if parity ~= "even" and parity ~= "odd" then
+		return
+	end
+	if self.parity and parity ~= self.parity then
+		if self.flips and now - self.flips[2] > GAP then
+			self.flips = nil
+		end
+		self.flips = self.flips and { self.flips[1], now, self.flips[3] + 1 } or { now, now, 1 }
+	end
+	self.parity = parity
+end
+
+-- seconds, once a whole period lay between two changes
+function Evaluation:period()
+	return self.flips and self.flips[3] > 1 and (self.flips[2] - self.flips[1]) / (self.flips[3] - 1) or nil
+end
+
+-- tuner without packets, the delay raised or packets dropped, noise or write errors for the decoder
+function Evaluation:updateMarks(status, now)
+	local raised = status and status.raised
+	local delta = self.delta
+	if status and status.active and delta.scrambled then
+		local events = {}
+		self.empty = delta.scrambled > 0 and 0 or self.empty + 1
+		if self.empty > 2 then
+			events[0] = "r"
+		end
+		if delta.dropped > 0 then
+			events[2] = "r"
+		elseif raised and self.raised and raised > self.raised then
+			events[2] = "a"
+		end
+		if delta.writeErrors > 0 then
+			events[3] = "r"
+		elseif delta.noKey > 0 then
+			events[3] = "a"
+		end
+		for index, color in pairs(events) do
+			local mark = self.marks[index]
+			if mark and mark[2] > now then
+				color = worse(color, mark[1])
+			end
+			self.marks[index] = { color, now + MARK }
+		end
+	end
+	self.raised = raised
+end
+
+function Evaluation:boxColor(index, active, now)
+	local mark = self.marks[index]
+	if not active then
+		return "d"
+	end
+	return mark and mark[2] > now and mark[1] or "g"
 end
 
 function Evaluation:state(status)
@@ -715,18 +789,20 @@ local Layout = {
 	RING_TITLE = { 115, 307, 230, 22 },
 	PACKETS = { 95, 333, 270, 24 },
 	LIVE = { 60, 458, 340, 30 },
-	SERVICE = { 420, 130, 530, 40 }, -- left of the system line
+	SERVICE = { 420, 139, 530, 40 }, -- left of the system line
 	PAGE = { 450, 60, 510, 40 }, -- between the title and the status pill
 	PAGE_ARROWS = { 860, 646, 23, 16 }, -- right of the colour keys, which keys the page takes, as a picture as not every font has the arrows
 	PAGE_HELP = { 891, 640, 164, 28 },
-	SUBLINE = { 420, 170, 800, 26 },
+	SUBLINE = { 420, 179, 800, 26 },
 	CHAIN_X = 420,
-	CHAIN_Y = 208,
-	SOFTCAM_Y = 278.5, -- the box of the softcam under the dmxcsa box, its picture starts with the arrow up
+	CHAIN_Y = 217,
+	CHAIN_HEIGHT = 70.5,
+	SOFTCAM_Y = 287.5, -- the box of the softcam under the dmxcsa box, as high as the chain, its picture starts with the arrow up
+	SOFTCAM_ARROW = 20,
 	CHAIN_WIDTH = 165,
 	CHAIN_GAP = 40,
 	ROWS_X = 420,
-	ROWS_Y = 342,
+	ROWS_Y = 405,
 	ROWS_DX = 410,
 	ROWS_DY = 58,
 	HISTORY_Y = 532,
@@ -741,7 +817,8 @@ local Layout = {
 	LEGEND = { { "no data", 0x3d3d42 }, { "ok", 0x46d778 }, { "warning", 0xf0b428 }, { "disturbance", 0xe11423 } },
 	CHAIN_TITLES = { "Tuner", "dmxcsa", "Shadow", "Video/Audio" },
 	ROLES = { main = "Main picture", pip = "PiP", dvr = "Stream/Recording" },
-	ROW_TITLES = { "BITRATE", "PACKETS/S", "DATA", "TOTAL PACKETS", "ERRORS", "DELAY" },
+	ROW_TITLES = { "BITRATE", "PACKETS/S", "DATA", "TOTAL PACKETS" },
+	FRAMES = { [0] = true, [2] = true, [3] = true }, -- the boxes with a frame of their own colour, the one of dmxcsa stays red
 	KEYS_Y = 642,
 	KEYS = { { "red", 0xe11423, 60 }, { "green", 0x46d778, 260 }, { "yellow", 0xf4c400, 460 }, { "blue", 0x3c78f0, 660 } },
 	AUTHOR = { 900, 642, 320, 24 },
@@ -763,8 +840,8 @@ local OX, OY = origin(1280, 720)
 
 local fonts = {}
 
-local function font(size) -- a font of the size Enigma2 calls Regular;size
-	local entry = fonts[size]
+local function font(size, bold) -- a font of the size Enigma2 calls Regular;size, or Bold;size
+	local entry = fonts[size .. (bold and "b" or "")]
 	if not entry then
 		-- Neutrino picks the largest size that fits dx and dy. The height of its fonts
 		-- runs well above their size, so the size is taken from the width of ten
@@ -772,18 +849,18 @@ local function font(size) -- a font of the size Enigma2 calls Regular;size
 		-- refuses more than the screen's width or 100 pixels of height.
 		local pixels = size * factor
 		local width = math.min(SCREEN.X_RES, math.floor(pixels * 5.6 + 0.5))
-		local id, problem = n:getDynFont(width, math.min(100, math.floor(pixels * 2 + 0.5)), "0123456789")
+		local id, problem = n:getDynFont(width, math.min(100, math.floor(pixels * 2 + 0.5)), "0123456789", bold and 1 or 0)
 		if not id then
 			print(string.format("[dmxcsamonitor] no font of %d pixels (%s), using the menu font", math.floor(pixels + 0.5), tostring(problem)))
 		end
 		entry = id and { true, id } or { false, FONT.MENU }
-		fonts[size] = entry
+		fonts[size .. (bold and "b" or "")] = entry
 	end
 	return entry
 end
 
-local function textWidth(size, text)
-	local entry = font(size)
+local function textWidth(size, text, bold)
+	local entry = font(size, bold)
 	if entry[1] then
 		return n:getRenderWidth(true, entry[2], text)
 	end
@@ -791,18 +868,18 @@ local function textWidth(size, text)
 end
 
 -- the text inside the box x, y, w, h (screen pixels), vertically centred
-local function drawText(text, x, y, w, h, size, color, align)
+local function drawText(text, x, y, w, h, size, color, align, bold)
 	if text == nil or text == "" then
 		return
 	end
 	if align == "right" then
-		local width = textWidth(size, text)
+		local width = textWidth(size, text, bold)
 		if width < w then
 			x, w = x + w - width, width
 		end
 	end
 	local center = align == "center" and 1 or 0 -- Neutrino centres with the width of the real glyphs
-	local entry = font(size)
+	local entry = font(size, bold)
 	if entry[1] then
 		n:RenderString(true, entry[2], text, x, y + h, OPAQUE + color, w, h, center)
 	else
@@ -873,32 +950,32 @@ function Monitor.new()
 	local pill = Layout.PILL
 	self.labels.pilltext = label({ pill[1] + 36, pill[2], pill[3] - 50, pill[4] }, 20, WHITE, "center") -- centered in the room right of the dot
 	local softcamX = Layout.CHAIN_X + Layout.CHAIN_WIDTH + Layout.CHAIN_GAP
-	self.labels.softcamname = label({ softcamX + 7, Layout.SOFTCAM_Y + 15, 60, 14 }, 10, GREY, "left")
-	self.labels.softcamvalue = label({ softcamX + 4, Layout.SOFTCAM_Y + 14, Layout.CHAIN_WIDTH - 8, 22 }, 17, COLORS.g, "center")
-	self.labels.softcamtitle = label({ softcamX + 4, Layout.SOFTCAM_Y + 33, Layout.CHAIN_WIDTH - 8, 16 }, 12, GREY, "center")
-	for index = 0, 3 do
+	local softcamY = Layout.SOFTCAM_Y + Layout.SOFTCAM_ARROW -- inside the same as the boxes of the chain
+	self.labels.softcamname = label({ softcamX + 7, softcamY + 3, 80, 16 }, 11, GREY, "left")
+	self.labels.softcamvalue = label({ softcamX + 4, softcamY + 15, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
+	self.labels.softcamtitle = label({ softcamX + 4, softcamY + 39, Layout.CHAIN_WIDTH - 8, 18 }, 12, GREY, "center")
+	for index = 0, 3 do -- the type small in the corner, the node large, what it does below; drawn with the box
 		local x = Layout.CHAIN_X + index * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
-		self.labels["node" .. index] = label({ x + 4, Layout.CHAIN_Y + 8, Layout.CHAIN_WIDTH - 8, 36 }, 19, WHITE, "center")
-		if index == 3 then -- a decoder or a reader, as the page tells
-			self.labels.nodetitle3 = label({ x + 4, Layout.CHAIN_Y + 34, Layout.CHAIN_WIDTH - 8, 20 }, 15, GREY, "center")
-		end
-		self:region("led" .. index, OX + scale(x + Layout.CHAIN_WIDTH - 18), OY + scale(Layout.CHAIN_Y + 8), scale(10) + 1, scale(10) + 1)
+		self.labels["chaintitle" .. index] = label({ x + 7, Layout.CHAIN_Y + 3, Layout.CHAIN_WIDTH - 30, 16 }, 11, index == 1 and 0xaa787d or GREY, "left")
+		self.labels["chainnode" .. index] = label({ x + 4, Layout.CHAIN_Y + 15, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
+		self.labels["chaininfo" .. index] = label({ x + 4, Layout.CHAIN_Y + 39, Layout.CHAIN_WIDTH - 8, 18 }, 12, index == 1 and 0xaa787d or GREY, "center")
+		self:region("chain" .. index, OX + scale(x), OY + scale(Layout.CHAIN_Y), scale(165.5) + 1, scale(Layout.CHAIN_HEIGHT) + 1)
 	end
-	for index = 0, 5 do
+	for index = 0, #Layout.ROW_TITLES - 1 do
 		local x = Layout.ROWS_X + index % 2 * Layout.ROWS_DX
 		local y = Layout.ROWS_Y + math.floor(index / 2) * Layout.ROWS_DY
 		self.labels["value" .. index] = label({ x + 16, y + 16, 250, 30 }, 23, WHITE)
 		self.labels["extra" .. index] = label({ x + 200, y + 20, 180, 24 }, 14, GREY, "right")
 	end
 	for name, entry in pairs(self.labels) do
-		if name ~= "pilltext" and not name:find("^softcam") then -- the texts of the pill and the softcam box go with their picture
+		if name ~= "pilltext" and not name:find("^softcam") and not name:find("^chain") then -- the texts of the pill and the boxes go with their picture
 			self:region(name, entry.x, entry.y, entry.w, entry.h)
 		end
 	end
 	self:region("pill", OX + scale(pill[1]), OY + scale(pill[2]), scale(pill[3]), scale(pill[4]))
 	local arrows = Layout.PAGE_ARROWS
 	self:region("pagearrows", OX + scale(arrows[1]), OY + scale(arrows[2]), scale(arrows[3]) + 1, scale(arrows[4]) + 1)
-	self:region("softcam", OX + scale(softcamX), OY + scale(Layout.SOFTCAM_Y), scale(165.5) + 1, scale(52) + 1)
+	self:region("softcam", OX + scale(softcamX), OY + scale(Layout.SOFTCAM_Y), scale(165.5) + 1, scale(Layout.SOFTCAM_ARROW + Layout.CHAIN_HEIGHT) + 1)
 	self.dots = {}
 	for index = 0, Layout.RING_DOTS - 1 do
 		local angle = math.rad(index * 360.0 / Layout.RING_DOTS - 90)
@@ -945,10 +1022,6 @@ function Monitor:paintBackground()
 	-- the titles in the background, in the language set
 	local ring = Layout.RING_TITLE
 	drawText(tr("% descrambled"), OX + scale(ring[1]), OY + scale(ring[2]), scale(ring[3]), scale(ring[4]), 17, GREY, "center")
-	for index = 1, 3 do
-		local x = Layout.CHAIN_X + (index - 1) * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
-		drawText(Layout.CHAIN_TITLES[index], OX + scale(x + 4), OY + scale(Layout.CHAIN_Y + 34), scale(Layout.CHAIN_WIDTH - 8), scale(20), 15, GREY, "center")
-	end
 	for index, text in ipairs(Layout.ROW_TITLES) do
 		local x = Layout.ROWS_X + (index - 1) % 2 * Layout.ROWS_DX
 		local y = Layout.ROWS_Y + math.floor((index - 1) / 2) * Layout.ROWS_DY
@@ -1034,6 +1107,26 @@ function Monitor:setIcon(name, image)
 	end
 end
 
+-- a box of the chain with its frame, led and texts; the node and the line below in the colour of a problem
+function Monitor:setChain(index, color, title, node, info)
+	local problem = color == "a" or color == "r"
+	local key = color .. "\0" .. title .. "\0" .. node .. "\0" .. info
+	if self.cache["chain" .. index] ~= key then
+		self.cache["chain" .. index] = key
+		self:clear("chain" .. index)
+		local region = self.regions["chain" .. index]
+		if Layout.FRAMES[index] then
+			icon("box_" .. color, region.x, region.y)
+		end
+		local entryTitle, entryNode, entryInfo = self.labels["chaintitle" .. index], self.labels["chainnode" .. index], self.labels["chaininfo" .. index]
+		drawText(title, entryTitle.x, entryTitle.y, entryTitle.w, entryTitle.h, entryTitle.size, entryTitle.color, "left", true)
+		drawText(node, entryNode.x, entryNode.y, entryNode.w, entryNode.h, entryNode.size, problem and COLORS[color] or WHITE, "center")
+		drawText(info, entryInfo.x, entryInfo.y, entryInfo.w, entryInfo.h, entryInfo.size, problem and COLORS[color] or entryInfo.color, "center")
+		local x = Layout.CHAIN_X + index * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
+		icon("led_" .. color, OX + scale(x + Layout.CHAIN_WIDTH - 18), OY + scale(Layout.CHAIN_Y + 8))
+	end
+end
+
 function Monitor:setPill(color, text)
 	local key = color .. text
 	if self.cache.pill ~= key then
@@ -1111,9 +1204,30 @@ function Monitor:pollEcm()
 end
 
 -- a page for each path of the module, the one of the main picture always first
+-- from the time the descrambler took over the last ticks, what it could do on one core, in Mbit/s
+function Monitor:updateCapacity(status)
+	local ms, packets = status and status.csaMs, status and status.csaPackets
+	local last = self.csa and self.csa[#self.csa]
+	if not ms or not self.csa or (last and (ms < last[1] or packets < last[2])) then
+		self.csa = {}
+	end
+	if ms then
+		self.csa[#self.csa + 1] = { ms, packets }
+		if #self.csa > 6 then
+			table.remove(self.csa, 1)
+		end
+		local first, newest = self.csa[1], self.csa[#self.csa]
+		local spent, done = newest[1] - first[1], newest[2] - first[2]
+		if spent >= 20 and done > 0 then -- below that a millisecond more or less moves it too much
+			self.capacity = done * 188 * 8 / (spent / 1000.0) / 1e6
+		end
+	end
+end
+
 function Monitor:refresh()
 	local status = readStatus()
 	local paths = status and readPaths()
+	self:updateCapacity(status)
 	local current = self:serviceName()
 	local pages = {}
 	if paths then -- the sound of the main picture on a path of its own (DreamNextGen) is no service of its own
@@ -1252,7 +1366,14 @@ function Monitor:update()
 	end
 	self:setText("subtitle", subtitle)
 	local sink = role == "dvr" and tr("Reader") or tr("Decoder")
-	self:setText("nodetitle3", role == "dvr" and tr(Layout.ROLES.dvr) or tr("Video/Audio"))
+	if role ~= "dvr" and status and status.decoders and status.decoders ~= "" then -- the decoders of the path, from fields older modules do not have
+		local numbers = {}
+		for number in status.decoders:gmatch("%d+") do
+			numbers[#numbers + 1] = number
+		end
+		sink = sink .. " " .. table.concat(numbers, " + ")
+	end
+	local titles = { tr("Tuner"), "dmxcsa", tr("Shadow"), role == "dvr" and tr(Layout.ROLES.dvr) or tr("Video/Audio") }
 	local active = status ~= nil and status.active
 	local nodes
 	if status == nil then
@@ -1263,7 +1384,7 @@ function Monitor:update()
 		self:setText("percent", "–")
 		self:setText("packets", "")
 		self:setText("live", "")
-		for index = 0, 5 do
+		for index = 0, #Layout.ROW_TITLES - 1 do
 			self:setText("value" .. index, "–")
 			self:setText("extra" .. index, "")
 		end
@@ -1276,14 +1397,46 @@ function Monitor:update()
 			nodes = { "–", status.enabled and tr("ready") or tr("off"), "–", sink }
 		end
 	end
+	local infos = active and self:nodeInfos(status, evaluation) or { "", "", "", "" }
+	local now = self.now or os.time()
 	for index, node in ipairs(nodes) do
-		self:setText("node" .. (index - 1), node)
-		self:setIcon("led" .. (index - 1), "led_" .. (active and (color ~= "d" and color or "g") or "d"))
+		local boxColor = Layout.FRAMES[index - 1] and evaluation:boxColor(index - 1, active, now) or (active and (color ~= "d" and color or "g") or "d")
+		self:setChain(index - 1, boxColor, titles[index], node, infos[index])
 	end
 	self:updateEcm(status, active, page.key)
 	self:updateHistory()
 	self:updateTest(status)
 	self:updateSystem(status)
+end
+
+-- what each box of the chain adds below its node, from fields older modules do not have
+function Monitor:nodeInfos(status, evaluation)
+	local frontend = tonumber(status.frontend or "")
+	local tuner = frontend and "Tuner " .. string.char(65 + frontend) or ""
+	local parts = {}
+	local interval = evaluation.interval
+	if self.capacity and interval and interval >= 0.3 and interval <= 30 and evaluation.delta.descrambled then -- this service of what the box can descramble
+		parts[#parts + 1] = string.format(tr("%d %% capacity"), math.floor(100 * evaluation.delta.descrambled * 188 * 8 / interval / 1e6 / self.capacity + 0.5))
+	end
+	local period = evaluation:period()
+	if period then
+		parts[#parts + 1] = string.format(tr("period %d s"), math.floor(period + 0.5))
+	end
+	local shadow = ""
+	if status.delayMs ~= "" then
+		shadow = "+" .. status.delayMs .. " ms"
+		if status.delay == "automatic" and status.raised and status.raised > 0 then
+			shadow = shadow .. "  ·  " .. string.format(tr("%d× raised"), status.raised)
+		end
+	end
+	local decoder = {}
+	if status.video ~= "" then
+		decoder[#decoder + 1] = status.video
+	end
+	if status.noKey > 0 then -- once there were some, they stay for this service
+		decoder[#decoder + 1] = string.format(tr("%s without CW"), Format.thousands(status.noKey))
+	end
+	return { tuner, table.concat(parts, " · "), shadow, table.concat(decoder, "  ·  ") } -- single spaces in the tight line of dmxcsa
 end
 
 local testStarted, testSince = nil, 0 -- the test started last and when: the module often takes it before the next tick
@@ -1322,6 +1475,7 @@ function Monitor:updateEcm(status, active, key)
 	end
 	local milliseconds = entry.milliseconds
 	local color = not milliseconds and "d" or milliseconds < 500 and "g" or milliseconds < 1500 and "a" or "r"
+	local problem = color == "a" or color == "r" -- coloured only on a problem, like the boxes of the chain
 	local name = softcamName() or ""
 	local function join(reader) -- reader and CAID, either may be missing
 		local parts = {}
@@ -1329,23 +1483,24 @@ function Monitor:updateEcm(status, active, key)
 		parts[#parts + 1] = entry.caid
 		return table.concat(parts, "  ·  ")
 	end
-	local value, title = milliseconds and string.format("%d ms", milliseconds) or "–", join(entry.reader)
+	local value = not milliseconds and "–" or string.format("%d ms", milliseconds)
+	local title = join(entry.reader)
 	local key = color .. name .. value .. title
 	if self.cache.softcam ~= key then
 		self.cache.softcam = key
 		self:clear("softcam")
 		local region = self.regions.softcam
 		icon("softcam_" .. color, region.x, region.y)
-		icon("led_" .. color, OX + scale(Layout.CHAIN_X + Layout.CHAIN_WIDTH + Layout.CHAIN_GAP + Layout.CHAIN_WIDTH - 18), OY + scale(Layout.SOFTCAM_Y + 19))
+		icon("led_" .. color, OX + scale(Layout.CHAIN_X + Layout.CHAIN_WIDTH + Layout.CHAIN_GAP + Layout.CHAIN_WIDTH - 18), OY + scale(Layout.SOFTCAM_Y + Layout.SOFTCAM_ARROW + 8))
 		local entryName, entryValue, entryTitle = self.labels.softcamname, self.labels.softcamvalue, self.labels.softcamtitle
 		local reader = entry.reader
 		while reader and reader ~= "" and textWidth(entryTitle.size, title) > entryTitle.w do -- a long reader shortened so that the CAID stays whole
 			reader = reader:sub(1, -2):gsub("%s+$", "")
 			title = join(reader .. "…")
 		end
-		drawText(name, entryName.x, entryName.y, entryName.w, entryName.h, entryName.size, GREY, "left")
-		drawText(value, entryValue.x, entryValue.y, entryValue.w, entryValue.h, entryValue.size, color ~= "d" and COLORS[color] or GREY, "center")
-		drawText(title, entryTitle.x, entryTitle.y, entryTitle.w, entryTitle.h, entryTitle.size, GREY, "center")
+		drawText(name, entryName.x, entryName.y, entryName.w, entryName.h, entryName.size, GREY, "left", true)
+		drawText(value, entryValue.x, entryValue.y, entryValue.w, entryValue.h, entryValue.size, problem and COLORS[color] or color == "g" and WHITE or GREY, "center")
+		drawText(title, entryTitle.x, entryTitle.y, entryTitle.w, entryTitle.h, entryTitle.size, problem and COLORS[color] or GREY, "center")
 	end
 end
 
@@ -1374,17 +1529,15 @@ function Monitor:updateCounters(status, color, active)
 	local evaluation = self.evaluation
 	local delta = evaluation.delta
 	local hint = ""
-	if (delta.noKey or 0) > 3 then
-		hint = "   ·   " .. tr("packets without CW")
-	elseif (delta.writeErrors or 0) > 0 then
+	if (delta.writeErrors or 0) > 0 then
 		hint = "   ·   " .. tr("write errors")
+	elseif (delta.dropped or 0) > 0 then
+		hint = "   ·   " .. tr("packets dropped")
+	elseif (delta.noKey or 0) > 3 then
+		hint = "   ·   " .. tr("packets without CW")
 	end
-	local keys = status.keys:gsub(" ", " + ")
-	local parts = { "dmxcsa " .. (status.version ~= "" and status.version or "?"), status.algo ~= "" and status.algo or "–", tr("CWs") .. ": " .. (keys ~= "" and keys or "–"), active and tr("ACTIVE") or tr("READY") }
-	if active and status.video ~= "" then
-		parts[#parts + 1] = status.video
-	end
-	self:setText("subline", table.concat(parts, "   ·   ") .. hint)
+	-- algorithm, CWs and picture stand in the boxes
+	self:setText("subline", "dmxcsa " .. (status.version ~= "" and status.version or "?") .. "   ·   " .. (active and tr("ACTIVE") or tr("READY")) .. hint)
 	local percent = Format.percent(status.descrambled, status.scrambled)
 	local ringColor
 	if color == "a" or color == "r" then
@@ -1410,7 +1563,7 @@ function Monitor:updateCounters(status, color, active)
 		self:setText("packets", tr("0 scrambled packets"), COLORS[ringColor])
 	end
 	local seconds = math.floor(INTERVAL)
-	self:setText("live", evaluation.live and string.format("LIVE %d s:  %s %%", seconds, Format.percentText(evaluation.live)) or string.format("LIVE %d s:  –", seconds))
+	self:setText("live", evaluation.live and string.format("Live %ds:  %s %%", seconds, Format.percentText(evaluation.live)) or string.format("Live %ds:  –", seconds))
 	local interval = evaluation.interval or INTERVAL
 	if interval < 0.3 or interval > 30 then
 		interval = INTERVAL
@@ -1421,31 +1574,11 @@ function Monitor:updateCounters(status, color, active)
 		rate = (string.format("%.1f Mbit/s", packets * 188 * 8.0 / interval / 1e6):gsub("%.", ","))
 		perSecond = Format.thousands(math.floor(packets / interval + 0.5)) .. " /s"
 	end
-	local errors = status.writeErrors + status.dropped
-	local errorText, errorColor
-	if (delta.writeErrors or 0) > 0 or (delta.dropped or 0) > 0 then
-		errorText, errorColor = tr("disturbance now"), COLORS.r
-	else
-		errorText, errorColor = errors == 0 and tr("none") or tr("in total"), COLORS.g
-	end
-	local mode = status.delay:lower()
-	local delay, delayExtra
-	if status.delayMs ~= "" then
-		delay, delayExtra = status.delayMs .. " ms", mode:find("auto", 1, true) and tr("automatic") or tr("fixed")
-	elseif mode:find("auto", 1, true) then
-		delay, delayExtra = tr("Automatic"), ""
-	elseif mode == "off" or mode == "0" then
-		delay, delayExtra = tr("Off"), ""
-	else
-		delay, delayExtra = status.delay ~= "" and status.delay:sub(1, 20) or "–", ""
-	end
 	local values = {
 		{ rate, "", COLORS.g, GREY },
 		{ perSecond, "", COLORS.g, GREY },
 		{ Format.size(status.descrambled * 188), Format.growth(packets * 188), WHITE, COLORS.g },
 		{ Format.thousands(status.descrambled), tr("descrambled"), COLORS.g, COLORS.g },
-		{ Format.thousands(errors), errorText, errorColor, errorColor },
-		{ delay, delayExtra, WHITE, GREY },
 	}
 	for index, value in ipairs(values) do
 		self:setText("value" .. (index - 1), value[1], value[3])
@@ -1466,6 +1599,9 @@ function Monitor:updateSystem(status)
 	end
 	self.cpuPrevious = total and { total, idle } or nil
 	local parts = { "CPU " .. cpuText, "dmxcsa " .. moduleText }
+	if self.capacity then -- of the whole box, the same on every page
+		parts[#parts + 1] = string.format(tr("Capacity %s Mbit/s"), Format.thousands(math.floor(self.capacity + 0.5)))
+	end
 	if ram then
 		parts[#parts + 1] = string.format(tr("RAM %s free"), Format.size(ram))
 	end
