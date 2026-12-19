@@ -284,3 +284,9 @@ msgstr "Periode %d s"
 
 msgid "Capacity %s Mbit/s"
 msgstr "Kapazität %s Mbit/s"
+
+msgid "lead %s s"
+msgstr "Vorlauf %s s"
+
+msgid "%s s late"
+msgstr "%s s zu spät"

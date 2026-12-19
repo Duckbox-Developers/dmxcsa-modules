@@ -252,7 +252,7 @@ class Layout(object):
 	CHAIN_Y = 217
 	CHAIN_HEIGHT = 70.5
 	SOFTCAM_Y = 287.5  # The box of the softcam under the dmxcsa box, as high as the chain, its picture starts with the arrow up.
-	SOFTCAM_ARROW = 20
+	SOFTCAM_ARROW = 26
 	CHAIN_WIDTH = 165
 	CHAIN_GAP = 40
 	ROWS_X = 420
@@ -382,6 +382,7 @@ class DmxcsaStatus(object):
 			"frontend": path.get("fe"),
 			"parity": path.get("key"),
 			"raised": number(path, "raised") if "raised" in path else None,
+			"lead": int(path["lead"]) if match(r"-?\d+$", path.get("lead", "")) else None,  # How long before its period the word came, negative when late.
 			"decoders": path.get("dec", "")
 		})
 		delay = number(path, "delay")
@@ -1008,6 +1009,7 @@ class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
 	VERSION = "1.1.0"
 	INTERVAL = 1000
+	LEAD_SHORT = 100  # Milliseconds, a word with less lead is shown in yellow.
 	ECM_INTERVAL = 100  # The softcam rewrites the ecm.info for each service it serves, often a few 100 ms apart.
 
 	def __init__(self, session):
@@ -1029,7 +1031,7 @@ class DmxcsaMonitor(Screen):
 		self.capacity = None  # What the descrambler could do on one core, in Mbit/s.
 		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)) + tuple("frame{0}".format(x) for x in Layout.FRAMES):
 			self[name] = Pixmap()
-		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
+		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "lead", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
 		self["ringtitle"] = Label(_("% descrambled"))
 		for index, text in enumerate(Layout.CHAIN_TITLES):
@@ -1103,6 +1105,7 @@ class DmxcsaMonitor(Screen):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, "left"))
 		x, y = layout.chainX(1), Layout.SOFTCAM_Y
 		skin.append(pixmap % ("softcam", scale(x), scale(y), scale(165.5), scale(Layout.SOFTCAM_ARROW + Layout.CHAIN_HEIGHT), 1))
+		skin.append(label % ("lead", scale(x + Layout.CHAIN_WIDTH / 2 + 8), scale(y + (Layout.SOFTCAM_ARROW - 18) / 2.0), scale(Layout.CHAIN_WIDTH / 2 - 8), scale(18), scale(12), COLORS["g"], "left"))  # Beside the arrow.
 		y += Layout.SOFTCAM_ARROW  # Inside the same as the boxes of the chain.
 		skin.append(pixmap % ("softcamled", scale(x + Layout.CHAIN_WIDTH - 18), scale(y + 8), scale(10), scale(10), 2))
 		skin.append((label % ("softcamname", scale(x + 7), scale(y + 3), scale(80), scale(16), scale(11), GREY, "left")).replace("Regular;", bold + ";"))
@@ -1392,7 +1395,13 @@ class DmxcsaMonitor(Screen):
 			reader, milliseconds, caid = next((self.ecms[x] for group in status["ecms"] for x in group if x in self.ecms), (None, None, None))
 		elif active and key == "main":  # Without the CA systems of the module the last entry, of the main picture or not.
 			reader, milliseconds, caid = self.ecm
-		color = "d" if milliseconds is None else "g" if milliseconds < 500 else "a" if milliseconds < 1500 else "r"
+		lead = status.get("lead") if active else None
+		if milliseconds is None:
+			color = "d"
+		elif lead is not None:  # Whether the word was in time for the delay, a slow ECM time does not matter with lead enough.
+			color = "g" if lead >= self.LEAD_SHORT else "a" if lead >= 0 else "r"
+		else:  # A module without the lead.
+			color = "g" if milliseconds < 500 else "a" if milliseconds < 1500 else "r"
 		self.setPixmap("softcam", "softcam_{0}".format(color))
 		self.setPixmap("softcamled", "led_{0}".format(color))
 		self.setText("softcamvalue", "–" if milliseconds is None else "{0} ms".format(milliseconds))
@@ -1400,6 +1409,9 @@ class DmxcsaMonitor(Screen):
 		self.setColor("softcamvalue", COLORS[color] if problem else WHITE if color == "g" else GREY)
 		self.setColor("softcamtitle", COLORS[color] if problem else GREY)
 		self.setText("softcamname", dmxcsaStatus.softcamName() or "")
+		seconds = "" if lead is None else "{0:.1f}".format(abs(lead) / 1000.0).replace(".", ",")
+		self.setText("lead", "" if lead is None else _("lead %s s") % seconds if lead >= 0 else _("%s s late") % seconds)
+		self.setColor("lead", COLORS["g"] if lead is None or lead >= self.LEAD_SHORT else COLORS["a"] if lead >= 0 else COLORS["r"])
 		self.updateEcmTitle(reader, None if caid is None else "{0:04X}".format(caid))
 
 	def updateEcmTitle(self, reader, caid):  # Reader and CAID under the time, a long reader shortened so that the CAID stays whole.

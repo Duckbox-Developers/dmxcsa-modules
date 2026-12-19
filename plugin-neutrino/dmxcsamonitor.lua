@@ -4,6 +4,7 @@
 
 local VERSION = "1.1.0"
 local INTERVAL = 1.0 -- seconds between two readings
+local LEAD_SHORT = 100 -- milliseconds, a word with less lead is shown in yellow
 local ECM_INTERVAL = 0.1 -- the softcam rewrites the ecm.info for each service it serves, often a few 100 ms apart
 
 local PROC = "/proc/dmxcsa"
@@ -444,6 +445,7 @@ local function pathStatus(status, path, shadows)
 	result.frontend = path.fe
 	result.parity = path.key
 	result.raised = path.raised and number(path, "raised") or nil
+	result.lead = path.lead and path.lead:match("^%-?%d+$") and tonumber(path.lead) or nil -- how long before its period the word came, negative when late
 	result.decoders = path.dec or ""
 	local delay = number(path, "delay")
 	result.delayMs = delay > 0 and tostring(delay) or ""
@@ -798,7 +800,7 @@ local Layout = {
 	CHAIN_Y = 217,
 	CHAIN_HEIGHT = 70.5,
 	SOFTCAM_Y = 287.5, -- the box of the softcam under the dmxcsa box, as high as the chain, its picture starts with the arrow up
-	SOFTCAM_ARROW = 20,
+	SOFTCAM_ARROW = 26,
 	CHAIN_WIDTH = 165,
 	CHAIN_GAP = 40,
 	ROWS_X = 420,
@@ -954,6 +956,7 @@ function Monitor.new()
 	self.labels.softcamname = label({ softcamX + 7, softcamY + 3, 80, 16 }, 11, GREY, "left")
 	self.labels.softcamvalue = label({ softcamX + 4, softcamY + 15, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
 	self.labels.softcamtitle = label({ softcamX + 4, softcamY + 39, Layout.CHAIN_WIDTH - 8, 18 }, 12, GREY, "center")
+	self.labels.lead = label({ softcamX + Layout.CHAIN_WIDTH / 2 + 8, Layout.SOFTCAM_Y + (Layout.SOFTCAM_ARROW - 18) / 2, Layout.CHAIN_WIDTH / 2 - 8, 18 }, 12, COLORS.g, "left") -- beside the arrow
 	for index = 0, 3 do -- the type small in the corner, the node large, what it does below; drawn with the box
 		local x = Layout.CHAIN_X + index * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
 		self.labels["chaintitle" .. index] = label({ x + 7, Layout.CHAIN_Y + 3, Layout.CHAIN_WIDTH - 30, 16 }, 11, index == 1 and 0xaa787d or GREY, "left")
@@ -1474,7 +1477,15 @@ function Monitor:updateEcm(status, active, key)
 		entry = self.ecm
 	end
 	local milliseconds = entry.milliseconds
-	local color = not milliseconds and "d" or milliseconds < 500 and "g" or milliseconds < 1500 and "a" or "r"
+	local lead = active and status.lead
+	local color
+	if not milliseconds then
+		color = "d"
+	elseif lead then -- whether the word was in time for the delay, a slow ECM time does not matter with lead enough
+		color = lead >= LEAD_SHORT and "g" or lead >= 0 and "a" or "r"
+	else -- a module without the lead
+		color = milliseconds < 500 and "g" or milliseconds < 1500 and "a" or "r"
+	end
 	local problem = color == "a" or color == "r" -- coloured only on a problem, like the boxes of the chain
 	local name = softcamName() or ""
 	local function join(reader) -- reader and CAID, either may be missing
@@ -1485,7 +1496,10 @@ function Monitor:updateEcm(status, active, key)
 	end
 	local value = not milliseconds and "–" or string.format("%d ms", milliseconds)
 	local title = join(entry.reader)
-	local key = color .. name .. value .. title
+	local seconds = lead and (string.format("%.1f", math.abs(lead) / 1000)):gsub("%.", ",")
+	local leadText = not lead and "" or lead >= 0 and string.format(tr("lead %s s"), seconds) or string.format(tr("%s s late"), seconds)
+	local leadColor = (not lead or lead >= LEAD_SHORT) and COLORS.g or lead >= 0 and COLORS.a or COLORS.r
+	local key = color .. name .. value .. title .. leadText .. tostring(leadColor)
 	if self.cache.softcam ~= key then
 		self.cache.softcam = key
 		self:clear("softcam")
@@ -1501,6 +1515,8 @@ function Monitor:updateEcm(status, active, key)
 		drawText(name, entryName.x, entryName.y, entryName.w, entryName.h, entryName.size, GREY, "left", true)
 		drawText(value, entryValue.x, entryValue.y, entryValue.w, entryValue.h, entryValue.size, problem and COLORS[color] or color == "g" and WHITE or GREY, "center")
 		drawText(title, entryTitle.x, entryTitle.y, entryTitle.w, entryTitle.h, entryTitle.size, problem and COLORS[color] or GREY, "center")
+		local entryLead = self.labels.lead
+		drawText(leadText, entryLead.x, entryLead.y, entryLead.w, entryLead.h, entryLead.size, leadColor, "left")
 	end
 end
 
