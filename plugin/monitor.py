@@ -129,6 +129,7 @@ class DmxcsaConfig(object):
 	PARAMETERS = "/sys/module/dmxcsa/parameters"
 	CHECK = 10000  # ms
 	TEST = "test_cw"
+	TEST_SHOWN = 5  # Seconds the monitor shows a test started, the module often takes it before the next tick.
 
 	def __init__(self):
 		self.entries = []
@@ -136,6 +137,7 @@ class DmxcsaConfig(object):
 		self.test = None
 		self.module = None
 		self.timer = None
+		self.started = (None, 0)  # The test started last and when.
 
 	def setup(self):  # Takes the elements of the image and adds only the missing ones, which then also go to the module.
 		if not self.entries:
@@ -167,11 +169,23 @@ class DmxcsaConfig(object):
 		try:
 			with open(join(self.PARAMETERS, parameter), "w") as fd:
 				fd.write("{0}\n".format(self.text(value)))
+			return True
 		except (IOError, OSError):  # Module not loaded, without this parameter or refusing the value.
-			pass
+			return False
 
-	def testWaiting(self):  # The test the module still has to do: "bad", a number of ms or nothing.
-		return readLine(join(self.PARAMETERS, self.TEST)).strip()
+	def startTest(self, target=None):  # Only the service of the page shown, a module without that tests the next one.
+		value = "{0}@{1}".format(self.test.value, target) if target else self.test.value
+		if not (target and self.write(self.TEST, value)):
+			self.write(self.TEST, self.test.value)
+			value = self.test.value
+		self.started = (value, time())
+
+	def testWaiting(self):  # The test the module still has to do as "bad" or ms and the demux it is for, a test just started for a few seconds anyway.
+		waiting = readLine(join(self.PARAMETERS, self.TEST)).strip()
+		value, since = self.started
+		waiting = waiting or (value if value and time() - since < self.TEST_SHOWN else "")
+		test, target = (waiting.split("@", 1) + [None])[:2]
+		return test, target
 
 	def start(self):  # The settings go to the module only when set; a module loaded anew starts from its defaults again.
 		if self.timer is None:
@@ -835,9 +849,10 @@ class DmxcsaSettings(Screen):
 	ROWS_Y = 80
 	ROW_HEIGHT = 48
 
-	def __init__(self, session):
+	def __init__(self, session, target=None):
 		layout = Layout()
 		scale = layout.scale
+		self.target = target  # The demux of the page the monitor shows, for the test.
 		self.entries = dmxcsaConfig.setup()
 		self.rows = self.entries + [(dmxcsaConfig.test, _("Test: next CW"), _("The next CW arrives late or wrong (BAD) once. Yellow starts the test, the monitor shows the effect."))]
 		x, y = layout.window(1000, 560)
@@ -921,7 +936,7 @@ class DmxcsaSettings(Screen):
 
 	def keyTest(self):
 		if self["key_yellow"].getText() and self.testable():
-			dmxcsaConfig.write(DmxcsaConfig.TEST, dmxcsaConfig.test.value)
+			dmxcsaConfig.startTest(self.target)
 			self.keySave()
 
 	def keyCancel(self):
@@ -1255,11 +1270,13 @@ class DmxcsaMonitor(Screen):
 			self["historyframe"].instance.move(ePoint(*self.framePositions[evaluation.last]))
 			self["historyframe"].show()
 		self.updateEcm(status, active, key)
-		self.updateTest()
+		self.updateTest(status)
 		self.updateSystem(status)
 
-	def updateTest(self):
-		waiting = dmxcsaConfig.testWaiting()
+	def updateTest(self, status):
+		waiting, target = dmxcsaConfig.testWaiting()
+		if target and target != status.get("source"):  # A test for the service of another page.
+			waiting = ""
 		self.setText("test", "" if not waiting else _("Test: next CW will be wrong ...") if waiting == "bad" else _("Test: next CW comes %s ms late ...") % waiting)
 
 	def updateEcm(self, status, active, key):  # Only while dmxcsa descrambles, the file of a channel before can stay behind.
@@ -1371,4 +1388,6 @@ class DmxcsaMonitor(Screen):
 		self.session.open(DmxcsaText, "{0}  ·  /sys/module/dmxcsa".format(_("Events")), dmxcsaStatus.readLogs())
 
 	def showSettings(self):
-		self.session.open(DmxcsaSettings)
+		keys = [x[0] for x in self.pages]
+		status = self.pages[keys.index(self.page)][1] if self.page in keys else {}
+		self.session.open(DmxcsaSettings, status.get("source") if dmxcsaStatus.readFile(DmxcsaStatus.PATHS) is not None else None)

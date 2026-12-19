@@ -1195,6 +1195,15 @@ function Monitor:refresh()
 	end
 end
 
+function Monitor:testTarget() -- the demux of the page shown, nil for a module without its paths
+	for _, page in ipairs(self.pages) do
+		if page.key == self.page and self.paths and page.status and page.status.source ~= "" then
+			return page.status.source
+		end
+	end
+	return nil
+end
+
 function Monitor:turn(step) -- goes through the paths of the module, shown right away and not only at the next tick
 	if #self.pages > 1 then
 		local at = 1
@@ -1273,12 +1282,23 @@ function Monitor:update()
 	end
 	self:updateEcm(status, active, page.key)
 	self:updateHistory()
-	self:updateTest()
+	self:updateTest(status)
 	self:updateSystem(status)
 end
 
-function Monitor:updateTest()
+local testStarted, testSince = nil, 0 -- the test started last and when: the module often takes it before the next tick
+local TEST_SHOWN = 5
+
+function Monitor:updateTest(status)
 	local waiting = trim(readLine(TEST))
+	if waiting == "" and testStarted and os.time() - testSince < TEST_SHOWN then
+		waiting = testStarted
+	end
+	local target = waiting:match("@(.+)$")
+	waiting = waiting:gsub("@.*$", "")
+	if target and target ~= (status and status.source) then -- a test for the service of another page
+		waiting = ""
+	end
 	local text = ""
 	if waiting == "bad" then
 		text = tr("Test: next CW will be wrong ...")
@@ -1623,7 +1643,16 @@ local function saveSettings(entries)
 	keepSettings(values)
 end
 
-local function showSettings()
+local function writeTest(value) -- false when the module refuses it, a module before 2.2 knows no target
+	local fd = io.open(TEST, "w")
+	if not fd then
+		return false
+	end
+	fd:write(value .. "\n")
+	return fd:close() ~= nil
+end
+
+local function showSettings(target) -- target: the demux of the page the monitor shows, for the test
 	local ROWS_Y, ROW_HEIGHT = 80, 48
 	local entries = settingsEntries()
 	local rows = { testRow() }
@@ -1667,7 +1696,12 @@ local function showSettings()
 			saveSettings(entries)
 			break
 		elseif msg == RC.yellow and keys[3] and testable() then
-			writeFile(TEST, testRow().choices[testRow().index][1] .. "\n")
+			local value = testRow().choices[testRow().index][1]
+			testStarted, testSince = target and value .. "@" .. target or value, os.time()
+			if not (target and writeTest(testStarted)) then -- only the service of the page shown, a module without that tests the next one
+				testStarted = value
+				writeTest(value)
+			end
 			saveSettings(entries)
 			break
 		elseif msg == RC.up then
@@ -1709,7 +1743,7 @@ while true do
 		showText(tr("Events") .. "  ·  /sys/module/dmxcsa", readLogs())
 		reopened = true
 	elseif msg == RC.blue then
-		showSettings()
+		showSettings(monitor:testTarget())
 		reopened = true
 	elseif msg == RC.up or msg == RC.down then
 		local ok, problem = pcall(monitor.turn, monitor, msg == RC.up and -1 or 1)
