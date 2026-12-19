@@ -986,6 +986,10 @@ function Monitor.new()
 		test = label(Layout.TEST, 15, COLORS.a, "center"),
 		author = label(Layout.AUTHOR, 14, GREY, "right"),
 	}
+	local info = self.labels.boxinfo -- the line of the box ends where the time begins, white it stands out of the line
+	local clock = textWidth(14, "00:00:00") + 1
+	self.labels.clock = { x = info.x + info.w - clock, y = info.y, w = clock, h = info.h, size = 14, color = WHITE, align = "right" }
+	info.w = info.w - clock - scale(8)
 	local pill = Layout.PILL
 	self.labels.pilltext = label({ pill[1] + 36, pill[2], pill[3] - 50, pill[4] }, 20, WHITE, "center") -- centered in the room right of the dot
 	local softcamX = Layout.CHAIN_X + Layout.CHAIN_WIDTH + Layout.CHAIN_GAP
@@ -1113,7 +1117,7 @@ function Monitor:paint() -- everything, as after a window of its own was closed
 		self.saved = true
 	end
 	self.cache = {}
-	self:setText("boxinfo", imageText())
+	self:setText("boxinfo", imageText() .. "  ·")
 	if #self.pages == 0 then
 		self:refresh()
 	end
@@ -1653,6 +1657,7 @@ function Monitor:updateCounters(status, color, active)
 end
 
 function Monitor:updateSystem(status)
+	self:setText("clock", os.date("%H:%M:%S")) -- the time of the box, so that a picture of the screen goes with its logs
 	local total, idle = cpuTotal()
 	local ram = ramFree()
 	local cpuText = "–"

@@ -4,10 +4,10 @@ from math import cos, radians, sin
 from os import stat, uname
 from os.path import dirname, exists, join
 from re import findall, match, search, sub
-from time import time
+from time import strftime, time
 from traceback import print_exc
 
-from enigma import ePoint, eServiceCenter, eServiceReference, eTimer, getDesktop, gRGB
+from enigma import ePoint, eServiceCenter, eServiceReference, eSize, eTimer, getDesktop, gRGB
 
 from Components.ActionMap import ActionMap
 from Components.config import KEY_LEFT, KEY_RIGHT, ConfigSelection, ConfigSubsection, ConfigYesNo, config, configfile
@@ -235,6 +235,7 @@ class Layout(object):
 	HISTORY_TITLE = (70, 528, 300, 22)
 	PILL = (980, 60, 240, 40)
 	BOXINFO = (760, 108, 460, 22)
+	CLOCK = 62  # Its width at the right of the line of the box, until the real one is known.
 	SYSINFO = (600, 130, 620, 18)
 	RING_CENTER = (230, 300)
 	RING_RADIUS = 125
@@ -1065,7 +1066,7 @@ class DmxcsaMonitor(Screen):
 		self.capacity = None  # What the descrambler could do on one core, in Mbit/s.
 		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)) + tuple("frame{0}".format(x) for x in Layout.FRAMES):
 			self[name] = Pixmap()
-		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "lead", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyline{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyperiod{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
+		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "clock", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "lead", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyline{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyperiod{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
 		self["ringtitle"] = Label(_("% descrambled"))
 		for index, text in enumerate(Layout.CHAIN_TITLES):
@@ -1126,7 +1127,9 @@ class DmxcsaMonitor(Screen):
 		skin.append(pixmap % ("pill", scale(x), scale(y), scale(w), scale(h), 1))
 		skin.append(label % ("pilltext", scale(x + 36), scale(y), scale(w - 50), scale(h), scale(20), WHITE, "center"))  # Centered in the room right of the dot.
 		for name, (x, y, w, h), size, align in (("boxinfo", Layout.BOXINFO, 14, "right"), ("sysinfo", Layout.SYSINFO, 13, "right")):
-			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), GREY, align))
+			skin.append(label % (name, scale(x), scale(y), scale(w - (Layout.CLOCK + 8 if name == "boxinfo" else 0)), scale(h), scale(size), GREY, align))
+		x, y, w, h = Layout.BOXINFO
+		skin.append(label % ("clock", scale(x), scale(y), scale(w), scale(h), scale(14), WHITE, "right"))  # White, it stands out of the line.
 		for index in range(Layout.RING_DOTS):
 			x, y = layout.ringXY(index)
 			dot = Layout.RING_DOT
@@ -1205,7 +1208,13 @@ class DmxcsaMonitor(Screen):
 			self.layoutLegend()
 		except Exception:  # An image without calculateSize keeps the estimate.
 			print_exc()
-		self["boxinfo"].setText(imageInfo.text())
+		self["boxinfo"].setText("{0}  ·".format(imageInfo.text()))
+		self["clock"].setText(strftime("%H:%M:%S"))
+		try:  # The line of the box ends where the time begins.
+			x, y, w, h = Layout.BOXINFO
+			self["boxinfo"].instance.resize(eSize(self.layout.scale(w - 8) - self["clock"].instance.calculateSize().width(), self.layout.scale(h)))
+		except Exception:  # An image without calculateSize keeps the estimate.
+			print_exc()
 		self.pollEcm()
 		self.tick()
 		self.timer.start(self.INTERVAL, False)
@@ -1523,6 +1532,7 @@ class DmxcsaMonitor(Screen):
 			self.setColor("extra{0}".format(index), extraColor)
 
 	def updateSystem(self, status):
+		self.setText("clock", strftime("%H:%M:%S"))  # The time of the box, so that a picture of the screen goes with its logs.
 		total, idle = dmxcsaStatus.cpuTotal()
 		ram = dmxcsaStatus.ramFree()
 		cpuText = "–"
