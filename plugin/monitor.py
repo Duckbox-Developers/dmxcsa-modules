@@ -751,17 +751,20 @@ class DmxcsaText(Screen):
 			<widget name="header" position="{4},{5}" size="{6},{7}" font="Regular;{8}" foregroundColor="#00e11423" backgroundColor="#000a0a0c" />
 			<widget name="text" position="{9},{10}" size="{11},{12}" font="Regular;{13}" foregroundColor="#00f5f5f5" backgroundColor="#000a0a0c" />
 			<widget name="help" position="{14},{15}" size="{16},{17}" font="Regular;{18}" foregroundColor="#0096969b" backgroundColor="#000a0a0c" halign="right" />""".format(x, y, scale(1000), scale(560), scale(30), scale(20), scale(940), scale(40), scale(28), scale(30), scale(75), scale(940), scale(415), scale(17), scale(490), scale(520), scale(480), scale(28), scale(15))]
+		skin.append("<widget name=\"arrows\" position=\"{0},{1}\" size=\"{2},{3}\" alphatest=\"blend\" zPosition=\"1\" />".format(scale(490), scale(523), scale(17), scale(12)))
 		skin.extend(layout.keys(2))
 		skin.append("</screen>")
 		self.skin = "\n".join(skin)
 		Screen.__init__(self, session)
+		self.layout = layout
 		self.setTitle(title)
 		self.texts = (sub(r"\bcw=[0-9A-Fa-f]+", lambda x: "cw={0}".format("*" * (len(x.group(0)) - 3)), text), text)  # Without and with the CWs.
 		self.showCws = False
 		self.pages = []
 		self["header"] = Label(title)
 		self["text"] = ScrollLabel(self.texts[0])
-		self["help"] = Label("{0}  ·  {1}".format(_("UP/DOWN scroll"), _("OK/EXIT close")))
+		self["help"] = Label("{0}  ·  {1}".format(_("scroll"), _("OK/EXIT close")))
+		self["arrows"] = Pixmap()
 		self["key_red"] = StaticText(_("Close"))
 		self["key_green"] = StaticText(_("Show CWs") if self.texts[0] != text else "")
 		self["key_redbox"] = Label("")
@@ -781,6 +784,14 @@ class DmxcsaText(Screen):
 	def layoutFinished(self):
 		if not self["key_green"].getText():
 			self["key_greenbox"].hide()
+		try:  # The arrows in front of the right-aligned help, as a picture as not every skin font has them.
+			scale = self.layout.scale
+			x = scale(490 + 480) - self["help"].instance.calculateSize().width() - scale(17 + 6)
+			self["arrows"].instance.setPixmapFromFile(join(dirname(__file__), "images", "arrowsgrey_{0}.png".format(self.layout.suffix)))
+			self["arrows"].instance.move(ePoint(x, scale(523)))
+		except Exception:  # An image without calculateSize shows the text alone.
+			print_exc()
+			self["arrows"].hide()
 
 	def turn(self, direction):
 		self.pages.append(direction)
