@@ -42,8 +42,8 @@ msgstr "STÖRUNG"
 msgid "NO ERRORS"
 msgstr "FEHLERFREI"
 
-msgid "UP/DOWN scroll"
-msgstr "▲▼ blättern"
+msgid "scroll"
+msgstr "blättern"
 
 msgid "OK/EXIT close"
 msgstr "OK / EXIT schließen"
