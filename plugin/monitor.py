@@ -917,7 +917,7 @@ class DmxcsaSettings(Screen):
 
 class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
-	VERSION = "1.0.7"
+	VERSION = "1.1.0"
 	INTERVAL = 1000
 
 	def __init__(self, session):
@@ -949,7 +949,7 @@ class DmxcsaMonitor(Screen):
 		self["subtitle"] = Label(_("Live descrambling"))
 		self["pagehelp"] = Label("")
 		self["historytitle"] = Label(_("LAST %d SECONDS") % (Layout.HISTORY * Evaluation.BLOCK * self.INTERVAL // 1000))
-		self["author"] = Label("v{0}  ·  {1}".format(self.VERSION, _("by %s") % "keggy6893"))
+		self["author"] = Label("v{0}  ·  original by keggy6893".format(self.VERSION))
 		self["key_red"] = StaticText(_("Close"))
 		self["key_green"] = StaticText(_("Details"))
 		self["key_yellow"] = StaticText(_("Events"))

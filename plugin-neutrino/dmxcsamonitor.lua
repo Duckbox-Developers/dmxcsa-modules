@@ -2,7 +2,7 @@
 -- Port of the Enigma2 plugin by keggy6893 (plugin/monitor.py), same layout,
 -- same images, same evaluation. Prototype.
 
-local VERSION = "1.0.7"
+local VERSION = "1.1.0"
 local INTERVAL = 1.0 -- seconds between two readings
 
 local PROC = "/proc/dmxcsa"
@@ -934,7 +934,7 @@ function Monitor:paintBackground()
 	icon("bg", OX, OY)
 	drawText(string.format(tr("LAST %d SECONDS"), math.floor(Layout.HISTORY * INTERVAL)), self.labels.historytitle.x, self.labels.historytitle.y, self.labels.historytitle.w, self.labels.historytitle.h, 14, GREY)
 	local author = self.labels.author
-	drawText(string.format("v%s  ·  %s", VERSION, string.format(tr("by %s"), "keggy6893")), author.x, author.y, author.w, author.h, 14, GREY, "right")
+	drawText(string.format("v%s  ·  original by keggy6893", VERSION), author.x, author.y, author.w, author.h, 14, GREY, "right")
 	-- the titles in the background, in the language set
 	local ring = Layout.RING_TITLE
 	drawText(tr("% descrambled"), OX + scale(ring[1]), OY + scale(ring[2]), scale(ring[3]), scale(ring[4]), 17, GREY, "center")

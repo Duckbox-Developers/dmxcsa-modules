@@ -54,9 +54,6 @@ msgstr "CWs zeigen"
 msgid "Hide CWs"
 msgstr "CWs verbergen"
 
-msgid "by %s"
-msgstr "von %s"
-
 msgid "Close"
 msgstr "Schließen"
 
