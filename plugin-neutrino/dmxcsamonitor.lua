@@ -686,7 +686,7 @@ function Evaluation:update(status, now)
 			end
 		elseif status.active then -- nothing for the decoder any more: the module waits for a late CW, a block without data
 			waiting = previous.writes > 0 and status.writes == previous.writes and self.interval > SHORT
-			state = events and "a" or waiting and "-" or "g"
+			state = (self.delta.writeErrors > 0 or self.delta.dropped > 0) and "r" or events and "a" or waiting and "-" or "g"
 		end
 	else
 		self.hold = 0

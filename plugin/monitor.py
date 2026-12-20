@@ -777,7 +777,7 @@ class Evaluation(object):
 				state = "r" if self.delta["writeErrors"] or self.delta["dropped"] or self.live < 95.0 else "a" if self.delta["noKey"] or events else "g"
 			elif status["active"]:  # Nothing for the decoder any more: the module waits for a late CW, a block without data.
 				waiting = bool(previous["writes"]) and status["writes"] == previous["writes"] and self.interval > self.SHORT
-				state = "a" if events else "-" if waiting else "g"
+				state = "r" if self.delta["writeErrors"] or self.delta["dropped"] else "a" if events else "-" if waiting else "g"
 		else:
 			self.hold = 0
 		self.previous = status
