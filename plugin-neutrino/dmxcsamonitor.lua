@@ -133,7 +133,7 @@ local function imageText()
 			parts[#parts + 1] = part
 		end
 	end
-	return table.concat(parts, "  ·  ")
+	return table.concat(parts, " · ")
 end
 
 -- the status of the module ------------------------------------------------
@@ -1119,7 +1119,7 @@ function Monitor:paint() -- everything, as after a window of its own was closed
 		self.saved = true
 	end
 	self.cache = {}
-	self:setText("boxinfo", imageText() .. "  ·")
+	self:setText("boxinfo", imageText() .. " ·")
 	if #self.pages == 0 then
 		self:refresh()
 	end
@@ -1688,7 +1688,7 @@ function Monitor:updateSystem(status)
 	if ram then
 		parts[#parts + 1] = string.format(tr("RAM %s free"), Format.size(ram))
 	end
-	self:setText("sysinfo", table.concat(parts, "   ·   "))
+	self:setText("sysinfo", table.concat(parts, " · "))
 end
 
 -- windows of their own ---------------------------------------------------------
