@@ -1133,6 +1133,9 @@ function Monitor:hide()
 	n:PaintBox(OX, OY, scale(1280), scale(720), 0x00000000)
 end
 
+-- the boxes of these texts overlap, Neutrino clears a whole box before it draws in it
+local TEXT_OVERLAPS = { sysinfo = "service", service = "sysinfo" }
+
 function Monitor:setText(name, text, color)
 	local entry = self.labels[name]
 	color = color or entry.color
@@ -1141,6 +1144,13 @@ function Monitor:setText(name, text, color)
 		self.cache[name] = key
 		self:clear(name)
 		drawText(text, entry.x, entry.y, entry.w, entry.h, entry.size, color, entry.align)
+		local other = TEXT_OVERLAPS[name] -- its box cut into this one: draw it again on top
+		local cached = other and self.cache[other]
+		if cached then
+			local area = self.labels[other]
+			local otherText, otherColor = cached:match("^(.*)\0(%d+)$")
+			drawText(otherText, area.x, area.y, area.w, area.h, area.size, tonumber(otherColor), area.align)
+		end
 	end
 end
 
