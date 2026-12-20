@@ -21,6 +21,7 @@ local IMAGES = HERE .. "dmxcsamonitor/"
 local COLORS = { g = 0x46d778, a = 0xf0b428, r = 0xe11423, d = 0x2d2d32, ["-"] = 0x2d2d32 }
 local WHITE = 0xf5f5f5
 local GREY = 0x96969b
+local CORNER = 0xb4b4b9 -- the type in the corner of a box: plain and lighter, bold blurs at this size
 local SECOND_COLORS = { g = 0x12502a, a = 0x5a420a, r = 0xffd2d2, d = 0x6e6e74, ["-"] = 0x6e6e74 } -- the second in a block of the bar, readable on its colour
 local OPAQUE = 0xff000000
 
@@ -885,10 +886,11 @@ local function font(size, bold) -- a font of the size Enigma2 calls Regular;size
 		-- Neutrino picks the largest size that fits dx and dy. The height of its fonts
 		-- runs well above their size, so the size is taken from the width of ten
 		-- digits, which in a sans font come to about 5.6 times the size; Neutrino
-		-- refuses more than the screen's width or 100 pixels of height.
+		-- refuses more than the screen's width or 100 pixels of height. The height
+		-- keeps a narrow font from growing far past it.
 		local pixels = size * factor
 		local width = math.min(SCREEN.X_RES, math.floor(pixels * 5.6 + 0.5))
-		local id, problem = n:getDynFont(width, math.min(100, math.floor(pixels * 2 + 0.5)), "0123456789", bold and 1 or 0)
+		local id, problem = n:getDynFont(width, math.min(100, math.floor(pixels * 1.4 + 0.5)), "0123456789", bold and 1 or 0)
 		if not id then
 			print(string.format("[dmxcsamonitor] no font of %d pixels (%s), using the menu font", math.floor(pixels + 0.5), tostring(problem)))
 		end
@@ -994,15 +996,15 @@ function Monitor.new()
 	self.labels.pilltext = label({ pill[1] + 36, pill[2], pill[3] - 50, pill[4] }, 20, WHITE, "center") -- centered in the room right of the dot
 	local softcamX = Layout.CHAIN_X + Layout.CHAIN_WIDTH + Layout.CHAIN_GAP
 	local softcamY = Layout.SOFTCAM_Y + Layout.SOFTCAM_ARROW -- inside the same as the boxes of the chain
-	self.labels.softcamname = label({ softcamX + 7, softcamY + 3, 80, 16 }, 11, GREY, "left")
-	self.labels.softcamvalue = label({ softcamX + 4, softcamY + 15, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
-	self.labels.softcamtitle = label({ softcamX + 4, softcamY + 39, Layout.CHAIN_WIDTH - 8, 18 }, 12, GREY, "center")
+	self.labels.softcamname = label({ softcamX + 13, softcamY + 7, 80, 16 }, 12, CORNER, "left")
+	self.labels.softcamvalue = label({ softcamX + 4, softcamY + 21, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
+	self.labels.softcamtitle = label({ softcamX + 4, softcamY + 44, Layout.CHAIN_WIDTH - 8, 18 }, 12, GREY, "center")
 	self.labels.lead = label({ softcamX + Layout.CHAIN_WIDTH / 2 + 8, Layout.SOFTCAM_Y + (Layout.SOFTCAM_ARROW - 18) / 2, Layout.CHAIN_WIDTH / 2 - 8, 18 }, 12, COLORS.g, "left") -- beside the arrow
 	for index = 0, 3 do -- the type small in the corner, the node large, what it does below; drawn with the box
 		local x = Layout.CHAIN_X + index * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
-		self.labels["chaintitle" .. index] = label({ x + 7, Layout.CHAIN_Y + 3, Layout.CHAIN_WIDTH - 30, 16 }, 11, index == 1 and 0xaa787d or GREY, "left")
-		self.labels["chainnode" .. index] = label({ x + 4, Layout.CHAIN_Y + 15, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
-		self.labels["chaininfo" .. index] = label({ x + 4, Layout.CHAIN_Y + 39, Layout.CHAIN_WIDTH - 8, 18 }, 12, index == 1 and 0xaa787d or GREY, "center")
+		self.labels["chaintitle" .. index] = label({ x + 13, Layout.CHAIN_Y + 7, Layout.CHAIN_WIDTH - 36, 16 }, 12, index == 1 and 0xd0a0a4 or CORNER, "left")
+		self.labels["chainnode" .. index] = label({ x + 4, Layout.CHAIN_Y + 21, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
+		self.labels["chaininfo" .. index] = label({ x + 4, Layout.CHAIN_Y + 44, Layout.CHAIN_WIDTH - 8, 18 }, 12, index == 1 and 0xaa787d or GREY, "center")
 		self:region("chain" .. index, OX + scale(x), OY + scale(Layout.CHAIN_Y), scale(165.5) + 1, scale(Layout.CHAIN_HEIGHT) + 1)
 	end
 	for index = 0, #Layout.ROW_TITLES - 1 do
@@ -1175,7 +1177,7 @@ function Monitor:setChain(index, color, title, node, info)
 			icon("box_" .. color, region.x, region.y)
 		end
 		local entryTitle, entryNode, entryInfo = self.labels["chaintitle" .. index], self.labels["chainnode" .. index], self.labels["chaininfo" .. index]
-		drawText(title, entryTitle.x, entryTitle.y, entryTitle.w, entryTitle.h, entryTitle.size, entryTitle.color, "left", true)
+		drawText(title, entryTitle.x, entryTitle.y, entryTitle.w, entryTitle.h, entryTitle.size, entryTitle.color, "left")
 		drawText(node, entryNode.x, entryNode.y, entryNode.w, entryNode.h, entryNode.size, problem and COLORS[color] or WHITE, "center")
 		drawText(info, entryInfo.x, entryInfo.y, entryInfo.w, entryInfo.h, entryInfo.size, problem and COLORS[color] or entryInfo.color, "center")
 		local x = Layout.CHAIN_X + index * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
@@ -1567,7 +1569,7 @@ function Monitor:updateEcm(status, active, key)
 			reader = reader:sub(1, -2):gsub("%s+$", "")
 			title = join(reader .. "…")
 		end
-		drawText(name, entryName.x, entryName.y, entryName.w, entryName.h, entryName.size, GREY, "left", true)
+		drawText(name, entryName.x, entryName.y, entryName.w, entryName.h, entryName.size, CORNER, "left")
 		drawText(value, entryValue.x, entryValue.y, entryValue.w, entryValue.h, entryValue.size, problem and COLORS[color] or color == "g" and WHITE or GREY, "center")
 		drawText(title, entryTitle.x, entryTitle.y, entryTitle.w, entryTitle.h, entryTitle.size, problem and COLORS[color] or GREY, "center")
 		local entryLead = self.labels.lead

@@ -1145,9 +1145,9 @@ class DmxcsaMonitor(Screen):
 		skin.append(label % ("lead", scale(x + Layout.CHAIN_WIDTH / 2 + 8), scale(y + (Layout.SOFTCAM_ARROW - 18) / 2.0), scale(Layout.CHAIN_WIDTH / 2 - 8), scale(18), scale(12), COLORS["g"], "left"))  # Beside the arrow.
 		y += Layout.SOFTCAM_ARROW  # Inside the same as the boxes of the chain.
 		skin.append(pixmap % ("softcamled", scale(x + Layout.CHAIN_WIDTH - 18), scale(y + 8), scale(10), scale(10), 2))
-		skin.append((label % ("softcamname", scale(x + 7), scale(y + 3), scale(80), scale(16), scale(11), GREY, "left")).replace("Regular;", bold + ";"))
-		skin.append(label % ("softcamvalue", scale(x + 4), scale(y + 15), scale(Layout.CHAIN_WIDTH - 8), scale(26), scale(19), WHITE, "center"))
-		skin.append(label % ("softcamtitle", scale(x + 4), scale(y + 39), scale(Layout.CHAIN_WIDTH - 8), scale(18), scale(12), GREY, "center"))
+		skin.append((label % ("softcamname", scale(x + 13), scale(y + 7), scale(80), scale(16), scale(11), GREY, "left")).replace("Regular;", bold + ";"))
+		skin.append(label % ("softcamvalue", scale(x + 4), scale(y + 21), scale(Layout.CHAIN_WIDTH - 8), scale(26), scale(19), WHITE, "center"))
+		skin.append(label % ("softcamtitle", scale(x + 4), scale(y + 44), scale(Layout.CHAIN_WIDTH - 8), scale(18), scale(12), GREY, "center"))
 		x, y, w, h = Layout.PAGE
 		skin.append(label % ("page", scale(x), scale(y), scale(w), scale(h), scale(20), WHITE, "center"))
 		x, y, w, h = Layout.PAGE_ARROWS
@@ -1158,9 +1158,9 @@ class DmxcsaMonitor(Screen):
 			x = layout.chainX(index)
 			if index in Layout.FRAMES:
 				skin.append(pixmap % ("frame{0}".format(index), scale(x), scale(Layout.CHAIN_Y), scale(165.5), scale(Layout.CHAIN_HEIGHT), 1))
-			skin.append((label % ("nodetitle{0}".format(index), scale(x + 7), scale(Layout.CHAIN_Y + 3), scale(Layout.CHAIN_WIDTH - 30), scale(16), scale(11), 0xaa787d if index == 1 else GREY, "left")).replace("Regular;", bold + ";"))
-			skin.append(label % ("node{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 15), scale(Layout.CHAIN_WIDTH - 8), scale(26), scale(19), WHITE, "center"))
-			skin.append(label % ("nodeinfo{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 39), scale(Layout.CHAIN_WIDTH - 8), scale(18), scale(12), 0xaa787d if index == 1 else GREY, "center"))
+			skin.append((label % ("nodetitle{0}".format(index), scale(x + 13), scale(Layout.CHAIN_Y + 7), scale(Layout.CHAIN_WIDTH - 36), scale(16), scale(11), 0xaa787d if index == 1 else GREY, "left")).replace("Regular;", bold + ";"))
+			skin.append(label % ("node{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 21), scale(Layout.CHAIN_WIDTH - 8), scale(26), scale(19), WHITE, "center"))
+			skin.append(label % ("nodeinfo{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 44), scale(Layout.CHAIN_WIDTH - 8), scale(18), scale(12), 0xaa787d if index == 1 else GREY, "center"))
 			skin.append(pixmap % ("led{0}".format(index), scale(x + Layout.CHAIN_WIDTH - 18), scale(Layout.CHAIN_Y + 8), scale(10), scale(10), 2))
 		for index in range(len(Layout.ROW_TITLES)):
 			x, y = layout.rowXY(index)
