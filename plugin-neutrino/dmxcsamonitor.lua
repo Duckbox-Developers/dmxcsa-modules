@@ -1496,7 +1496,7 @@ function Monitor:nodeInfos(status, evaluation)
 	if status.noKey > 0 then -- once there were some, they stay for this service
 		decoder[#decoder + 1] = string.format(tr("%s without CW"), Format.thousands(status.noKey))
 	end
-	return { tuner, table.concat(parts, " · "), shadow, table.concat(decoder, "  ·  ") } -- single spaces in the tight line of dmxcsa
+	return { tuner, table.concat(parts, "·"), shadow, table.concat(decoder, "  ·  ") } -- the dot alone in the tight line of dmxcsa, a narrow font keeps its space wide
 end
 
 local testStarted, testSince = nil, 0 -- the test started last and when: the module often takes it before the next tick
