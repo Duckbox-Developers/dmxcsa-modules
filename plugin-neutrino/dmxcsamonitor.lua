@@ -1907,7 +1907,7 @@ local function showSettings(target) -- target: the demux of the page the monitor
 			drawText(line, x + scale(30), y + scale(rowY(#rows + 1) + 10) + (row - 1) * lineHeight, scale(940), lineHeight, 17, GREY)
 		end
 		drawKeys(x, y, keys)
-		drawText(tr("UP/DOWN select") .. "  ·  " .. tr("LEFT/RIGHT change"), x + scale(690), y + scale(520), scale(280), scale(28), 15, GREY, "right")
+		drawText(tr("UP/DOWN select") .. " · " .. tr("LEFT/RIGHT change"), x + scale(650), y + scale(520), scale(320), scale(28), 15, GREY, "right") -- room up to the yellow key, a wide font cut its end
 		local msg = waitKey()
 		if isExit(msg) or msg == RC.red then
 			break
