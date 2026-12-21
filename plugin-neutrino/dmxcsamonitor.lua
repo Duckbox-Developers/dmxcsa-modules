@@ -623,6 +623,64 @@ local function worse(a, b)
 	return WORSE:find(b, 1, true) > WORSE:find(a, 1, true) and b or a
 end
 
+local clock = misc and misc.new and misc.new()
+
+local function now()
+	return clock and clock:getTimeOfDay() or os.time()
+end
+
+local function cpuSelf() -- seconds Neutrino ran, the monitor runs in it; os.clock() wraps after about 36 minutes on a 32-bit box
+	local fields = {}
+	for field in ((readFile("/proc/self/stat") or ""):match("%) (.*)$") or ""):gmatch("%S+") do
+		fields[#fields + 1] = field
+	end
+	return fields[12] and (tonumber(fields[12]) + tonumber(fields[13])) / 100.0 -- utime and stime in ticks of 1/100 s
+end
+
+-- reading is cheap, drawing is not: a slow box draws less often, so that the
+-- monitor leaves the CPU to the descrambler
+local Pace = { SHARE = 0.1, LIMIT = 5, OPENING = 2 } -- what drawing may take of one core, ticks between two drawings at most, the first ticks draw the whole screen
+Pace.__index = Pace
+
+function Pace.new()
+	local self = setmetatable({}, Pace)
+	self.ticks = 1 -- from one drawing to the next
+	self.left = 0
+	self.skip = Pace.OPENING
+	self.cost = nil -- CPU seconds of a drawing
+	self.quiet = 0.0 -- what Neutrino takes of a core without one
+	self.previous = nil
+	return self
+end
+
+function Pace:due() -- asked once a tick, whether this one draws
+	local time, cpu = now(), cpuSelf()
+	if not cpu then
+		return true
+	end
+	if self.skip > 0 then
+		self.skip = self.skip - 1
+	elseif self.previous then
+		local elapsed, used, drawn = time - self.previous[1], cpu - self.previous[2], self.previous[3]
+		if elapsed >= 0.3 and elapsed <= 30 then
+			if drawn then
+				local cost = math.max(0.0, used - self.quiet * elapsed)
+				self.cost = self.cost and (3 * self.cost + cost) / 4 or cost
+				self.ticks = math.min(Pace.LIMIT, math.max(1, math.floor(self.cost / Pace.SHARE / INTERVAL + 0.5)))
+			else
+				self.quiet = (self.quiet + used / elapsed) / 2
+			end
+		end
+	end
+	self.left = math.min(self.left, self.ticks) - 1
+	local drawn = self.left <= 0
+	if drawn then
+		self.left = self.ticks
+	end
+	self.previous = { time, cpu, drawn }
+	return drawn
+end
+
 local Evaluation = {}
 Evaluation.__index = Evaluation
 
@@ -646,6 +704,7 @@ function Evaluation.new(size)
 	self.last = nil -- the block written last, it gets the frame
 	self.recent = {}
 	self.delta = {}
+	self.deltas = {} -- interval and numbers of the last ticks, for a page that is not drawn every tick
 	self.hold = 0
 	self.marks = {} -- the colour of a problem of each box and until when it stays
 	self.empty = 0 -- ticks in a row without packets from the tuner
@@ -689,8 +748,13 @@ function Evaluation:update(status, now)
 			waiting = previous.writes > 0 and status.writes == previous.writes and self.interval > SHORT
 			state = (self.delta.writeErrors > 0 or self.delta.dropped > 0) and "r" or events and "a" or waiting and "-" or "g"
 		end
+		table.insert(self.deltas, { self.interval, self.delta })
+		if #self.deltas > Pace.LIMIT then
+			table.remove(self.deltas, 1)
+		end
 	else
 		self.hold = 0
+		self.deltas = {}
 	end
 	self.previous = status
 	self:updateMarks(status, now)
@@ -725,6 +789,18 @@ function Evaluation:update(status, now)
 end
 
 -- the crypto period from the changes of the key in force, the same for every provider
+function Evaluation:window(ticks) -- seconds and numbers of the last ticks together, those since the drawing before
+	local interval, delta = 0, {}
+	for index = math.max(1, #self.deltas - ticks + 1), #self.deltas do
+		local part = self.deltas[index]
+		interval = interval + part[1]
+		for _, counter in ipairs(COUNTERS) do
+			delta[counter] = (delta[counter] or 0) + part[2][counter]
+		end
+	end
+	return interval, delta
+end
+
 function Evaluation:updatePeriod(status, now)
 	local parity = status and status.parity
 	local lead = status and status.lead
@@ -972,6 +1048,7 @@ function Monitor.new()
 	self.ecm = {} -- the last reader, ECM time and CAID of the softcam, of whichever service
 	self.ecms = {} -- the last reader, ECM time and CAID of each CAID:ECM PID pair the pages descramble
 	self.cache = {}
+	self.pace = Pace.new()
 	self.regions = {}
 	self.labels = {
 		subtitle = label(Layout.SUBTITLE, 15, GREY),
@@ -1385,6 +1462,7 @@ function Monitor:turn(step) -- goes through the paths of the module, shown right
 			end
 		end
 		self.page = self.pages[(at - 1 + step) % #self.pages + 1].key
+		self.pace.skip = 1 -- drawn between two ticks
 		self:update()
 	end
 end
@@ -1472,9 +1550,9 @@ function Monitor:nodeInfos(status, evaluation)
 	local frontend = tonumber(status.frontend or "")
 	local tuner = frontend and "Tuner " .. string.char(65 + frontend) or ""
 	local parts = {}
-	local interval = evaluation.interval
-	if self.capacity and interval and interval >= 0.3 and interval <= 30 and evaluation.delta.descrambled then -- this service of what the box can descramble
-		parts[#parts + 1] = string.format(tr("%d %% capacity"), math.floor(100 * evaluation.delta.descrambled * 188 * 8 / interval / 1e6 / self.capacity + 0.5))
+	local interval, delta = evaluation:window(self.pace.ticks)
+	if self.capacity and interval >= 0.3 and interval <= 30 then -- this service of what the box can descramble
+		parts[#parts + 1] = string.format(tr("%d %% capacity"), math.floor(100 * delta.descrambled * 188 * 8 / interval / 1e6 / self.capacity + 0.5))
 	end
 	local period = evaluation:period()
 	if period then
@@ -1609,7 +1687,7 @@ end
 
 function Monitor:updateCounters(status, color, active)
 	local evaluation = self.evaluation
-	local delta = evaluation.delta
+	local interval, delta = evaluation:window(self.pace.ticks)
 	local hint = ""
 	if (delta.writeErrors or 0) > 0 then
 		hint = "   ·   " .. tr("write errors")
@@ -1644,9 +1722,8 @@ function Monitor:updateCounters(status, color, active)
 	else
 		self:setText("packets", tr("0 scrambled packets"), COLORS[ringColor])
 	end
-	local seconds = math.floor(INTERVAL)
-	self:setText("live", evaluation.live and string.format("Live %ds:  %s %%", seconds, Format.percentText(evaluation.live)) or string.format("Live %ds:  –", seconds))
-	local interval = evaluation.interval or INTERVAL
+	local live = active and delta.scrambled and Format.percent(delta.descrambled, delta.scrambled)
+	self:setText("live", string.format("Live %ds:  %s", math.max(1, math.floor(interval + 0.5)), live and Format.percentText(live) .. " %" or "–"))
 	if interval < 0.3 or interval > 30 then
 		interval = INTERVAL
 	end
@@ -1936,12 +2013,6 @@ end
 
 -- main ------------------------------------------------------------------------
 
-local clock = misc and misc.new and misc.new()
-
-local function now()
-	return clock and clock:getTimeOfDay() or os.time()
-end
-
 local monitor = Monitor.new()
 monitor:pollEcm()
 monitor.now = now()
@@ -1979,13 +2050,16 @@ while true do
 	end
 	if reopened then
 		monitor.now = now()
+		monitor.pace.skip = 1 -- the whole screen drawn between two ticks
 		monitor:paint()
 		nextTick = now() + INTERVAL
 	elseif now() >= nextTick then
 		monitor.now = now()
 		local ok, problem = pcall(function() -- a changed status format must not end the plugin
 			monitor:refresh()
-			monitor:update()
+			if monitor.pace:due() then
+				monitor:update()
+			end
 		end)
 		if not ok then
 			print("[dmxcsamonitor] " .. tostring(problem))

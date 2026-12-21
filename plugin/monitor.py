@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Python 2.7 compatible (VTI) and Python 3.
 from math import cos, radians, sin
-from os import stat, uname
+from os import stat, times, uname
 from os.path import dirname, exists, join
 from re import findall, match, search, sub
 from time import strftime, time
@@ -746,6 +746,7 @@ class Evaluation(object):
 		self.recent = []
 		self.live = None
 		self.delta = {}
+		self.deltas = []  # Interval and numbers of the last ticks, for a page that is not drawn every tick.
 		self.hold = 0
 		self.marks = {}  # The colour of a problem of each box and until when it stays.
 		self.raised = None
@@ -778,8 +779,10 @@ class Evaluation(object):
 			elif status["active"]:  # Nothing for the decoder any more: the module waits for a late CW, a block without data.
 				waiting = bool(previous["writes"]) and status["writes"] == previous["writes"] and self.interval > self.SHORT
 				state = "r" if self.delta["writeErrors"] or self.delta["dropped"] else "a" if events else "-" if waiting else "g"
+			self.deltas = (self.deltas + [(self.interval, self.delta)])[-Pace.LIMIT:]
 		else:
 			self.hold = 0
+			self.deltas = []
 		self.previous = status
 		self.updateMarks(status, now)
 		self.updatePeriod(status, now)
@@ -808,6 +811,10 @@ class Evaluation(object):
 				self.blockTicks = 0
 				self.last = self.cursor
 				self.cursor = (self.cursor - 1) % self.size
+
+	def window(self, ticks):  # Seconds and numbers of the last ticks together, those since the drawing before.
+		parts = self.deltas[-ticks:]
+		return sum(x[0] for x in parts), {x: sum(y[1][x] for y in parts) for x in DmxcsaStatus.COUNTERS} if parts else {}
 
 	def updatePeriod(self, status, now):  # The crypto period from the changes of the key in force, the same for every provider.
 		parity = status.get("parity") if status else None
@@ -1040,6 +1047,40 @@ class DmxcsaSettings(Screen):
 		self.close()
 
 
+class Pace(object):  # Reading is cheap, drawing is not: a slow box draws less often, so that the monitor leaves the CPU to the descrambler.
+	SHARE = 0.1  # What drawing may take of one core.
+	LIMIT = 5  # Ticks between two drawings at most.
+	OPENING = 2  # The first ticks draw the whole screen, they say nothing about the later ones.
+
+	def __init__(self):
+		self.ticks = 1  # From one drawing to the next.
+		self.left = 0
+		self.skip = self.OPENING
+		self.cost = None  # CPU seconds of a drawing.
+		self.quiet = 0.0  # What enigma2 takes of a core without one.
+		self.previous = None
+
+	def due(self):  # Asked once a tick, whether this one draws.
+		now, cpu = time(), sum(times()[:2])
+		if self.skip:
+			self.skip -= 1
+		elif self.previous:
+			elapsed, used, drawn = now - self.previous[0], cpu - self.previous[1], self.previous[2]
+			if 0.3 <= elapsed <= 30:
+				if drawn:
+					cost = max(0.0, used - self.quiet * elapsed)
+					self.cost = cost if self.cost is None else (3 * self.cost + cost) / 4
+					self.ticks = min(self.LIMIT, max(1, int(round(self.cost / self.SHARE * 1000 / DmxcsaMonitor.INTERVAL))))
+				else:
+					self.quiet = (self.quiet + used / elapsed) / 2
+		self.left = min(self.left, self.ticks) - 1
+		drawn = self.left <= 0
+		if drawn:
+			self.left = self.ticks
+		self.previous = (now, cpu, drawn)
+		return drawn
+
+
 class DmxcsaMonitor(Screen):
 	IMAGES = join(dirname(__file__), "images")
 	VERSION = "1.1.1"
@@ -1055,6 +1096,8 @@ class DmxcsaMonitor(Screen):
 		self.evaluations = {}  # For each page, so that its history runs on while another one is shown.
 		self.pages = []
 		self.page = "main"
+		self.pace = Pace()
+		self.blocks = [None] * Layout.HISTORY  # What each block of the bar shows.
 		self.main = None  # What the main page shows, a new service starts its history anew.
 		self.paths = None  # How many the module runs, None for a module that does not tell.
 		self.ecm = (None, None, None)  # The last reader, ECM time and CAID of the softcam, of whichever service.
@@ -1236,7 +1279,8 @@ class DmxcsaMonitor(Screen):
 	def tick(self):
 		try:
 			self.refresh()
-			self.update()
+			if self.pace.due():
+				self.update()
 		except Exception:  # A changed status format must not take enigma2 down.
 			print_exc()
 
@@ -1244,6 +1288,7 @@ class DmxcsaMonitor(Screen):
 		keys = [x[0] for x in self.pages]
 		if len(keys) > 1:
 			self.page = keys[(keys.index(self.page) + step) % len(keys) if self.page in keys else 0]
+			self.pace.skip = 1  # Drawn between two ticks.
 			try:
 				self.update()
 			except Exception:
@@ -1325,6 +1370,12 @@ class DmxcsaMonitor(Screen):
 			self.cache[widget] = name
 			self[widget].instance.setPixmapFromFile(join(self.IMAGES, "{0}_{1}.png".format(name, self.layout.suffix)))
 
+	def setRing(self, color, lit):
+		if self.cache.get("ring") != (color, lit):
+			self.cache["ring"] = (color, lit)
+			for index in range(Layout.RING_DOTS):
+				self.setPixmap("ring{0}".format(index), "dot_{0}".format(color if index < lit else "d"))
+
 	def setText(self, widget, text):
 		if self.cache.get("text{0}".format(widget)) != text:
 			self.cache["text{0}".format(widget)] = text
@@ -1372,8 +1423,7 @@ class DmxcsaMonitor(Screen):
 		active = bool(status and status["active"])
 		if status is None:
 			self.setText("subline", _("dmxcsa is not loaded"))
-			for index in range(Layout.RING_DOTS):
-				self.setPixmap("ring{0}".format(index), "dot_d")
+			self.setRing("d", 0)
 			for widget, value in (("percent", "–"), ("packets", ""), ("live", "")):
 				self.setText(widget, value)
 			for index in range(len(Layout.ROW_TITLES)):
@@ -1398,7 +1448,11 @@ class DmxcsaMonitor(Screen):
 				self.setColor("nodeinfo{0}".format(index), COLORS[boxColor] if problem else GREY)
 			else:
 				self.setPixmap("led{0}".format(index), "led_{0}".format((color if color != 'd' else 'g') if active else 'd'))
-		for index, state in enumerate(evaluation.history):
+		for index, block in enumerate(zip(evaluation.history, evaluation.seconds, evaluation.periods)):
+			if self.blocks[index] == block:
+				continue
+			self.blocks[index] = block
+			state = block[0]
 			self.setColor("history{0}".format(index), COLORS[state], background=True)
 			self.setColor("history{0}".format(index), SECOND_COLORS[state])
 			self.setText("history{0}".format(index), evaluation.seconds[index])
@@ -1413,11 +1467,13 @@ class DmxcsaMonitor(Screen):
 					self["historyline{0}".format(index)].show()
 				else:
 					self["historyline{0}".format(index)].hide()
-		if evaluation.last is None:
-			self["historyframe"].hide()
-		else:
-			self["historyframe"].instance.move(ePoint(*self.framePositions[evaluation.last]))
-			self["historyframe"].show()
+		if self.cache.get("historyframe", -1) != evaluation.last:
+			self.cache["historyframe"] = evaluation.last
+			if evaluation.last is None:
+				self["historyframe"].hide()
+			else:
+				self["historyframe"].instance.move(ePoint(*self.framePositions[evaluation.last]))
+				self["historyframe"].show()
 		self.updateEcm(status, active, key)
 		self.updateTest(status)
 		self.updateSystem(status)
@@ -1426,9 +1482,9 @@ class DmxcsaMonitor(Screen):
 		frontend = status.get("frontend") or ""
 		tuner = "Tuner {0}".format(chr(65 + int(frontend))) if frontend.isdigit() else ""
 		parts = []
-		interval = evaluation.interval
-		if self.capacity and interval and 0.3 <= interval <= 30 and "descrambled" in evaluation.delta:  # This service of what the box can descramble.
-			parts.append(_("%d %% capacity") % int(round(100 * evaluation.delta["descrambled"] * 188 * 8 / interval / 1e6 / self.capacity)))
+		interval, delta = evaluation.window(self.pace.ticks)
+		if self.capacity and 0.3 <= interval <= 30:  # This service of what the box can descramble.
+			parts.append(_("%d %% capacity") % int(round(100 * delta["descrambled"] * 188 * 8 / interval / 1e6 / self.capacity)))
 		period = evaluation.period()
 		if period:
 			parts.append(_("period %d s") % int(round(period)))
@@ -1490,7 +1546,7 @@ class DmxcsaMonitor(Screen):
 				pass
 
 	def updateCounters(self, status, evaluation, color, active):
-		delta = evaluation.delta
+		interval, delta = evaluation.window(self.pace.ticks)
 		hint = ""
 		if delta.get("writeErrors", 0):
 			hint = "   ·   {0}".format(_('write errors'))
@@ -1503,13 +1559,12 @@ class DmxcsaMonitor(Screen):
 		percent = Format.percent(status["descrambled"], status["scrambled"])
 		ringColor = color if color in ("a", "r") else "g" if percent is None or percent >= 99.9 else "a" if percent >= 98.0 else "r"
 		lit = 0 if percent is None else max(1 if percent > 0 else 0, int(round(Layout.RING_DOTS * percent / 100.0)))
-		for index in range(Layout.RING_DOTS):
-			self.setPixmap("ring{0}".format(index), "dot_{0}".format(ringColor if index < lit else 'd'))
+		self.setRing(ringColor, lit)
 		self.setText("percent", Format.percentText(percent))
 		self.setText("packets", "{0} / {1}".format(Format.thousands(status['descrambled']), Format.thousands(status['scrambled'])) if status["scrambled"] else _("0 scrambled packets"))
 		self.setColor("packets", COLORS[ringColor])
-		self.setText("live", "Live {0}s:  {1} %".format(self.INTERVAL // 1000, Format.percentText(evaluation.live)) if evaluation.live is not None else "Live {0}s:  –".format(self.INTERVAL // 1000))
-		interval = evaluation.interval or self.INTERVAL / 1000.0
+		live = Format.percent(delta["descrambled"], delta["scrambled"]) if active and delta else None
+		self.setText("live", "Live {0}s:  {1}".format(max(1, int(round(interval))), "–" if live is None else "{0} %".format(Format.percentText(live))))
 		if interval < 0.3 or interval > 30:
 			interval = self.INTERVAL / 1000.0
 		packets = delta.get("descrambled", 0)
