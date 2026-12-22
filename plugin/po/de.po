@@ -276,11 +276,11 @@ msgstr "%d× angehoben"
 msgid "%s without CW"
 msgstr "%s ohne CW"
 
-msgid "%d %% capacity"
-msgstr "%d %% Kapazität"
+msgid "%d%% capacity"
+msgstr "%d%% Kapazität"
 
-msgid "period %d s"
-msgstr "Periode %d s"
+msgid "period %ds"
+msgstr "Periode %ds"
 
 msgid "Capacity %s Mbit/s"
 msgstr "Kapazität %s Mbit/s"

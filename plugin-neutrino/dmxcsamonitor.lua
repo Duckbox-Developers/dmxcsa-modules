@@ -914,9 +914,10 @@ local Layout = {
 	CHAIN_Y = 217,
 	CHAIN_HEIGHT = 70.5,
 	SOFTCAM_Y = 287.5, -- the box of the softcam under the dmxcsa box, as high as the chain, its picture starts with the arrow up
-	SOFTCAM_ARROW = 26,
+	SOFTCAM_ARROW = 30.5,
 	CHAIN_WIDTH = 165,
 	CHAIN_GAP = 40,
+	CHAIN_ARROW = 18, -- the height of the arrows between the boxes, in the colour of the box they come from
 	ROWS_X = 420,
 	ROWS_Y = 405,
 	ROWS_DX = 410,
@@ -1076,13 +1077,16 @@ function Monitor.new()
 	self.labels.softcamname = label({ softcamX + 13, softcamY + 7, 80, 16 }, 12, CORNER, "left")
 	self.labels.softcamvalue = label({ softcamX + 4, softcamY + 21, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
 	self.labels.softcamtitle = label({ softcamX + 4, softcamY + 44, Layout.CHAIN_WIDTH - 8, 18 }, 12, GREY, "center")
-	self.labels.lead = label({ softcamX + Layout.CHAIN_WIDTH / 2 + 8, Layout.SOFTCAM_Y + (Layout.SOFTCAM_ARROW - 18) / 2, Layout.CHAIN_WIDTH / 2 - 8, 18 }, 12, COLORS.g, "left") -- beside the arrow
+	self.labels.lead = label({ softcamX + Layout.CHAIN_WIDTH / 2 + 12, Layout.SOFTCAM_Y + (Layout.SOFTCAM_ARROW - 18) / 2, Layout.CHAIN_WIDTH / 2 + 20, 18 }, 12, COLORS.g, "left") -- beside the arrow
 	for index = 0, 3 do -- the type small in the corner, the node large, what it does below; drawn with the box
 		local x = Layout.CHAIN_X + index * (Layout.CHAIN_WIDTH + Layout.CHAIN_GAP)
 		self.labels["chaintitle" .. index] = label({ x + 13, Layout.CHAIN_Y + 7, Layout.CHAIN_WIDTH - 36, 16 }, 12, index == 1 and 0xd0a0a4 or CORNER, "left")
 		self.labels["chainnode" .. index] = label({ x + 4, Layout.CHAIN_Y + 21, Layout.CHAIN_WIDTH - 8, 26 }, 19, WHITE, "center")
 		self.labels["chaininfo" .. index] = label({ x + 4, Layout.CHAIN_Y + 44, Layout.CHAIN_WIDTH - 8, 18 }, 12, index == 1 and 0xaa787d or GREY, "center")
 		self:region("chain" .. index, OX + scale(x), OY + scale(Layout.CHAIN_Y), scale(165.5) + 1, scale(Layout.CHAIN_HEIGHT) + 1)
+		if index < 3 then -- from the frame to the next one
+			self:region("arrow" .. index, OX + scale(x + 165.5), OY + scale(Layout.CHAIN_Y + (Layout.CHAIN_HEIGHT - Layout.CHAIN_ARROW) / 2), scale(Layout.CHAIN_GAP - 0.5), scale(Layout.CHAIN_ARROW))
+		end
 	end
 	for index = 0, #Layout.ROW_TITLES - 1 do
 		local x = Layout.ROWS_X + index % 2 * Layout.ROWS_DX
@@ -1538,6 +1542,9 @@ function Monitor:update()
 	for index, node in ipairs(nodes) do
 		local boxColor = Layout.FRAMES[index - 1] and evaluation:boxColor(index - 1, active, now) or (active and (color ~= "d" and color or "g") or "d")
 		self:setChain(index - 1, boxColor, titles[index], node, infos[index])
+		if index < 4 then -- what a box hands on, in its colour
+			self:setIcon("arrow" .. (index - 1), "arrow_" .. boxColor)
+		end
 	end
 	self:updateEcm(status, active, page.key)
 	self:updateHistory()
@@ -1552,11 +1559,11 @@ function Monitor:nodeInfos(status, evaluation)
 	local parts = {}
 	local interval, delta = evaluation:window(self.pace.ticks)
 	if self.capacity and interval >= 0.3 and interval <= 30 then -- this service of what the box can descramble
-		parts[#parts + 1] = string.format(tr("%d %% capacity"), math.floor(100 * delta.descrambled * 188 * 8 / interval / 1e6 / self.capacity + 0.5))
+		parts[#parts + 1] = string.format(tr("%d%% capacity"), math.floor(100 * delta.descrambled * 188 * 8 / interval / 1e6 / self.capacity + 0.5))
 	end
 	local period = evaluation:period()
 	if period then
-		parts[#parts + 1] = string.format(tr("period %d s"), math.floor(period + 0.5))
+		parts[#parts + 1] = string.format(tr("period %ds"), math.floor(period + 0.5))
 	end
 	local shadow = ""
 	if status.delayMs ~= "" then

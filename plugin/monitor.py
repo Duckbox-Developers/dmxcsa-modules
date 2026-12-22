@@ -254,9 +254,10 @@ class Layout(object):
 	CHAIN_Y = 217
 	CHAIN_HEIGHT = 70.5
 	SOFTCAM_Y = 287.5  # The box of the softcam under the dmxcsa box, as high as the chain, its picture starts with the arrow up.
-	SOFTCAM_ARROW = 26
+	SOFTCAM_ARROW = 30.5
 	CHAIN_WIDTH = 165
 	CHAIN_GAP = 40
+	CHAIN_ARROW = 18  # The height of the arrows between the boxes, in the colour of the box they come from.
 	ROWS_X = 420
 	ROWS_Y = 405
 	ROWS_DX = 410
@@ -1107,7 +1108,7 @@ class DmxcsaMonitor(Screen):
 		self.cpuPrevious = None
 		self.csa = []  # The time of the descrambler and its packets of the last ticks.
 		self.capacity = None  # What the descrambler could do on one core, in Mbit/s.
-		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)) + tuple("frame{0}".format(x) for x in Layout.FRAMES):
+		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)) + tuple("frame{0}".format(x) for x in Layout.FRAMES) + tuple("arrow{0}".format(x) for x in range(3)):
 			self[name] = Pixmap()
 		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "clock", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "lead", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyline{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyperiod{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
 			self[name] = Label("")
@@ -1185,7 +1186,7 @@ class DmxcsaMonitor(Screen):
 			skin.append(label % (name, scale(x), scale(y), scale(w), scale(h), scale(size), color, align))
 		x, y = layout.chainX(1), Layout.SOFTCAM_Y
 		skin.append(pixmap % ("softcam", scale(x), scale(y), scale(165.5), scale(Layout.SOFTCAM_ARROW + Layout.CHAIN_HEIGHT), 1))
-		skin.append(label % ("lead", scale(x + Layout.CHAIN_WIDTH / 2 + 8), scale(y + (Layout.SOFTCAM_ARROW - 18) / 2.0), scale(Layout.CHAIN_WIDTH / 2 - 8), scale(18), scale(12), COLORS["g"], "left"))  # Beside the arrow.
+		skin.append(label % ("lead", scale(x + Layout.CHAIN_WIDTH / 2 + 12), scale(y + (Layout.SOFTCAM_ARROW - 18) / 2.0), scale(Layout.CHAIN_WIDTH / 2 + 20), scale(18), scale(12), COLORS["g"], "left"))  # Beside the arrow.
 		y += Layout.SOFTCAM_ARROW  # Inside the same as the boxes of the chain.
 		skin.append(pixmap % ("softcamled", scale(x + Layout.CHAIN_WIDTH - 18), scale(y + 8), scale(10), scale(10), 2))
 		skin.append((label % ("softcamname", scale(x + 13), scale(y + 7), scale(80), scale(16), scale(11), GREY, "left")).replace("Regular;", bold + ";"))
@@ -1201,6 +1202,8 @@ class DmxcsaMonitor(Screen):
 			x = layout.chainX(index)
 			if index in Layout.FRAMES:
 				skin.append(pixmap % ("frame{0}".format(index), scale(x), scale(Layout.CHAIN_Y), scale(165.5), scale(Layout.CHAIN_HEIGHT), 1))
+			if index < 3:  # From the frame to the next one.
+				skin.append(pixmap % ("arrow{0}".format(index), scale(x + 165.5), scale(Layout.CHAIN_Y + (Layout.CHAIN_HEIGHT - Layout.CHAIN_ARROW) / 2.0), scale(Layout.CHAIN_GAP - 0.5), scale(Layout.CHAIN_ARROW), 1))
 			skin.append((label % ("nodetitle{0}".format(index), scale(x + 13), scale(Layout.CHAIN_Y + 7), scale(Layout.CHAIN_WIDTH - 36), scale(16), scale(11), 0xaa787d if index == 1 else GREY, "left")).replace("Regular;", bold + ";"))
 			skin.append(label % ("node{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 21), scale(Layout.CHAIN_WIDTH - 8), scale(26), scale(19), WHITE, "center"))
 			skin.append(label % ("nodeinfo{0}".format(index), scale(x + 4), scale(Layout.CHAIN_Y + 44), scale(Layout.CHAIN_WIDTH - 8), scale(18), scale(12), 0xaa787d if index == 1 else GREY, "center"))
@@ -1442,12 +1445,14 @@ class DmxcsaMonitor(Screen):
 			if index in Layout.FRAMES:
 				boxColor = evaluation.boxColor(index, active)
 				self.setPixmap("frame{0}".format(index), "box_{0}".format(boxColor))
-				self.setPixmap("led{0}".format(index), "led_{0}".format(boxColor))
 				problem = boxColor in ("a", "r")  # The node and the line below in the colour of the frame, the corner stays.
 				self.setColor("node{0}".format(index), COLORS[boxColor] if problem else WHITE)
 				self.setColor("nodeinfo{0}".format(index), COLORS[boxColor] if problem else GREY)
-			else:
-				self.setPixmap("led{0}".format(index), "led_{0}".format((color if color != 'd' else 'g') if active else 'd'))
+			else:  # The frame of dmxcsa stays red, its led tells.
+				boxColor = (color if color != "d" else "g") if active else "d"
+			self.setPixmap("led{0}".format(index), "led_{0}".format(boxColor))
+			if index < 3:  # What a box hands on, in its colour.
+				self.setPixmap("arrow{0}".format(index), "arrow_{0}".format(boxColor))
 		for index, block in enumerate(zip(evaluation.history, evaluation.seconds, evaluation.periods)):
 			if self.blocks[index] == block:
 				continue
@@ -1484,10 +1489,10 @@ class DmxcsaMonitor(Screen):
 		parts = []
 		interval, delta = evaluation.window(self.pace.ticks)
 		if self.capacity and 0.3 <= interval <= 30:  # This service of what the box can descramble.
-			parts.append(_("%d %% capacity") % int(round(100 * delta["descrambled"] * 188 * 8 / interval / 1e6 / self.capacity)))
+			parts.append(_("%d%% capacity") % int(round(100 * delta["descrambled"] * 188 * 8 / interval / 1e6 / self.capacity)))
 		period = evaluation.period()
 		if period:
-			parts.append(_("period %d s") % int(round(period)))
+			parts.append(_("period %ds") % int(round(period)))
 		descrambler = " · ".join(parts)  # Single spaces, the line is tight.
 		shadow = ""
 		if status["delayMs"]:
