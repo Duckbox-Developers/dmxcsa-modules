@@ -243,6 +243,19 @@ local function parse(text)
 	elseif cpu then -- up to 2.0.1 only its share of one core over this service
 		status.cpu = tonumber(cpu)
 	end
+	-- "cpu0 1398 of 1800 MHz, cpu2 500 of 1704 MHz limited to 1500 (schedutil)", "540 MHz (no scaling)" or nothing known
+	local clockLine = ("\n" .. text):match("\n%s*clock%s+([^\n]*)") or ""
+	status.clocks = {}
+	for group in clockLine:gmatch("[^,]+") do -- first core of each group, its clock now and at most, as far as the image lets it
+		local first, mhz, most = group:match("cpu(%d+)%s+(%d+)%s+of%s+(%d+)%s*MHz")
+		if first then
+			status.clocks[#status.clocks + 1] = { tonumber(first), tonumber(mhz), tonumber(group:match("limited%s+to%s+(%d+)") or most) }
+		end
+	end
+	if #status.clocks == 0 and clockLine:match("%d+%s*MHz") then
+		local mhz = tonumber(clockLine:match("(%d+)%s*MHz"))
+		status.clocks[1] = { 0, mhz, mhz }
+	end
 	if serviceStart then -- the counters of the running service come first
 		text = service .. "\n" .. full:sub(1, serviceStart - 1)
 	end
@@ -309,9 +322,10 @@ local function parse(text)
 			end
 		end
 	end
-	-- the time the descrambler took and the packets it did, for all paths since the module came up
-	local csaMs, csaPackets = full:match("csa%s+(%d+),%s*written%s+%d+%s*ms,%s*%d+%s+batches,%s*(%d+)%s+packets")
-	status.csaMs, status.csaPackets = tonumber(csaMs), tonumber(csaPackets)
+	-- the time the descrambler took, its batches and the packets it did, for all paths since the module came up
+	local csaMs, csaBatches, csaPackets = full:match("csa%s+(%d+),%s*written%s+%d+%s*ms,%s*(%d+)%s+batches,%s*(%d+)%s+packets")
+	status.csaMs, status.csaBatches, status.csaPackets = tonumber(csaMs), tonumber(csaBatches), tonumber(csaPackets)
+	status.batchSize = tonumber(full:match("(%d+)/batch") or "") -- a batch costs the same however few packets it carries
 	status.algo = algorithm(text) or algorithm(full) or ""
 	local even, odd = text:match("words%s+even%s+(%d+),%s*odd%s+(%d+)")
 	if even then
@@ -550,6 +564,52 @@ local function cpuTotal()
 		total = total + value
 	end
 	return total, ticks[4] + ticks[5]
+end
+
+local workers, workersTime = {}, 0 -- the descrambling threads of the module, to find the cores they run on
+
+local function workerCpu() -- the core a descrambling thread of the module ran on last, nil without one
+	for retry = 1, 2 do
+		for _, pid in ipairs(workers) do
+			local rest = (readFile("/proc/" .. pid .. "/stat") or ""):match("^%d+ %(dmxcsa%d*%) (.*)$")
+			local values = {}
+			for value in (rest or ""):gmatch("%S+") do
+				values[#values + 1] = value
+			end
+			if values[37] and values[37]:match("^%d+$") then
+				return tonumber(values[37])
+			end
+		end
+		if retry == 2 or os.time() - workersTime < 10 then -- a box without them asks no more than every 10 seconds
+			break
+		end
+		workersTime, workers = os.time(), {}
+		local pipe = io.popen("ls /proc 2>/dev/null")
+		for name in (pipe and pipe:lines() or function() return nil end) do
+			if name:match("^%d+$") and trim(readLine("/proc/" .. name .. "/comm")):match("^dmxcsa%d*$") then
+				workers[#workers + 1] = name
+			end
+		end
+		if pipe then
+			pipe:close()
+		end
+	end
+	return nil
+end
+
+local function cpuClock(clocks) -- the clock of the cores the module descrambles on, now and at most, in MHz
+	if #clocks < 2 then
+		return clocks[1] and clocks[1][2], clocks[1] and clocks[1][3]
+	end
+	local cpu, result = workerCpu(), clocks[#clocks] -- without a thread the last group, on ARM the big cores
+	if cpu then
+		for _, clock in ipairs(clocks) do
+			if clock[1] <= cpu then
+				result = clock
+			end
+		end
+	end
+	return result[2], result[3]
 end
 
 local function ramFree()
@@ -1344,21 +1404,29 @@ end
 
 -- a page for each path of the module, the one of the main picture always first
 -- from the time the descrambler took over the last ticks, what it could do on one core, in Mbit/s
-function Monitor:updateCapacity(status)
+function Monitor:updateCapacity(status) -- from the time the descrambler took over the last ticks, what it could do on one core at its highest clock
+	local now, most = cpuClock(status and status.clocks or {})
+	local share = now and most and most > 0 and now / most or 1.0 -- a governor that lowers the clock makes each packet take longer
 	local ms, packets = status and status.csaMs, status and status.csaPackets
+	if status and status.batchSize and status.csaBatches then -- as full batches, what a load that fills them would get
+		packets = status.csaBatches * status.batchSize
+	end
 	local last = self.csa and self.csa[#self.csa]
 	if not ms or not self.csa or (last and (ms < last[1] or packets < last[2])) then
 		self.csa = {}
 	end
 	if ms then
-		self.csa[#self.csa + 1] = { ms, packets }
+		self.csa[#self.csa + 1] = { ms, packets, share }
 		if #self.csa > 6 then
 			table.remove(self.csa, 1)
 		end
 		local first, newest = self.csa[1], self.csa[#self.csa]
-		local spent, done = newest[1] - first[1], newest[2] - first[2]
-		if spent >= 20 and done > 0 then -- below that a millisecond more or less moves it too much
-			self.capacity = done * 188 * 8 / (spent / 1000.0) / 1e6
+		local spent, done, full = newest[1] - first[1], newest[2] - first[2], 0
+		for index = 2, #self.csa do -- each second at the clock of its two ends
+			full = full + (self.csa[index][1] - self.csa[index - 1][1]) * (self.csa[index][3] + self.csa[index - 1][3]) / 2
+		end
+		if spent >= 20 and done > 0 and full > 0 then -- below that a millisecond more or less moves it too much
+			self.capacity = done * 188 * 8 / (full / 1000.0) / 1e6
 		end
 	end
 end

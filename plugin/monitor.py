@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Python 2.7 compatible (VTI) and Python 3.
 from math import cos, radians, sin
-from os import stat, times, uname
+from os import listdir, stat, times, uname
 from os.path import dirname, exists, join
 from re import findall, match, search, sub
 from time import strftime, time
@@ -319,6 +319,10 @@ class DmxcsaStatus(object):
 	PATHS = "/sys/module/dmxcsa/outputs"
 	COUNTERS = ("scrambled", "descrambled", "noKey", "pesBad", "writeErrors", "dropped")
 
+	def __init__(self):
+		self.workers = []  # The descrambling threads of the module, to find the cores they run on.
+		self.workersTime = 0
+
 	def readFile(self, path):
 		try:
 			with open(path) as fd:
@@ -498,6 +502,12 @@ class DmxcsaStatus(object):
 			if found:
 				status["target"] = found.group(0)
 		full = text
+		found = search(r"(?m)^\s*clock\s+(.*)$", text)
+		line = found.group(1) if found else ""  # "cpu0 1398 of 1800 MHz, cpu2 500 of 1704 MHz (schedutil)", "540 MHz (no scaling)" or nothing known.
+		status["clocks"] = [(int(x), int(y), int(w or z)) for x, y, z, w in findall(r"cpu(\d+)\s+(\d+)\s+of\s+(\d+)\s*MHz(?:\s+limited\s+to\s+(\d+))?", line)]  # First core of each group, its clock now and at most, as far as the image lets it.
+		if not status["clocks"]:
+			found = search(r"(\d+)\s*MHz", line)
+			status["clocks"] = [(0, int(found.group(1)), int(found.group(1)))] if found else []
 		found = search(r"\nthis service:[^\n]*(?:\n(?:[ \t][^\n]*)?)*", text)
 		service = found.group(0) if found else ""
 		status["shadows"] = dict(findall(r"(demux\d+)\s*->\s*(demux\d+)", service.split("\n", 2)[1] if service else ""))
@@ -544,9 +554,12 @@ class DmxcsaStatus(object):
 			found = search(r"delay\s+(automatic|off|\d+\s*ms)", text)
 			if found:
 				status["delay"] = found.group(1).strip()
-		found = search(r"\bcsa\s+(\d+),\s*written\s+\d+\s*ms,\s*\d+\s+batches,\s*(\d+)\s+packets", full)
-		if found:  # The time the descrambler took and the packets it did, for all paths since the module came up.
-			status["csaMs"], status["csaPackets"] = int(found.group(1)), int(found.group(2))
+		found = search(r"\bcsa\s+(\d+),\s*written\s+\d+\s*ms,\s*(\d+)\s+batches,\s*(\d+)\s+packets", full)
+		if found:  # The time the descrambler took, its batches and the packets it did, for all paths since the module came up.
+			status["csaMs"], status["csaBatches"], status["csaPackets"] = int(found.group(1)), int(found.group(2)), int(found.group(3))
+		found = search(r"\b(\d+)/batch\b", full)
+		if found:  # A batch costs the same however few packets it carries.
+			status["batchSize"] = int(found.group(1))
 		found = search(r"\b(CSA-ALT|CSA|AES|DES)\b", text) or search(r"\b(CSA-ALT|CSA|AES|DES)\b", full)
 		if found:
 			status["algo"] = found.group(1)
@@ -562,6 +575,31 @@ class DmxcsaStatus(object):
 			if found:
 				status["source"] = found.group(1)
 		return status
+
+	def workerCpu(self):  # The core a descrambling thread of the module ran on last, None without one.
+		result = None
+		for retry in (False, True):
+			for pid in self.workers:
+				fields = (self.readFile("/proc/{0}/stat".format(pid)) or "").split(") ", 1)
+				if len(fields) == 2 and match(r"\d+ \(dmxcsa\d*$", fields[0]):
+					values = fields[1].split()
+					if len(values) > 36 and values[36].isdigit():
+						result = int(values[36])
+						break
+			if result is not None or retry or time() - self.workersTime < 10:  # A box without them asks no more than every 10 seconds.
+				break
+			self.workersTime = time()
+			self.workers = [x for x in listdir("/proc") if x.isdigit() and match(r"dmxcsa\d*$", (self.readFile("/proc/{0}/comm".format(x)) or "").strip())]
+		return result
+
+	def cpuClock(self, clocks):  # The clock of the cores the module descrambles on, now and at most, in MHz.
+		result = (None, None)
+		if len(clocks) == 1:
+			result = clocks[0][1:]
+		elif clocks:
+			cpu = self.workerCpu()
+			result = ([x[1:] for x in clocks if cpu is not None and x[0] <= cpu] or [clocks[-1][1:]])[-1]  # Without a thread the last group, on ARM the big cores.
+		return result
 
 	def cpuTotal(self):
 		try:
@@ -1106,8 +1144,8 @@ class DmxcsaMonitor(Screen):
 		self.ecmStamp = None
 		self.cache = {}
 		self.cpuPrevious = None
-		self.csa = []  # The time of the descrambler and its packets of the last ticks.
-		self.capacity = None  # What the descrambler could do on one core, in Mbit/s.
+		self.csa = []  # The time of the descrambler, the packets of its batches when full and the clock of the last ticks.
+		self.capacity = None  # What the descrambler could do on one core at its highest clock, in Mbit/s.
 		for name in ("pill", "softcam", "softcamled", "pagearrows") + tuple("ring{0}".format(x) for x in range(Layout.RING_DOTS)) + tuple("led{0}".format(x) for x in range(4)) + tuple("frame{0}".format(x) for x in Layout.FRAMES) + tuple("arrow{0}".format(x) for x in range(3)):
 			self[name] = Pixmap()
 		for name in ("subtitle", "historytitle", "pilltext", "boxinfo", "clock", "sysinfo", "percent", "packets", "live", "service", "page", "subline", "softcamname", "softcamvalue", "softcamtitle", "lead", "test") + tuple("node{0}".format(x) for x in range(4)) + tuple("nodeinfo{0}".format(x) for x in range(4)) + tuple("value{0}".format(x) for x in range(4)) + tuple("extra{0}".format(x) for x in range(4)) + tuple("history{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyline{0}".format(x) for x in range(Layout.HISTORY)) + tuple("historyperiod{0}".format(x) for x in range(Layout.HISTORY)) + ("historyframe",):
@@ -1358,15 +1396,22 @@ class DmxcsaMonitor(Screen):
 		if self.page not in evaluations:
 			self.page = "main"
 
-	def updateCapacity(self, status):  # From the time the descrambler took over the last ticks, what it could do on one core.
-		sample = (status.get("csaMs"), status.get("csaPackets")) if status else (None, None)
+	def updateCapacity(self, status):  # From the time the descrambler took over the last ticks, what it could do on one core at its highest clock.
+		now, most = dmxcsaStatus.cpuClock(status.get("clocks", [])) if status else (None, None)
+		share = float(now) / most if now and most else 1.0  # A governor that lowers the clock makes each packet take longer.
+		sample = (None, None, share)
+		if status:
+			size = status.get("batchSize")
+			lanes = status["csaBatches"] * size if size and "csaBatches" in status else status.get("csaPackets")  # As full batches, what a load that fills them would get.
+			sample = (status.get("csaMs"), lanes, share)
 		if sample[0] is None or (self.csa and (sample[0] < self.csa[-1][0] or sample[1] < self.csa[-1][1])):
 			self.csa = []
 		if sample[0] is not None:
 			self.csa = (self.csa + [sample])[-6:]
 			milliseconds, packets = self.csa[-1][0] - self.csa[0][0], self.csa[-1][1] - self.csa[0][1]
-			if milliseconds >= 20 and packets:  # Below that a millisecond more or less moves it too much.
-				self.capacity = packets * 188 * 8 / (milliseconds / 1000.0) / 1e6
+			full = sum((y[0] - x[0]) * (x[2] + y[2]) / 2 for x, y in zip(self.csa, self.csa[1:]))  # Each second at the clock of its two ends.
+			if milliseconds >= 20 and packets and full > 0:  # Below that a millisecond more or less moves it too much.
+				self.capacity = packets * 188 * 8 / (full / 1000.0) / 1e6
 
 	def setPixmap(self, widget, name):
 		if self.cache.get(widget) != name:
