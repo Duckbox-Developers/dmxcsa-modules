@@ -689,17 +689,25 @@ local function now()
 	return clock and clock:getTimeOfDay() or os.time()
 end
 
-local function cpuSelf() -- seconds Neutrino ran, the monitor runs in it; os.clock() wraps after about 36 minutes on a 32-bit box
+local function cpuSelf(file) -- seconds Neutrino or its thread ran, the monitor runs in it; os.clock() wraps after about 36 minutes on a 32-bit box
 	local fields = {}
-	for field in ((readFile("/proc/self/stat") or ""):match("%) (.*)$") or ""):gmatch("%S+") do
+	for field in ((readFile(file or "/proc/self/stat") or ""):match("%) (.*)$") or ""):gmatch("%S+") do
 		fields[#fields + 1] = field
 	end
 	return fields[12] and (tonumber(fields[12]) + tonumber(fields[13])) / 100.0 -- utime and stime in ticks of 1/100 s
 end
 
+local function cpuCores()
+	local cores = 0
+	for first, last in (readFile("/sys/devices/system/cpu/online") or ""):gmatch("(%d+)%-?(%d*)") do
+		cores = cores + (tonumber(last) or tonumber(first)) - tonumber(first) + 1
+	end
+	return math.max(1, cores)
+end
+
 -- reading is cheap, drawing is not: a slow box draws less often, so that the
 -- monitor leaves the CPU to the descrambler
-local Pace = { SHARE = 0.1, LIMIT = 5, OPENING = 2 } -- what drawing may take of one core, ticks between two drawings at most, the first ticks draw the whole screen
+local Pace = { SHARE = 0.1, LIMIT = 5, OPENING = 2 } -- what drawing may take of each core, ticks between two drawings at most, the first ticks draw the whole screen
 Pace.__index = Pace
 
 function Pace.new()
@@ -710,11 +718,15 @@ function Pace.new()
 	self.cost = nil -- CPU seconds of a drawing
 	self.quiet = 0.0 -- what Neutrino takes of a core without one
 	self.previous = nil
+	self.cores = cpuCores()
+	if self.cores > 1 and cpuSelf("/proc/thread-self/stat") then -- with more cores only the drawing thread is in the descrambler's way, not Neutrino's others
+		self.stat = "/proc/thread-self/stat"
+	end
 	return self
 end
 
 function Pace:due() -- asked once a tick, whether this one draws
-	local time, cpu = now(), cpuSelf()
+	local time, cpu = now(), cpuSelf(self.stat)
 	if not cpu then
 		return true
 	end
@@ -726,7 +738,7 @@ function Pace:due() -- asked once a tick, whether this one draws
 			if drawn then
 				local cost = math.max(0.0, used - self.quiet * elapsed)
 				self.cost = self.cost and (3 * self.cost + cost) / 4 or cost
-				self.ticks = math.min(Pace.LIMIT, math.max(1, math.floor(self.cost / Pace.SHARE / INTERVAL + 0.5)))
+				self.ticks = math.min(Pace.LIMIT, math.max(1, math.floor(self.cost / (Pace.SHARE * self.cores) / INTERVAL + 0.5)))
 			else
 				self.quiet = (self.quiet + used / elapsed) / 2
 			end

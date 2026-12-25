@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Python 2.7 compatible (VTI) and Python 3.
 from math import cos, radians, sin
-from os import listdir, stat, times, uname
+from os import listdir, stat, sysconf, times, uname
 from os.path import dirname, exists, join
 from re import findall, match, search, sub
 from time import strftime, time
@@ -1087,7 +1087,7 @@ class DmxcsaSettings(Screen):
 
 
 class Pace(object):  # Reading is cheap, drawing is not: a slow box draws less often, so that the monitor leaves the CPU to the descrambler.
-	SHARE = 0.1  # What drawing may take of one core.
+	SHARE = 0.1  # What drawing may take of each core.
 	LIMIT = 5  # Ticks between two drawings at most.
 	OPENING = 2  # The first ticks draw the whole screen, they say nothing about the later ones.
 
@@ -1098,9 +1098,25 @@ class Pace(object):  # Reading is cheap, drawing is not: a slow box draws less o
 		self.cost = None  # CPU seconds of a drawing.
 		self.quiet = 0.0  # What enigma2 takes of a core without one.
 		self.previous = None
+		try:
+			self.cores = max(1, sysconf("SC_NPROCESSORS_ONLN"))
+			self.hertz = float(sysconf("SC_CLK_TCK"))
+		except (OSError, ValueError):
+			self.cores, self.hertz = 1, 100.0
+		self.thread = self.cores > 1 and exists("/proc/thread-self/stat")  # With more cores only the main thread draws in the descrambler's way, not enigma2's others (they also carry dmxcsa's descrambling when they read its tap).
+
+	def cpu(self):
+		if self.thread:
+			try:
+				with open("/proc/thread-self/stat") as fd:
+					fields = fd.read().rsplit(") ", 1)[1].split()
+				return (int(fields[11]) + int(fields[12])) / self.hertz
+			except (IOError, OSError, IndexError, ValueError):
+				self.thread = False
+		return sum(times()[:2])
 
 	def due(self):  # Asked once a tick, whether this one draws.
-		now, cpu = time(), sum(times()[:2])
+		now, cpu = time(), self.cpu()
 		if self.skip:
 			self.skip -= 1
 		elif self.previous:
@@ -1109,7 +1125,7 @@ class Pace(object):  # Reading is cheap, drawing is not: a slow box draws less o
 				if drawn:
 					cost = max(0.0, used - self.quiet * elapsed)
 					self.cost = cost if self.cost is None else (3 * self.cost + cost) / 4
-					self.ticks = min(self.LIMIT, max(1, int(round(self.cost / self.SHARE * 1000 / DmxcsaMonitor.INTERVAL))))
+					self.ticks = min(self.LIMIT, max(1, int(round(self.cost / (self.SHARE * self.cores) * 1000 / DmxcsaMonitor.INTERVAL))))
 				else:
 					self.quiet = (self.quiet + used / elapsed) / 2
 		self.left = min(self.left, self.ticks) - 1
