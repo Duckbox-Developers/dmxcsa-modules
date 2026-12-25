@@ -627,6 +627,19 @@ class Format(object):
 		return "{0:,}".format(int(number)).replace(",", ".")
 
 	@staticmethod
+	def short(number):  # 166k, 1,2M, 12M: for a line too narrow for the whole number.
+		number = int(number)
+		if number < 1000:
+			result = str(number)
+		elif number < 999500:
+			result = "{0}k".format(int(round(number / 1000.0)))
+		elif number < 9950000:
+			result = "{0:.1f}M".format(number / 1e6).replace(".", ",")
+		else:
+			result = "{0}M".format(int(round(number / 1e6)))
+		return result
+
+	@staticmethod
 	def percent(part, total):
 		return 100.0 * part / total if total > 0 else None
 
@@ -769,17 +782,17 @@ class Evaluation(object):
 		self.previous = None
 		self.previousTime = None
 		self.interval = None
-		self.history = ["-"] * size  # Written from right to left.
+		self.history = ["-"] * size  # Written from left to right.
 		self.seconds = [""] * size  # The second of the service each block stands for.
 		self.count = 0
-		self.periods = [None] * size  # The key that came into force in a block and its colour.
+		self.periods = [None] * size  # The key that came into force in a block and its colour, with True for the one still in force at the start of a round.
 		self.flipped = None
 		self.lead = None
 		self.late = False  # A word came too late for the delay, the next period is the one it opened.
 		self.noKey = None
 		self.bad = False  # Packets without a key in the period that began last: its word was wrong.
 		self.marked = None  # The block of the period that began last.
-		self.cursor = size - 1
+		self.cursor = 0
 		self.last = None  # The block written last, it gets the frame.
 		self.blockTicks = 0
 		self.recent = []
@@ -833,23 +846,28 @@ class Evaluation(object):
 			self.recent = (self.recent + [state])[-self.RECENT:]
 			current = self.history[self.cursor] if self.blockTicks else "-"
 			if not self.blockTicks:
-				if self.count and self.cursor == self.size - 1:  # A new round of the bar starts empty, its seconds count on.
+				if self.count and self.cursor == 0:  # A new round of the bar starts empty, its seconds count on.
+					old = self.periods[self.marked] if self.marked is not None else None
 					self.seconds = [""] * self.size
 					self.periods = [None] * self.size
+					self.marked = None
+					if self.parity and not self.flipped:  # Its first block names the key still in force, so that one sees where one is.
+						self.periods[0] = (self.parity, old[1] if old else "g", True)
+						self.marked = 0
 				self.count += 1
 				self.seconds[self.cursor] = str(self.count)
-				self.periods[self.cursor] = self.flipped
+				self.periods[self.cursor] = self.flipped or self.periods[self.cursor]
 				if self.flipped:
 					self.marked = self.cursor
 					self.flipped = None
 			if self.bad and self.marked is not None and self.periods[self.marked]:  # Red before yellow.
-				self.periods[self.marked] = (self.periods[self.marked][0], "r")
+				self.periods[self.marked] = (self.periods[self.marked][0], "r") + self.periods[self.marked][2:]
 			self.history[self.cursor] = max(current, state, key=self.WORSE.index)
 			self.blockTicks += 1
 			if self.blockTicks == self.BLOCK:
 				self.blockTicks = 0
 				self.last = self.cursor
-				self.cursor = (self.cursor - 1) % self.size
+				self.cursor = (self.cursor + 1) % self.size
 
 	def window(self, ticks):  # Seconds and numbers of the last ticks together, those since the drawing before.
 		parts = self.deltas[-ticks:]
@@ -1281,8 +1299,8 @@ class DmxcsaMonitor(Screen):
 			x, w = layout.historyX(index)
 			x, y, w, h = scale(x + 2), scale(Layout.HISTORY_Y + 70 - Layout.HISTORY_HEIGHT), max(2, scale(w - 6)), scale(Layout.HISTORY_HEIGHT)
 			skin.append("<widget name=\"history{0}\" position=\"{1},{2}\" size=\"{3},{4}\" font=\"Regular;{5}\" foregroundColor=\"#006e6e74\" backgroundColor=\"#002d2d32\" halign=\"center\" valign=\"center\" zPosition=\"2\" />".format(index, x, y, w, h, scale(11)))
-			line = max(2, scale(1.3))  # In the gap to the older block on its right, where the new period begins.
-			skin.append("<widget name=\"historyline{0}\" position=\"{1},{2}\" size=\"{3},{4}\" backgroundColor=\"#00ffffff\" zPosition=\"2\" />".format(index, x + w + scale(3) - line // 2, y - scale(3), line, h + scale(9)))
+			line = max(2, scale(1.3))  # In the gap to the older block on its left, where the new period begins.
+			skin.append("<widget name=\"historyline{0}\" position=\"{1},{2}\" size=\"{3},{4}\" backgroundColor=\"#00ffffff\" zPosition=\"2\" />".format(index, x - scale(3) - line // 2, y - scale(3), line, h + scale(9)))
 			skin.append(label % ("historyperiod{0}".format(index), x - scale(6), y + h + scale(2), w + scale(12), scale(14), scale(11), WHITE, "center"))
 			self.framePositions.append((x - frame, y - frame))
 		skin.append("<widget name=\"historyframe\" position=\"{0},{1}\" size=\"{2},{3}\" backgroundColor=\"#00ffffff\" zPosition=\"1\" />".format(self.framePositions[0][0], self.framePositions[0][1], w + 2 * frame, h + 2 * frame))
@@ -1499,10 +1517,13 @@ class DmxcsaMonitor(Screen):
 			numbers = [x for x in status.get("decoders", "").split(",") if x.isdigit()]
 			sink = ("{0} {1}".format(_("Decoder"), " + ".join(numbers)) if numbers else _("Decoder")) if decoder else _("Reader")
 			nodes = (status["source"] or "–", status["algo"] or "CSA", status["target"] or "–", sink) if active else ("–", _("ready") if status["enabled"] else _("off"), "–", sink)
-		infos = self.nodeInfos(status, evaluation) if active else ("", "", "", "")
+		infos = self.nodeInfos(status, evaluation) if active else ("", "", "", "", "")
 		for index, node in enumerate(nodes):
 			self.setText("node{0}".format(index), node)
-			self.setText("nodeinfo{0}".format(index), infos[index])
+			if index == 3:
+				self.setFitted("nodeinfo3", infos[3], infos[4])
+			else:
+				self.setText("nodeinfo{0}".format(index), infos[index])
 			if index in Layout.FRAMES:
 				boxColor = evaluation.boxColor(index, active)
 				self.setPixmap("frame{0}".format(index), "box_{0}".format(boxColor))
@@ -1522,14 +1543,15 @@ class DmxcsaMonitor(Screen):
 			self.setColor("history{0}".format(index), COLORS[state], background=True)
 			self.setColor("history{0}".format(index), SECOND_COLORS[state])
 			self.setText("history{0}".format(index), evaluation.seconds[index])
-			period, periodColor = evaluation.periods[index] or ("", "d")
+			period, periodColor = (evaluation.periods[index] or ("", "d"))[:2]
+			began = bool(period) and len(evaluation.periods[index]) == 2  # Only where a period began, not where it goes on.
 			self.setText("historyperiod{0}".format(index), period)
 			periodColor = COLORS[periodColor] if periodColor in ("a", "r") else WHITE  # Yellow when the word came too late for the delay, red when it was wrong.
 			self.setColor("historyperiod{0}".format(index), periodColor)
 			self.setColor("historyline{0}".format(index), periodColor, background=True)
-			if self.cache.get("historyline{0}".format(index)) != bool(period):
-				self.cache["historyline{0}".format(index)] = bool(period)
-				if period:
+			if self.cache.get("historyline{0}".format(index)) != began:
+				self.cache["historyline{0}".format(index)] = began
+				if began:
 					self["historyline{0}".format(index)].show()
 				else:
 					self["historyline{0}".format(index)].hide()
@@ -1562,9 +1584,9 @@ class DmxcsaMonitor(Screen):
 				shadow = "{0}  ·  {1}".format(shadow, _("%d× raised") % status["raised"])
 			elif status.get("ahead"):  # Raised it says more, both do not fit.
 				shadow = "{0}  ·  FCC".format(shadow)
-		noise = _("%s without CW") % Format.thousands(status["noKey"]) if status["noKey"] else ""  # Once there were some, they stay for this service.
-		decoder = "  ·  ".join(x for x in (status["video"], noise) if x)
-		return tuner, descrambler, shadow, decoder
+		noises = (_("%s without CW") % Format.thousands(status["noKey"]), _("%s without CW") % Format.short(status["noKey"])) if status["noKey"] else ("", "")  # Once there were some, they stay for this service.
+		decoder, short = ("  ·  ".join(x for x in (status["video"], noise) if x) for noise in noises)
+		return tuner, descrambler, shadow, decoder, short
 
 	def updateTest(self, status):
 		waiting, target = dmxcsaConfig.testWaiting()
@@ -1596,6 +1618,16 @@ class DmxcsaMonitor(Screen):
 		self.setText("lead", "" if lead is None else _("lead %s s") % seconds if lead >= 0 else _("%s s late") % seconds)
 		self.setColor("lead", COLORS["g"] if lead is None or lead >= self.LEAD_SHORT else COLORS["a"] if lead >= 0 else COLORS["r"])
 		self.updateEcmTitle(reader, None if caid is None else "{0:04X}".format(caid))
+
+	def setFitted(self, widget, text, short):  # The short text only where the whole one does not fit.
+		if self.cache.get("text{0}".format(widget)) != (text, short):
+			self.cache["text{0}".format(widget)] = (text, short)
+			self[widget].setText(text)
+			try:
+				if text != short and self[widget].instance.calculateSize().width() > self[widget].instance.size().width():
+					self[widget].setText(short)
+			except Exception:  # An image without calculateSize shows the text as it is.
+				pass
 
 	def updateEcmTitle(self, reader, caid):  # Reader and CAID under the time, a long reader shortened so that the CAID stays whole.
 		text = "  ·  ".join(x for x in (reader, caid) if x)

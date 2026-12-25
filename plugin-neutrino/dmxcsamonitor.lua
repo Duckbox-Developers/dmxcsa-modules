@@ -637,6 +637,18 @@ function Format.thousands(number)
 	return (result:gsub("^%.", ""))
 end
 
+function Format.short(number) -- 166k, 1,2M, 12M: for a line too narrow for the whole number
+	number = math.floor(number)
+	if number < 1000 then
+		return tostring(number)
+	elseif number < 999500 then
+		return string.format("%dk", math.floor(number / 1000 + 0.5))
+	elseif number < 9950000 then
+		return (string.format("%.1fM", number / 1e6):gsub("%.", ","))
+	end
+	return string.format("%dM", math.floor(number / 1e6 + 0.5))
+end
+
 function Format.percent(part, total)
 	return total > 0 and 100.0 * part / total or nil
 end
@@ -759,7 +771,7 @@ Evaluation.__index = Evaluation
 function Evaluation.new(size)
 	local self = setmetatable({}, Evaluation)
 	self.size = size
-	self.history = {} -- written from right to left, 0 is the left end
+	self.history = {} -- written from left to right, 0 is the left end
 	for index = 0, size - 1 do
 		self.history[index] = "-"
 	end
@@ -772,7 +784,7 @@ function Evaluation.new(size)
 	self.noKey = nil
 	self.bad = false -- packets without a key in the period that began last: its word was wrong
 	self.marked = nil -- the block of the period that began last
-	self.cursor = size - 1
+	self.cursor = 0
 	self.last = nil -- the block written last, it gets the frame
 	self.recent = {}
 	self.delta = {}
@@ -841,22 +853,27 @@ function Evaluation:update(status, now)
 		if #self.recent > RECENT then
 			table.remove(self.recent, 1)
 		end
-		if self.count > 0 and self.cursor == self.size - 1 then -- a new round of the bar starts empty, its seconds count on
-			self.seconds, self.periods = {}, {}
+		if self.count > 0 and self.cursor == 0 then -- a new round of the bar starts empty, its seconds count on
+			local old = self.marked and self.periods[self.marked]
+			self.seconds, self.periods, self.marked = {}, {}, nil
+			if self.parity and not self.flipped then -- its first block names the key still in force, so that one sees where one is
+				self.periods[0] = { self.parity, old and old[2] or "g", true }
+				self.marked = 0
+			end
 		end
 		self.count = self.count + 1
 		self.seconds[self.cursor] = tostring(self.count)
-		self.periods[self.cursor] = self.flipped
+		self.periods[self.cursor] = self.flipped or self.periods[self.cursor]
 		if self.flipped then
 			self.marked = self.cursor
 			self.flipped = nil
 		end
 		if self.bad and self.marked and self.periods[self.marked] then -- red before yellow
-			self.periods[self.marked] = { self.periods[self.marked][1], "r" }
+			self.periods[self.marked] = { self.periods[self.marked][1], "r", self.periods[self.marked][3] }
 		end
 		self.history[self.cursor] = state -- one block per tick
 		self.last = self.cursor
-		self.cursor = (self.cursor - 1) % self.size
+		self.cursor = (self.cursor + 1) % self.size
 	end
 end
 
@@ -1191,7 +1208,7 @@ function Monitor.new()
 		self.blocks[index] = { OX + scale(x + 2), OY + scale(Layout.HISTORY_Y + 70 - Layout.HISTORY_HEIGHT), math.max(2, scale(width - 6)), scale(Layout.HISTORY_HEIGHT) }
 	end
 	local first, last = self.blocks[0], self.blocks[Layout.HISTORY - 1]
-	self.line = math.max(2, scale(1.3)) -- in the gap to the older block on its right, where the new period begins
+	self.line = math.max(2, scale(1.3)) -- in the gap to the older block on its left, where the new period begins
 	local left, top = first[1] - scale(6), first[2] - scale(3) - 1
 	self:region("history", left, top, last[1] + last[3] + scale(6) - left, first[2] + first[4] + scale(16) - top)
 	-- the dots of the ring and the leds that reach into a text: in Enigma2 they lie on
@@ -1658,10 +1675,17 @@ function Monitor:nodeInfos(status, evaluation)
 	if status.video ~= "" then
 		decoder[#decoder + 1] = status.video
 	end
+	local text = table.concat(decoder, "  ·  ")
 	if status.noKey > 0 then -- once there were some, they stay for this service
 		decoder[#decoder + 1] = string.format(tr("%s without CW"), Format.thousands(status.noKey))
+		text = table.concat(decoder, "  ·  ")
+		local entry = self.labels["chaininfo3"]
+		if entry and textWidth(entry.size, text) > entry.w then -- the short number only where the whole one does not fit
+			decoder[#decoder] = string.format(tr("%s without CW"), Format.short(status.noKey))
+			text = table.concat(decoder, "  ·  ")
+		end
 	end
-	return { tuner, table.concat(parts, "·"), shadow, table.concat(decoder, "  ·  ") } -- the dot alone in the tight line of dmxcsa, a narrow font keeps its space wide
+	return { tuner, table.concat(parts, "·"), shadow, text } -- the dot alone in the tight line of dmxcsa, a narrow font keeps its space wide
 end
 
 local testStarted, testSince = nil, 0 -- the test started last and when: the module often takes it before the next tick
@@ -1747,7 +1771,7 @@ function Monitor:updateHistory()
 	local parts = {}
 	for index = 0, Layout.HISTORY - 1 do
 		local period = evaluation.periods[index]
-		parts[#parts + 1] = evaluation.history[index] .. (evaluation.seconds[index] or "") .. (period and period[1] .. period[2] or "")
+		parts[#parts + 1] = evaluation.history[index] .. (evaluation.seconds[index] or "") .. (period and period[1] .. period[2] .. tostring(period[3]) or "")
 	end
 	local key = table.concat(parts, ",") .. tostring(evaluation.last)
 	if self.cache.history ~= key then
@@ -1765,7 +1789,9 @@ function Monitor:updateHistory()
 			local period = evaluation.periods[index]
 			if period then -- yellow when the word came too late for the delay, red when it was wrong
 				local color = (period[2] == "a" or period[2] == "r") and COLORS[period[2]] or WHITE
-				box(block[1] + block[3] + scale(3) - math.floor(self.line / 2), block[2] - scale(3), self.line, block[4] + scale(9), color)
+				if not period[3] then -- only where a period began, not where it goes on
+					box(block[1] - scale(3) - math.floor(self.line / 2), block[2] - scale(3), self.line, block[4] + scale(9), color)
+				end
 				drawText(period[1], block[1] - scale(6), block[2] + block[4] + scale(2), block[3] + scale(12), scale(14), 11, color, "center")
 			end
 		end
