@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.0
+
+- The history bar runs from left to right, the newest second at the
+  right end of what is filled. When it starts a new round, its first
+  block names the key still in force, odd or even.
+- Where the line of the decoder box is too narrow, the packets without
+  a CW are shortened, to 166k or 1,2M.
+- The arrows of the chain take the colour of the box they come from.
+- The capacity is reckoned at the highest clock of the cores the module
+  descrambles on and in full batches, so a governor that lowers the
+  clock or a small bitrate no longer makes it look low.
+- On a slow box the monitor draws less often, up to every five seconds,
+  and only what changed, so that it leaves the CPU to the descrambler.
+  On a box with more cores only its own drawing counts, so fast boxes
+  draw every second.
+- The backgrounds take less space.
+
 ## 1.1.1
 
 - Every box of the chain names its type in the corner and shows a line
